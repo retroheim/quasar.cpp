@@ -115,6 +115,8 @@ add_library(${TARGET}
     subproc.h
     trie.cpp
     trie.h
+    suffix-tree.cpp
+    suffix-tree.h
     unicode.cpp
     unicode.h
     jinja/lexer.cpp
