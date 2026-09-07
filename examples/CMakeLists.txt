@@ -19,6 +19,7 @@ else()
     add_subdirectory(drama3)
     add_subdirectory(embedding)
     add_subdirectory(eval-callback)
+    add_subdirectory(moe-trace)
 
     add_subdirectory(gguf-hash)
     add_subdirectory(gguf)
