@@ -7372,12 +7372,14 @@ struct test_mul_mat_id_table : public test_case {
     const int64_t m;
     const int64_t n;
     const int64_t k;
+    const bool dup; // repeated expert ids within a token's top-k
 
     ggml_tensor * pool  = nullptr;
     ggml_tensor * table = nullptr;
+    ggml_tensor * ids_t = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, b, m, n, k) + ",table=1";
+        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, b, m, n, k) + ",table=1" + (dup ? ",dup=1" : "");
     }
 
     double max_nmse_err() override {
@@ -7391,9 +7393,10 @@ struct test_mul_mat_id_table : public test_case {
 
     test_mul_mat_id_table(ggml_type type_a = GGML_TYPE_Q4_0, ggml_type type_b = GGML_TYPE_F32,
             int n_mats = 16, int n_used = 4, bool b = false,
-            int64_t m = 128, int64_t n = 4, int64_t k = 256)
-        : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), b(b), m(m), n(n), k(k) {
+            int64_t m = 128, int64_t n = 4, int64_t k = 256, bool dup = false)
+        : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), b(b), m(m), n(n), k(k), dup(dup) {
         GGML_ASSERT(n_used <= n_mats);
+        GGML_ASSERT(!dup || n_used >= 2);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -7405,6 +7408,7 @@ struct test_mul_mat_id_table : public test_case {
 
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
         ggml_set_name(ids, "ids");
+        ids_t = ids;
         if (n_used != n_mats) {
             ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
             ggml_set_name(ids, "view_of_ids");
@@ -7431,6 +7435,9 @@ struct test_mul_mat_id_table : public test_case {
             }
         }
         init_mul_mat_id_ids(ctx, n_mats);
+        if (dup) {
+            set_dup_ids();
+        }
 
         // expert e -> a distinct shuffled pool slice, half of them outside the range `as` covers
         std::vector<int64_t> slices(2*n_mats);
@@ -7447,6 +7454,19 @@ struct test_mul_mat_id_table : public test_case {
 
     void reinit_perf_iter(ggml_context * ctx) override {
         init_mul_mat_id_ids(ctx, n_mats);
+        if (dup) {
+            set_dup_ids();
+        }
+    }
+
+    // every token selects its first expert twice (slots 0 and 1)
+    void set_dup_ids() {
+        std::vector<int32_t> v(ggml_nelements(ids_t));
+        ggml_backend_tensor_get(ids_t, v.data(), 0, ggml_nbytes(ids_t));
+        for (int64_t t = 0; t < n; t++) {
+            v[t*n_mats + 1] = v[t*n_mats + 0];
+        }
+        ggml_backend_tensor_set(ids_t, v.data(), 0, ggml_nbytes(ids_t));
     }
 };
 
@@ -14027,13 +14047,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 #endif
 
-    // per-expert pointer table (tiered expert residency): small batches hit MMVQ, large ones MMQ / the sorted fallback
+    // per-expert pointer table (tiered expert residency): small batches hit MMVQ (TQ: the device-routed TQ matvec),
+    // large ones MMQ / the sorted fallback
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
-                         GGML_TYPE_PQ2_0, GGML_TYPE_TQ4_1S}) {
+                         GGML_TYPE_PQ2_0, GGML_TYPE_TQ4_1S, GGML_TYPE_TQ3_1S}) {
         for (int n : {1, 4, 32, 128}) {
             test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256));
         }
         test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, true, 128, 32, 256));
+        // repeated expert ids within a token's top-k
+        for (int n : {1, 8, 64}) {
+            test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256, true));
+        }
     }
 
     for (ggml_type type_a : all_types) {
