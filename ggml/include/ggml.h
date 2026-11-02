@@ -1544,6 +1544,24 @@ extern "C" {
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
 
+    // optional per-expert pointer table for a GGML_OP_MUL_MAT_ID node [EXPERIMENTAL]
+    //
+    // table: GGML_TYPE_I64 [n_expert] with n_expert == as->ne[2]; entry e is the address of expert e's matrix, laid out
+    //   like one ne[2]-slice of `as` (same type, ne[0..1] and nb[0..1]). With a table set, backends read expert e from
+    //   table[e] instead of as->data + e*as->nb[2]: `as` only describes the type and the shape of one expert, so it can
+    //   be a placeholder view (e.g. ne[2] = n_expert with nb[2] = 0) and its own data is not read.
+    //
+    // The addresses must be valid for the backend that computes the op: device memory, or host memory mapped into the
+    // device address space (pinned memory with unified addressing). Entries of experts that no id selects are not read.
+    // Backends that do not support tables report the op as unsupported. The table is stored as src[3].
+    GGML_API void ggml_mul_mat_id_set_expert_table(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table);
+
+    // the table set with ggml_mul_mat_id_set_expert_table, or NULL
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_get_expert_table(
+            const struct ggml_tensor * a);
+
     // A: m columns, n rows,
     // B: p columns, n rows,
     // result is m columns, p rows

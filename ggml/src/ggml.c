@@ -3574,6 +3574,23 @@ struct ggml_tensor * ggml_mul_mat_id(
     return result;
 }
 
+void ggml_mul_mat_id_set_expert_table(
+        struct ggml_tensor * a,
+        struct ggml_tensor * table) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_ID);
+    GGML_ASSERT(a->src[3] == NULL);
+    GGML_ASSERT(table->type == GGML_TYPE_I64);
+    GGML_ASSERT(ggml_is_contiguous(table));
+    GGML_ASSERT(ggml_nelements(table) == a->src[0]->ne[2]);
+
+    a->src[3] = table;
+}
+
+struct ggml_tensor * ggml_mul_mat_id_get_expert_table(
+        const struct ggml_tensor * a) {
+    return a->op == GGML_OP_MUL_MAT_ID ? a->src[3] : NULL;
+}
+
 // ggml_out_prod
 
 static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
@@ -8147,6 +8164,11 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
         }
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+
+        // fused kernels address experts as slices of src0, not through a per-expert pointer table
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[3] != NULL) {
             return false;
         }
 

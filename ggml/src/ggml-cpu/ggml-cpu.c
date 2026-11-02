@@ -1683,6 +1683,15 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     }
 }
 
+// address of expert e of a MUL_MAT_ID: the per-expert pointer table if set (see ggml_mul_mat_id_set_expert_table),
+// otherwise the e-th ne[2]-slice of src0
+static inline const char * ggml_mmid_expert_data(const struct ggml_tensor * src0, const struct ggml_tensor * table, int64_t e) {
+    if (table) {
+        return (const char *) (uintptr_t) ((const int64_t *) table->data)[e];
+    }
+    return (const char *) src0->data + e*src0->nb[2];
+}
+
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
     void * ptr = *p;
@@ -1698,6 +1707,7 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+    const struct ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst);
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1707,6 +1717,11 @@ static void ggml_compute_forward_mul_mat_id(
     const enum ggml_type type = src0->type;
 
     const bool src1_cont = ggml_is_contiguous(src1);
+
+    // the MoE cache provider addresses experts as slices of src0
+    if (expert_table) {
+        allow_moe_cache = false;
+    }
 
     enum ggml_type    const vec_dot_type    = ggml_cpu_vec_dot_type(src0);
     ggml_from_float_t const from_float      = type_traits_cpu[vec_dot_type].from_float;
@@ -1825,7 +1840,7 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        const char * src0_cur = ggml_mmid_expert_data(src0, expert_table, cur_a);
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 

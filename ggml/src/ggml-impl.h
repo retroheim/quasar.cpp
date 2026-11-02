@@ -691,6 +691,10 @@ static inline bool ggml_can_fuse_ext(const struct ggml_cgraph * cgraph, const in
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             return false;
         }
+        // fused kernels address experts as slices of src0, not through a per-expert pointer table
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[3] != NULL) {
+            return false;
+        }
         if (i < num_ops - 1 && !ggml_node_has_n_uses(cgraph, node_idxs[i], 1)) {
             return false;
         }

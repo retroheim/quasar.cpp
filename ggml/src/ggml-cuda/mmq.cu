@@ -439,6 +439,12 @@ void ggml_cuda_mul_mat_q(
                                          ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
     const int64_t s13 = ne12*s12;
 
+    // per-expert pointer table (ggml_mul_mat_id_set_expert_table): the kernel reads expert e from table[e]
+    ggml_cuda_mm_fusion_args_device fusion_ids = {};
+    if (const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst)) {
+        fusion_ids.expert_table = (const int64_t *) expert_table->data;
+    }
+
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), expert_bounds.get(), dst_d,
@@ -446,7 +452,7 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02, ne02, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ne12, J_best};
+        ne12, J_best, fusion_ids};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
