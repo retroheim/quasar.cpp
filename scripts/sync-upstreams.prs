@@ -1,0 +1,25 @@
+# Upstream pull requests / issues / discussions quasar.cpp tracks.
+# Format: <owner/repo>#<number> <short-name> [pr|issue|discussion]   (kind defaults to pr)
+# Why each one matters and what we do with it: docs/quasar/UPSTREAM-PR-ALIGNMENT.md
+#
+# MoE expert offload / residency (overlaps src/llama-expert-*)
+ggml-org/llama.cpp#25294 moe-stream-disk
+ggml-org/llama.cpp#27861 moe-vram-lru
+ggml-org/llama.cpp#30966 moe-cache-cpu-share
+ggml-org/llama.cpp#30971 moe-single-graph
+ggml-org/llama.cpp#30594 moe-cache-hybrid
+ggml-org/llama.cpp#31469 moe-direct-io
+ggml-org/llama.cpp#30059 moe-store-fusion
+ggml-org/llama.cpp#26414 pin-hot-experts
+# multi-GPU / scheduler / weight transfer
+ggml-org/llama.cpp#29963 pp-host-experts
+ggml-org/llama.cpp#29964 pp-host-experts discussion
+ggml-org/llama.cpp#21067 prefetch-overrides
+ggml-org/llama.cpp#26659 register-host-buf
+ggml-org/llama.cpp#25309 sparse-mmap
+# tooling
+ggml-org/llama.cpp#28544 moe-trace
+# backend fixes we care about
+ggml-org/llama.cpp#29892 rdna4-tile-regress issue
+ggml-org/llama.cpp#29936 rdna4-tile-revert
+ggml-org/llama.cpp#31114 vk-moe-cache-crash

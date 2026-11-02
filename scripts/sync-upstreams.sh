@@ -16,8 +16,14 @@
 #       --with-ggml        also merge ggml-org/llama.cpp master directly (normally it arrives through prismml)
 #       --gate[=ARGS]      run scripts/quasar-gate.sh ARGS after all merges succeed
 #   scripts/sync-upstreams.sh ack <name> [sha]       record a watch-only source as reviewed (default: its current tip)
+#   scripts/sync-upstreams.sh prs                    show only the watched pull requests / issues / discussions
+#   scripts/sync-upstreams.sh ack <pr> | ack prs     record a watched PR (#25294, owner/repo#25294) or all of them as reviewed
 #
 # The last synced / reviewed commit of each source is kept in scripts/sync-upstreams.state.
+# Upstream pull requests we track (to adopt their design before they land) are listed in
+# scripts/sync-upstreams.prs; their reviewed head SHAs are kept in scripts/sync-upstreams.prs.state.
+# `fetch` stores PR heads as refs/remotes/pr/<n> (ggml-org/llama.cpp) or refs/remotes/pr/<owner>-<repo>/<n>.
+# PR lookups use the GitHub CLI (gh); without it only the PR heads are fetched.
 # Conflicts are never resolved automatically. rerere is enabled so a resolution recorded once is reused.
 # See docs/quasar/PATCH-SURFACE.md for which side wins in each conflicting area.
 #
@@ -30,6 +36,8 @@ REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 STATE_FILE="scripts/sync-upstreams.state"
+PRS_FILE="scripts/sync-upstreams.prs"
+PRS_STATE="scripts/sync-upstreams.prs.state"
 PATCH_SURFACE="docs/quasar/PATCH-SURFACE.md"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/quasar"
 N_SUBJECTS="${QUASAR_SYNC_SUBJECTS:-5}"
@@ -117,6 +125,136 @@ cmd_fetch() {
         IFS='|' read -r name url ref mode <<< "$entry"
         fetch_source "$name" "$url" "$ref" "$mode"
     done
+    prs_fetch
+}
+
+# ---- watched pull requests --------------------------------------------------
+
+have_gh() { command -v gh > /dev/null 2>&1; }
+
+# prints "repo number name kind" for every entry of $PRS_FILE (kind: pr | issue | discussion)
+prs_each() {
+    [ -f "$PRS_FILE" ] || return 0
+    local id name kind
+    while read -r id name kind _; do
+        case "$id" in ''|\#*) continue ;; esac
+        echo "${id%%#*} ${id##*#} ${name:--} ${kind:-pr}"
+    done < "$PRS_FILE"
+}
+
+pr_ref() {
+    local repo="$1" n="$2"
+    if [ "$repo" = "ggml-org/llama.cpp" ]; then
+        echo "refs/remotes/pr/$n"
+    else
+        echo "refs/remotes/pr/${repo//\//-}/$n"
+    fi
+}
+
+prs_state_get() {
+    [ -f "$PRS_STATE" ] || return 0
+    awk -v k="$1" '$1 == k { print $2 }' "$PRS_STATE"
+}
+
+prs_state_set() {
+    local key="$1" head="$2" updated="$3" today
+    today="$(date -u +%F)"
+    touch "$PRS_STATE"
+    awk -v k="$key" '$1 != k' "$PRS_STATE" > "$PRS_STATE.tmp"
+    printf "%-28s %s %s %s\n" "$key" "$head" "$updated" "$today" >> "$PRS_STATE.tmp"
+    sort -o "$PRS_STATE" "$PRS_STATE.tmp"
+    rm -f "$PRS_STATE.tmp"
+}
+
+# prints "state merged_at draft head_sha updated_at merge_sha" (tab separated, '-' when unknown)
+pr_info() {
+    local repo="$1" n="$2" kind="$3" owner name
+    have_gh || { printf -- "-\t-\t-\t-\t-\t-\n"; return 0; }
+    case "$kind" in
+        pr)
+            gh api "repos/$repo/pulls/$n" --jq \
+                '[.state, (.merged_at // "-"), (.draft|tostring), .head.sha, .updated_at, (.merge_commit_sha // "-")] | @tsv' 2> /dev/null \
+                || printf -- "?\t-\t-\t-\t-\t-\n" ;;
+        issue)
+            gh api "repos/$repo/issues/$n" --jq \
+                '[.state, "-", "false", "-", .updated_at, "-"] | @tsv' 2> /dev/null \
+                || printf -- "?\t-\t-\t-\t-\t-\n" ;;
+        discussion)
+            owner="${repo%%/*}"; name="${repo##*/}"
+            gh api graphql -f query="{repository(owner:\"$owner\",name:\"$name\"){discussion(number:$n){closed updatedAt}}}" --jq \
+                '.data.repository.discussion | [(if .closed then "closed" else "open" end), "-", "false", "-", .updatedAt, "-"] | @tsv' 2> /dev/null \
+                || printf -- "?\t-\t-\t-\t-\t-\n" ;;
+        *) printf -- "?\t-\t-\t-\t-\t-\n" ;;
+    esac
+}
+
+prs_fetch() {
+    local repo n name kind
+    while read -r repo n name kind; do
+        [ "$kind" = "pr" ] || continue
+        echo "${c_dim}fetch pr $repo#$n ($name)${c_reset}"
+        git fetch -q "https://github.com/$repo.git" "+refs/pull/$n/head:$(pr_ref "$repo" "$n")" \
+            || echo "${c_yellow}  fetch failed for $repo#$n${c_reset}"
+    done < <(prs_each)
+}
+
+# commits on ggml/master past the PR's base, and the age of that base
+pr_base_age() {
+    local ref="$1" mb behind days
+    git rev-parse -q --verify "$ref^{commit}" > /dev/null || { echo "not fetched"; return; }
+    git rev-parse -q --verify "ggml/master^{commit}" > /dev/null || { echo "ggml/master not fetched"; return; }
+    mb="$(git merge-base "$ref" ggml/master 2> /dev/null)" || { echo "no common base"; return; }
+    behind="$(git rev-list --count "$mb..ggml/master")"
+    days=$(( ( $(date +%s) - $(git log -1 --format=%ct "$mb") ) / 86400 ))
+    echo "base ${days}d old, ${behind} behind ggml/master"
+}
+
+print_prs() {
+    [ -f "$PRS_FILE" ] || { echo "  ${c_dim}no $PRS_FILE${c_reset}"; return 0; }
+    have_gh || echo "  ${c_yellow}gh not found: state/draft/updated unknown, showing fetched heads only${c_reset}"
+    local repo n name kind key info state merged draft head updated merge_sha acked label change extra
+    while read -r repo n name kind; do
+        key="$repo#$n"
+        info="$(pr_info "$repo" "$n" "$kind")"
+        IFS=$'\t' read -r state merged draft head updated merge_sha <<< "$info"
+        if [ "$kind" = "pr" ] && [ "$head" = "-" ]; then
+            head="$(git rev-parse -q --verify "$(pr_ref "$repo" "$n")^{commit}" || echo -)"
+        fi
+        if   [ "$merged" != "-" ];  then label="${c_green}merged ${merged:0:10}${c_reset}"
+        elif [ "$state" = "closed" ]; then label="${c_dim}closed${c_reset}"
+        elif [ "$draft" = "true" ];  then label="${c_yellow}draft${c_reset}"
+        else label="${c_cyan}$state${c_reset}"; fi
+        acked="$(prs_state_get "$key")"
+        if [ -z "$acked" ]; then
+            change="${c_yellow}not reviewed yet${c_reset}"
+        elif [ "$kind" = "pr" ] && [ "$acked" != "$head" ]; then
+            change="${c_yellow}head changed since review (${acked:0:9} -> ${head:0:9})${c_reset}"
+        elif [ "$kind" != "pr" ] && [ "$(awk -v k="$key" '$1 == k { print $3 }' "$PRS_STATE")" != "$updated" ]; then
+            change="${c_yellow}updated since review${c_reset}"
+        else
+            change="${c_green}unchanged since review${c_reset}"
+        fi
+        extra=""
+        if [ "$kind" = "pr" ]; then
+            extra="head ${head:0:9}, $(pr_base_age "$(pr_ref "$repo" "$n")")"
+            if [ "$merged" != "-" ] && [ "$merge_sha" != "-" ]; then
+                if git merge-base --is-ancestor "$merge_sha" HEAD 2> /dev/null; then
+                    extra="$extra, ${c_green}in HEAD${c_reset}"
+                else
+                    extra="$extra, ${c_yellow}not in HEAD yet${c_reset}"
+                fi
+            fi
+        fi
+        printf "  %-26s %-20s %s  %b\n" "$key" "$name" "$label" "$change"
+        printf "  %-26s %supdated %s\n" "" "${extra:+$extra, }" "${updated:0:10}"
+    done < <(prs_each)
+}
+
+cmd_prs() {
+    prs_fetch
+    echo
+    echo "${c_bold}${c_cyan}watched pull requests${c_reset} ${c_dim}($PRS_FILE)${c_reset}"
+    print_prs
 }
 
 # git invocation for a source: the main repo, or the external bare repo
@@ -181,6 +319,9 @@ cmd_status() {
         fi
         print_new_since_state "$name" "$ref" "$mode"
     done
+    echo
+    echo "${c_bold}${c_cyan}watched pull requests${c_reset} ${c_dim}($PRS_FILE)${c_reset}"
+    print_prs
 }
 
 # ---- merge ------------------------------------------------------------------
@@ -287,9 +428,37 @@ cmd_merge() {
 
 # ---- ack (watch-only sources) ----------------------------------------------
 
+ack_pr() {
+    local repo="$1" n="$2" kind="$3" info state merged draft head updated merge_sha
+    info="$(pr_info "$repo" "$n" "$kind")"
+    IFS=$'\t' read -r state merged draft head updated merge_sha <<< "$info"
+    if [ "$kind" = "pr" ] && [ "$head" = "-" ]; then
+        head="$(git rev-parse -q --verify "$(pr_ref "$repo" "$n")^{commit}" || echo -)"
+    fi
+    prs_state_set "$repo#$n" "$head" "$updated"
+    echo "recorded $repo#$n at ${head:0:9} (updated ${updated:0:10})"
+}
+
 cmd_ack() {
     local target="${1:-}" sha="${2:-}" entry name url ref mode
-    [ -n "$target" ] || die "usage: $0 ack <name> [sha]"
+    [ -n "$target" ] || die "usage: $0 ack <name> [sha] | ack <#pr|owner/repo#pr> | ack prs"
+    # watched pull requests
+    if [ "$target" = "prs" ] || [[ "$target" == *"#"* ]] || [[ "$target" =~ ^[0-9]+$ ]]; then
+        local repo n pname kind found=0 want_repo="" want_n=""
+        if [ "$target" != "prs" ]; then
+            want_n="${target##*#}"
+            [[ "$target" == *"/"*"#"* ]] && want_repo="${target%%#*}"
+        fi
+        while read -r repo n pname kind; do
+            if [ "$target" = "prs" ] || { [ "$n" = "$want_n" ] && { [ -z "$want_repo" ] || [ "$repo" = "$want_repo" ]; }; }; then
+                ack_pr "$repo" "$n" "$kind"
+                found=1
+            fi
+        done < <(prs_each)
+        [ "$found" = "1" ] || die "not in $PRS_FILE: $target"
+        echo "commit $PRS_STATE to keep it"
+        return 0
+    fi
     for entry in "${SOURCES[@]}"; do
         IFS='|' read -r name url ref mode <<< "$entry"
         [ "$name" = "$target" ] || continue
@@ -310,6 +479,7 @@ case "$cmd" in
     fetch)  cmd_fetch ;;
     merge)  cmd_merge "$@" ;;
     ack)    cmd_ack "$@" ;;
-    -h|--help|help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//' ;;
+    prs)    cmd_prs ;;
+    -h|--help|help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command: $cmd (try --help)" ;;
 esac
