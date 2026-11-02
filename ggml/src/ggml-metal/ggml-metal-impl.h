@@ -113,6 +113,12 @@
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
 
+#define N_R0_TQ3_1S 8
+#define N_SG_TQ3_1S 2
+
+#define N_R0_TQ4_1S 8
+#define N_SG_TQ4_1S 2
+
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
 #define FC_FLASH_ATTN_EXT_BLK          200
@@ -141,6 +147,7 @@
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
+#define FC_TURBO_WHT                   2400
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1041,6 +1048,28 @@ typedef struct {
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {
+    int64_t  n_elements;  // total elements in tensor
+    int32_t  direction;   // 0 = forward, 1 = inverse
+} ggml_metal_kargs_turbo_wht;
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  n_batch;
+    int32_t  mask_ne3;
+    uint64_t nb1;
+    uint64_t nb3;
+    uint64_t nbq1;
+    uint64_t nbq2;
+    uint64_t nbq3;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbw1;
+    uint64_t nbw3;
+    uint64_t nbm1;
+    uint64_t nbm3;
+} ggml_metal_kargs_lightning_indexer;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -1325,23 +1354,6 @@ typedef struct {
 typedef struct {
     int64_t val;
 } ggml_metal_kargs_memset;
-
-typedef struct {
-    int32_t  n_kv;
-    int32_t  n_batch;
-    int32_t  mask_ne3;
-    uint64_t nb1;
-    uint64_t nb3;
-    uint64_t nbq1;
-    uint64_t nbq2;
-    uint64_t nbq3;
-    uint64_t nbk2;
-    uint64_t nbk3;
-    uint64_t nbw1;
-    uint64_t nbw3;
-    uint64_t nbm1;
-    uint64_t nbm3;
-} ggml_metal_kargs_lightning_indexer;
 
 typedef struct {
     int32_t  n_tokens;

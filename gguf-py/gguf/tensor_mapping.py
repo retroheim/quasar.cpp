@@ -1612,6 +1612,7 @@ class TensorNameMap:
             "model.hidden_correction.down_proj", # dfly
         ),
 
+
         MODEL_TENSOR.DSPARK_MARKOV_W1: (
             "model.markov_head.markov_w1", # dspark
         ),
@@ -1622,6 +1623,9 @@ class TensorNameMap:
 
         MODEL_TENSOR.DSPARK_CONF_PROJ: (
             "model.confidence_head.proj", # dspark
+        ),
+        MODEL_TENSOR.DFLASH_ATTN_CONV_BASE: (
+            "model.layers.{bid}.attention_conv.base_kernel",
         ),
 
         MODEL_TENSOR.DFLASH_ATTN_CONV_BASE: (

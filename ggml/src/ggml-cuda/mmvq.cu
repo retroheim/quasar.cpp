@@ -1,6 +1,7 @@
 #include "mmvq.cuh"
 #include "mmvq-ptq1_0.cuh"
 #include "mmvq-pq2_0.cuh"
+#include "convrot.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -36,6 +37,7 @@ static __device__ __forceinline__ void mmvq_prefetch_l2(const void * p) {
     asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
 }
 #endif
+#include <limits>
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
@@ -1950,7 +1952,7 @@ static void mul_mat_vec_q_switch_type(
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, bool convrot) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -1969,6 +1971,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(!convrot || (!ids && !fusion));
 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
@@ -2045,7 +2048,9 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     // Same (type, ncols_dst, ids) triple the kernel switch evaluates, so quantizer and kernel agree.
-    const ggml_cuda_q8_1_layout y_layout = ggml_cuda_q8_1_layout_host(src0->type, (int) (ids ? ne2 : ne11), ids != nullptr, ne12 == 1 && ne13 == 1);
+    // ConvRot rotates while quantizing into the plain block_q8_1 layout.
+    const ggml_cuda_q8_1_layout y_layout = convrot ? GGML_CUDA_Q8_1_AOS :
+        ggml_cuda_q8_1_layout_host(src0->type, (int) (ids ? ne2 : ne11), ids != nullptr, ne12 == 1 && ne13 == 1);
 
     int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     if (y_layout == GGML_CUDA_Q8_1_SOA_ISUM) {
@@ -2054,21 +2059,72 @@ void ggml_cuda_mul_mat_vec_q(
     }
     // src1 may be a Hadamard transform output whose producer already wrote the q8_1 rows in this
     // exact layout (ggml_cuda_fwht_q8, into src1's buffer or a held pool block); nothing to quantize.
-    const ggml_cuda_fwht_q8 * pre_q8 = ids ? nullptr : ctx.fwht_q8().find(src1);
+    const ggml_cuda_fwht_q8 * pre_q8 = ids || convrot ? nullptr : ctx.fwht_q8().find(src1);
     if (pre_q8) {
         GGML_ASSERT(pre_q8->layout == y_layout && pre_q8->ne0 == ne10_padded && pre_q8->ncols == ne11 && ne12 == 1 && ne13 == 1);
     }
+    const size_t q8_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+
+    // Shared-quantize cache: reuse the previous quantization when the same src1 tensor is
+    // consumed again in this graph eval with the same layout (see q8_cache in common.cuh).
+    // ConvRot types and MUL_MAT_ID stay uncached; oversized batches fall back too.
+    auto & qc = ctx.q8_cache;
+    static const bool q8_cache_disabled = getenv("GGML_CUDA_Q8CACHE") != nullptr && atoi(getenv("GGML_CUDA_Q8CACHE")) == 0;
+    // Main stream only: a sibling stream could consume the buffer with no cross-stream ordering.
+    const bool q8_cacheable = !pre_q8 && !q8_cache_disabled && !convrot && ids == nullptr && q8_bytes <= (1u << 20) &&
+                              ctx.curr_stream_no == 0;
+    const bool q8_hit = q8_cacheable && qc.epoch == ctx.graph_epoch && qc.src1 == src1 &&
+                        qc.data == src1->data && qc.size == q8_bytes &&
+                        qc.ne10_padded == ne10_padded && qc.type == src0->type && qc.layout == y_layout &&
+                        qc.dev == ctx.device;
 
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     const char * src1_q8_1_d = nullptr;
     if (pre_q8) {
         src1_q8_1_d = (const char *) pre_q8->data;
+    } else if (q8_hit) {
+        ctx.fusion_stats.q8_cache_hits++;
+        src1_q8_1_d = qc.ptr;
     } else {
-        src1_q8_1_d = src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        char * q8_dst = nullptr;
+        if (q8_cacheable) {
+            if (qc.dev != ctx.device || qc.cap < q8_bytes) {
+                // Never free a buffer here: a CUDA graph captured earlier may still replay
+                // kernels that point at it (several graphs per context with --n-cpu-moe splits).
+                // Retire it and release everything at context teardown instead.
+                if (qc.ptr != nullptr) {
+                    qc.retired.push_back({ qc.ptr, qc.cap, qc.dev });
+                }
+                // Plain device memory, not pool memory: the pool frees strict LIFO, and this
+                // buffer is taken while transient pool allocations sit below it. CUDA graph
+                // capture runs in relaxed mode, which allows cudaMalloc during capture.
+                CUDA_CHECK(ggml_cuda_device_malloc((void **) &qc.ptr, q8_bytes, ctx.device));
+                qc.cap = q8_bytes;
+                qc.dev = ctx.device;
+            }
+            q8_dst = qc.ptr;
+            qc.src1        = src1;
+            qc.data        = src1->data;
+            qc.epoch       = ctx.graph_epoch;
+            qc.size        = q8_bytes;
+            qc.ne10_padded = ne10_padded;
+            qc.type        = src0->type;
+            qc.layout      = y_layout;
+        } else {
+            q8_dst = src1_q8_1.alloc(q8_bytes);
+        }
+        src1_q8_1_d = q8_dst;
+
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), y_layout, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        if (convrot) {
+            ggml_cuda_convrot_quantize_q8_1(
+                src1_d, q8_dst, ne10, s11, s12, s13,
+                ne10_padded, ne11, ne12, ne13, stream);
+        } else {
+            quantize_row_q8_1_cuda(src1_d, nullptr, q8_dst, y_layout, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -2131,3 +2187,4 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
 }
+

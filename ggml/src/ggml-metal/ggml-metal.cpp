@@ -225,6 +225,13 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
         case GGML_OP_MUL_MAT:
             {
                 res += ggml_metal_op_mul_mat_extra_q1_0_planes(tensor);
+                // ConvRot weights rotate src1 into a scratch copy before the matmul
+                if (tensor->src[0] != nullptr &&
+                        (tensor->src[0]->type == GGML_TYPE_Q8_CR ||
+                         tensor->src[0]->type == GGML_TYPE_Q5_CR ||
+                         tensor->src[0]->type == GGML_TYPE_Q6_CR)) {
+                    res += ggml_nbytes(tensor->src[1]);
+                }
             } break;
         case GGML_OP_MUL_MAT_ID:
             {

@@ -482,6 +482,17 @@ kernel void kernel_flash_attn_ext_vec(
                     }
                 } else {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+#if TURBO_SPARSE_V
+                        // SPARSE V DEQUANT (TurboQuant): skip the V dequant for positions whose
+                        // attention weight is negligible for every query row in this group.
+                        {
+                            float attn_weight = 0.0f;
+                            FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                                attn_weight = max(attn_weight, float(ss[qq*C + NE*cc + ty]));
+                            }
+                            if (attn_weight < 1e-6f) continue;
+                        }
+#endif
                         device const vd4_t * pv4 = (device const vd4_t *) (v + ((ic + NE*cc + ty)*args.nb21));
 
                         FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {

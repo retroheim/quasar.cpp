@@ -518,6 +518,27 @@ static ggml_type ggml_type_from_name(const std::string & s) {
     if (s == "iq4_nl") {
         return GGML_TYPE_IQ4_NL;
     }
+    if (s == "turbo2") {
+        return GGML_TYPE_TURBO2_0;
+    }
+    if (s == "turbo3") {
+        return GGML_TYPE_TURBO3_0;
+    }
+    if (s == "turbo4") {
+        return GGML_TYPE_TURBO4_0;
+    }
+    if (s == "turbo5") {
+        return GGML_TYPE_TURBO5_0;
+    }
+    if (s == "turbo6") {
+        return GGML_TYPE_TURBO6_0;
+    }
+    if (s == "tq3_1s") {
+        return GGML_TYPE_TQ3_1S;
+    }
+    if (s == "tq4_1s") {
+        return GGML_TYPE_TQ4_1S;
+    }
 
     return GGML_TYPE_COUNT;
 }
@@ -1527,8 +1548,14 @@ struct test {
         cpu_mask       = inst.cpu_mask;
         cpu_strict     = inst.cpu_strict;
         poll           = inst.poll;
-        type_k         = inst.type_k;
-        type_v         = inst.type_v;
+        // report the *effective* cache types, not just what was requested: some memory
+        // implementations silently rewrite the requested type at context-creation time
+        // (e.g. TurboQuant auto-asymmetric upgrading K to q8_0 for high-GQA-ratio models).
+        // fall back to the requested type when the memory has no single meaningful K/V type.
+        const ggml_type eff_type_k = llama_get_kv_cache_type_k(ctx);
+        const ggml_type eff_type_v = llama_get_kv_cache_type_v(ctx);
+        type_k         = eff_type_k != GGML_TYPE_COUNT ? eff_type_k : inst.type_k;
+        type_v         = eff_type_v != GGML_TYPE_COUNT ? eff_type_v : inst.type_v;
         n_gpu_layers   = inst.n_gpu_layers;
         n_cpu_moe      = inst.n_cpu_moe;
         split_mode     = inst.split_mode;

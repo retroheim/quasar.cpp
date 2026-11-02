@@ -18,6 +18,7 @@ __all__ = [
 
 TEXT_MODEL_MAP: dict[str, str] = {
     "NEOChatModel": "sensenova_u1",
+    "FishOmniBackboneForCausalLM": "fish_omni",
     "AfmoeForCausalLM": "afmoe",
     "LagunaForCausalLM": "laguna",
     "FlintForCausalLM": "flint",
@@ -75,6 +76,8 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Lfm2DSparkDraftModel": "qwen",
     "LingDSparkModel": "qwen",
     "DeepseekV4ForCausalLM": "deepseek",
+    "DFlashLagunaForCausalLM": "laguna",
+
     "DeepseekV4DSparkModel": "deepseek",
     "DeepseekV41ForCausalLM": "deepseek41",
     "DistilBertForMaskedLM": "bert",
@@ -95,7 +98,6 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Exaone4ForCausalLM": "exaone",
     "ExaoneForCausalLM": "exaone",
     "ExaoneMoEForCausalLM": "exaone",
-    "ExaoneMoeForCausalLM": "exaone",
     "FalconForCausalLM": "falcon",
     "FalconH1ForCausalLM": "falcon_h1",
     "FalconMambaForCausalLM": "mamba",
