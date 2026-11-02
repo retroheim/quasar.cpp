@@ -1843,6 +1843,45 @@ void ggml_cpu_set_mmid_expert_kernel(ggml_cpu_mmid_expert_kernel_t fn) {
     g_mmid_expert_kernel = fn;
 }
 
+#if defined(GGML_IQK_AVX2)
+// built-in per-expert kernel of pointer-table MUL_MAT_ID nodes: the ik_llama.cpp AVX2 multi-column tiles over all
+// rows of one expert (decoded once per group of up to 16 (token, slot) pairs), each thread taking a range of rows.
+// The decision depends only on the type and the number of mapped rows, so it is the same on all threads.
+static bool ggml_cpu_iqk_mmid_expert_kernel(
+        enum ggml_type type_a, int64_t ne00, int64_t ne01, const void * a, size_t nb01,
+        enum ggml_type type_b, const void * b, size_t row_size_b, int64_t ne11,
+        float * dst, size_t nb1, size_t nb2,
+        const int32_t * row_mapping, int64_t n_rows,
+        int ith, int nth) {
+    GGML_UNUSED(type_b);
+    enum { max_cols = 16 };
+    // only types whose tile kernel is used at every column count (the ik_llama.cpp types): for the k-quants with a
+    // column threshold the chunked built-in path makes the same tile/vec_dot choice as the plain op, which keeps
+    // pointer-table results bit-identical to it
+    if (!iqk_mul_mat_supported(type_a, 1)) {
+        return false;
+    }
+    const int64_t ir0 = ne01*ith/nth;
+    const int64_t ir1 = ne01*(ith + 1)/nth;
+    if (ir0 >= ir1) {
+        return true;
+    }
+    const void * ys[max_cols];
+    float      * ds[max_cols];
+    for (int64_t c0 = 0; c0 < n_rows; c0 += max_cols) {
+        const int nc = (int) MIN(n_rows - c0, (int64_t) max_cols);
+        for (int c = 0; c < nc; ++c) {
+            const int32_t i1 = row_mapping[2*(c0 + c) + 0];
+            const int32_t i2 = row_mapping[2*(c0 + c) + 1];
+            ys[c] = (const char *) b + ((i1 % ne11) + i2*ne11)*row_size_b;
+            ds[c] = (float *) ((char *) dst + i1*nb1 + i2*nb2) + ir0;
+        }
+        iqk_mul_mat_tile(type_a, (int) ne00, (const char *) a + ir0*nb01, nb01, (int) (ir1 - ir0), nc, ys, ds);
+    }
+    return true;
+}
+#endif
+
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
     void * ptr = *p;
@@ -1992,9 +2031,15 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         // an external per-expert kernel (ggml_cpu_set_mmid_expert_kernel) for pointer-table nodes
-        if (expert_table && g_mmid_expert_kernel && (src1_cont || src1->type != vec_dot_type)) {
+        ggml_cpu_mmid_expert_kernel_t expert_kernel = g_mmid_expert_kernel;
+#if defined(GGML_IQK_AVX2)
+        if (!expert_kernel && !params->use_ref) {
+            expert_kernel = ggml_cpu_iqk_mmid_expert_kernel;
+        }
+#endif
+        if (expert_table && expert_kernel && (src1_cont || src1->type != vec_dot_type)) {
             const void * wdata_k = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-            if (g_mmid_expert_kernel(type, ne00, ne01, ggml_mmid_expert_data(src0, expert_table, cur_a), nb01,
+            if (expert_kernel(type, ne00, ne01, ggml_mmid_expert_data(src0, expert_table, cur_a), nb01,
                         vec_dot_type, wdata_k, ggml_row_size(vec_dot_type, ne10), ne11,
                         (float *) dst->data, nb1, nb2,
                         (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), cne1, ith, nth)) {

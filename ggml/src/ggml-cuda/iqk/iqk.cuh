@@ -36,6 +36,7 @@ struct ggml_cuda_iqk_mmvq_args {
     const void    * vy;              // src1 quantized to plain block_q8_1, rows padded to nrows_y
     float         * dst;
     const int32_t * ids;             // MUL_MAT_ID expert ids, nullptr for MUL_MAT
+    const int64_t * expert_table;    // MUL_MAT_ID per-expert pointer table (device-readable addresses), or nullptr
     int             ncols_x;         // src0 ne00
     int             nrows_x;         // src0 ne01
     int             nrows_y;         // padded src1 row length (elements)

@@ -269,6 +269,8 @@ int main() {
     const ggml_type types[] = {
         GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
         GGML_TYPE_PQ2_0, GGML_TYPE_TQ4_1S,
+        // ik_llama.cpp types (AVX2 iqk tiles on AVX2 builds, through the built-in per-expert kernel)
+        GGML_TYPE_Q6_0, GGML_TYPE_IQ4_K, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ2_KS, GGML_TYPE_IQ3_K, GGML_TYPE_IQ2_KL,
     };
 
     int n_fail = 0;
@@ -284,7 +286,7 @@ int main() {
         }
     }
 
-    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_PQ2_0 }) {
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_PQ2_0, GGML_TYPE_IQ4_KS }) {
         n_fail += run_case_null_and_kernel(backend, type, seed++);
         n_run++;
     }

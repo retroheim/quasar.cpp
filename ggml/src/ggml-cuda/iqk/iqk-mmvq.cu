@@ -628,6 +628,7 @@ template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda>
 __launch_bounds__(4*WARP_SIZE, 1)
 static __global__ void iqk_mul_mat_vec_q_id(
     const char * __restrict__ vx, const char * __restrict__ vy, float * __restrict__ dst, const int32_t * __restrict__ ids,
+    const int64_t * __restrict__ expert_table,
     const int ncols_x, const int nrows_y, const int nrows_dst, const int64_t row_size,
     const int64_t nb02, const int n_ids, const int64_t ids_stride, const int ne11,
     const int64_t y_row_bytes, const int64_t dst_s1, const int64_t dst_s2) {
@@ -637,8 +638,14 @@ static __global__ void iqk_mul_mat_vec_q_id(
     if (i02 < 0) {
         return;
     }
+    // per-expert pointer table: expert i02 lives at table[i02] (VRAM slot or mapped host memory); NULL = computed
+    // elsewhere, its dst rows stay zero (the caller clears dst)
+    const char * x = expert_table ? (const char *) expert_table[i02] : vx + i02*nb02;
+    if (x == nullptr) {
+        return;
+    }
     iqk_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, 1>(
-        vx + i02*nb02, vy + ((k % ne11) + t*ne11)*y_row_bytes, dst + k*dst_s1 + t*dst_s2,
+        x, vy + ((k % ne11) + t*ne11)*y_row_bytes, dst + k*dst_s1 + t*dst_s2,
         ncols_x, nrows_y, nrows_dst, row_size);
 }
 
@@ -650,7 +657,7 @@ static void iqk_mul_mat_vec_q_cuda(const ggml_cuda_iqk_mmvq_args & a, cudaStream
         const dim3 block_nums(a.nrows_x, a.n_ids*a.n_tokens, 1);
         const dim3 block_dims(WARP_SIZE, 4, 1);
         iqk_mul_mat_vec_q_id<type, vdr, vec_dot_q_cuda><<<block_nums, block_dims, 0, stream>>>(
-            (const char *) a.vx, (const char *) a.vy, a.dst, a.ids,
+            (const char *) a.vx, (const char *) a.vy, a.dst, a.ids, a.expert_table,
             a.ncols_x, a.nrows_y, a.nrows_dst, row_size,
             a.nb02, a.n_ids, a.ids_stride, a.ne11, a.y_row_bytes, a.dst_s1, a.dst_s2);
         return;
@@ -734,6 +741,12 @@ void ggml_cuda_iqk_mul_mat_vec_q(ggml_backend_cuda_context & ctx, const ggml_ten
         a.vy          = src1_q8_1.get();
         a.dst         = (float *) dst->data;
         a.ids         = (const int32_t *) ids->data;
+        if (const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst)) {
+            GGML_ASSERT(expert_table->type == GGML_TYPE_I64 && ggml_nelements(expert_table) == ne02);
+            a.expert_table = (const int64_t *) expert_table->data;
+            // skipped (negative id / NULL entry) rows must read as zero
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+        }
         a.nrows_dst   = (int) ne0;
         a.n_ids       = (int) ids->ne[0];
         a.n_tokens    = (int) ids->ne[1];

@@ -14076,7 +14076,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // per-expert pointer table (tiered expert residency): small batches hit MMVQ (TQ: the device-routed TQ matvec),
     // large ones MMQ / the sorted fallback
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
-                         GGML_TYPE_PQ2_0, GGML_TYPE_TQ4_1S, GGML_TYPE_TQ3_1S}) {
+                         GGML_TYPE_PQ2_0, GGML_TYPE_TQ4_1S, GGML_TYPE_TQ3_1S,
+                         GGML_TYPE_Q6_0, GGML_TYPE_IQ4_K, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ2_KL}) {
         for (int n : {1, 4, 32, 128}) {
             test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256));
         }
