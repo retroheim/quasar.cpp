@@ -1,0 +1,15 @@
+{
+  "backend": "Vulkan0",
+  "commit": "88c30afea",
+  "date": "2026-11-02",
+  "host": "helios",
+  "model": "llama-dense.gguf",
+  "tok_s": {
+    "pp512 f16/f16": 156620.51,
+    "pp512 q8_0/q8_0": 6917.06,
+    "pp512 turbo3/turbo3": 45762.68,
+    "tg128 f16/f16": 1021.05,
+    "tg128 q8_0/q8_0": 771.33,
+    "tg128 turbo3/turbo3": 927.02
+  }
+}

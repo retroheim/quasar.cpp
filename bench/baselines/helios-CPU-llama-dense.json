@@ -1,0 +1,15 @@
+{
+  "backend": "CPU",
+  "commit": "88c30afea",
+  "date": "2026-11-02",
+  "host": "helios",
+  "model": "llama-dense.gguf",
+  "tok_s": {
+    "pp512 f16/f16": 2875.42,
+    "pp512 q8_0/q8_0": 1782.02,
+    "pp512 turbo3/turbo3": 2832.7,
+    "tg128 f16/f16": 4.55,
+    "tg128 q8_0/q8_0": 7.5,
+    "tg128 turbo3/turbo3": 31.71
+  }
+}
