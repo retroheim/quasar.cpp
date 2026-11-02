@@ -1,0 +1,618 @@
+# quasar.cpp patch surface
+
+What this fork changes on top of its sources, why, and which side wins when a sync conflicts.
+Read this before resolving any conflict from `scripts/sync-upstreams.sh merge`.
+
+quasar.cpp is built as:
+
+1. **PrismML** `prism` (github.com/PrismML-Eng/llama.cpp) — the base. It carries upstream
+   ggml-org/llama.cpp and adds the Prism quants (PQ2_0, PTQ1_0), FWHT/Hadamard kernels, Hopper
+   kernels, GDN replay and the GPU MoE expert cache.
+2. **TheTom turboquant** `feature/turboquant-kv-cache` (github.com/TheTom/llama-cpp-turboquant) —
+   merged on top (merge commit `6cc60d6d6`). TurboQuant KV cache, TQ weights, ConvRot, kv-stream.
+3. **Ports** from ik_llama.cpp and ideas from InferSSD, done as our own commits (never merged).
+4. **quasar features**: tiered expert residency (`feat/expert-residency-*`), sync infrastructure.
+
+ggml-org master arrives through PrismML. Merge it directly only with `--with-ggml`, and only
+when PrismML lags far behind.
+
+## Rule for new work: new files + thin hooks
+
+Every line we change in a file owned by a source fork is a potential conflict on every sync.
+
+- Put feature logic in **new files** (`src/llama-expert-*.cpp`, `ggml/src/ggml-cuda/<feature>.cu`,
+  `tools/<tool>/`), named so they can never collide with upstream additions.
+- Touch upstream-owned files only for **hooks**: a call, a struct field, an enum value, a switch
+  case, a CMake source list entry. Keep each hook a few lines and greppable (name the feature in a
+  short comment).
+- New enum values (ggml types, ops, ftypes, CLI options) go at the **end** of the enum or in a
+  reserved numeric range, never in the middle of an upstream sequence.
+- Port features from hard forks (ik_llama, InferSSD) as our own commits; do not add them as merge
+  sources.
+- When a port has to change an upstream function body, record it in the table below.
+
+## Which side wins
+
+| area | files | origin | why we diverge | wins on conflict |
+|---|---|---|---|---|
+| ggml core / ABI (`ggml.h`, `ggml.c`, `gguf-py/constants.py`, `llama.h` ftypes) | 6 | turboquant | turbo/TQ/ConvRot types, `GGML_OP_TURBO_WHT`, ftype names | **merge both**; numeric IDs follow the ABI table below, never renumber |
+| CPU / quants | 7 | turboquant | turbo/TQ/ConvRot quantize, dequantize and vec_dot; grouped quantized-KV FA | PrismML for shared code; keep turbo/TQ/CR additions |
+| ggml backend / scheduler | 4 | turboquant | TheTom MoE-cache provider registry (dormant; expert residency will remove it) | PrismML |
+| CUDA / HIP | 116 | turboquant (+6 quasar) | turbo FA vec/MMA instances, TQ MMVQ/MMQ, ConvRot, moe-devsort, kv-stream partials; fused turbo MMA decode port (`a9db4156d`) | PrismML for kernels it owns (MMA, MMQ templates, FWHT, Hopper); keep turbo/TQ dispatch and instances |
+| Vulkan | 23 | turboquant (+3 merge) | turbo/TQ dequant, FA, set_rows, turbo_wht; f32 accumulation for quantized KV in FA | PrismML for pipeline creation; keep turbo/TQ paths |
+| Metal | 19 | turboquant (+9 merge) | TheTom monolithic `ggml-metal.metal` ported into PrismML's split `kernels/` layout | PrismML layout; turbo kernels stay in `kernels/turbo*.metal`, `kernels/fa_*turbo.metal` |
+| SYCL | 34 | turboquant | turbo set_rows/FA, Arc B70 launch geometry | PrismML |
+| KV cache / memory | 15 | turboquant | turbo KV types, head padding, rotation tensors, layer-adaptive types, kv-stream arena | **merge both**; attention rotation policy below |
+| llama runtime / API | 15 | turboquant | decode phase API, kv-stream, turbo FA auto-enable, effective KV type getters | PrismML for MTP chain, GDN replay, MoE cache |
+| models / loader | 6 | turboquant | TQ/ConvRot ftype names and type maps, kv-stream ctor args | PrismML (upstream models are newer) |
+| common / CLI | 9 | turboquant (+6 quasar) | turbo cache types, kv-stream arena, adaptive MTP; suffix-tree speculation (`73d5a3f10`, `650922771`) | PrismML for arg structure; keep our flags |
+| tools / examples | 38 | turboquant (+5 quasar) | llama-bench turbo names, kv-stream-bench, quantize TQ/CR, server Anthropic effort, turboanchorkv; sweep-bench (`5fe234372`) | PrismML; keep tool additions |
+| tests | 16 | turboquant | turbo/TQ/CR test-backend-ops cases, fusion guards, kv-stream tests | merge both |
+| python / conversion | 7 | turboquant | constants for turbo/TQ/CR, laguna `DECODER_ARCH` key | PrismML for converters; keep constants |
+| CI / packaging, docs, scripts | 27 | turboquant | TheTom release workflow, docs | PrismML (private repo has no runners) |
+
+### Decisions that a sync must not undo
+
+- **Duplicate features resolve to PrismML.** GDN rollback replay (`ggml_gated_delta_net_replay`;
+  TheTom `emit_mode` dropped), MoE expert cache (`moe_cache_size`; TheTom `moe_cache_mode`, expert
+  heat and CUDA/Vulkan/Metal providers dropped), MTP chain (ARC-LAB `n_steps`), lazy-read naming
+  (`llama_lazy_mode`), session versions 11/4.
+- **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
+  per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
+  side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).
+- **Vulkan FA f32 accumulation** for every quantized K/V type (`ggml-vulkan.cpp`, f32acc predicate).
+  q8_0 at head size 128 produced inf with f16 accumulation on RADV (reproduced in test-backend-ops).
+- **CUDA `quantize_q8_1`** stores `ds.y = d * sum(q)` (TheTom `6000b3c66`, matches the CPU reference).
+- **CUDA PDL launches** in `fattn-common.cuh` are upstream's; TheTom's squash `5fd308947` reverted
+  them and must not be re-applied.
+- **Fused turbo MMA decode** uses PrismML's MMA kernel with a `type_V` template parameter and
+  PrismML's swizzle. TheTom's `fattn-swizzle.cuh` layout is unused. `GGML_TURBO_MMA_FUSED=0`
+  falls back to the VEC kernels.
+
+### Not ported from TheTom (revisit when it matters)
+
+- Vulkan rotated TQ `mul_mm_id` (MoE prefill with TQ3_1S/TQ4_1S falls back to f16 dequant).
+- Metal TurboFlash two-pass and fused block-dot paths (off upstream; corrupt on Apple10).
+- TheTom sm_86 D=256 ncols=8 MMA tiling (would also change f16 MMA; re-tune on a 3090).
+- kv-stream MMA prefill partial (`GGML_CUDA_KV_STREAM_MMA_PARTIAL`); D=640 MMA instances.
+- Server: restored-checkpoint co-batch defer, slot cache-key reuse, `--cache-ram -1` host bound.
+- EAGLE3/DFlash/Laguna-drafter ports and flags (upstream has its own speculative types).
+
+## Type-ID ABI
+
+Numeric IDs are part of the GGUF format. Never renumber an assigned ID; new types take a free ID
+from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
+
+| id | ggml_type | source | on disk |
+|---|---|---|---|
+| 41 | Q1_0 | upstream | yes |
+| 42 | Q2_0 (group 64) | upstream | yes |
+| 43 | *reserved* F8_E4M3 | upstream (not yet in PrismML) | — |
+| 44 | TURBO3_0 | TheTom | runtime KV only |
+| 45 | TQ3_1S | TheTom | yes |
+| 46 | TQ4_1S | TheTom | yes |
+| 47 | TURBO4_0 | TheTom | runtime KV only |
+| 48–50 | Q8_CR, Q5_CR, Q6_CR | TheTom ConvRot | yes |
+| 51, 52 | TURBO5_0, TURBO6_0 | TheTom | runtime KV only |
+| 53 | TURBO2_0 | TheTom, moved off 43 | runtime KV only |
+| 133 | Q6_0 | ik_llama (planned, `feat/ik-ports`) | yes |
+| 137–141 | IQ2_K, IQ3_K, IQ4_K, IQ5_K, IQ6_K | ik_llama (planned) | yes |
+| 142 | PQ2_0 (Prism group 128) | PrismML | yes |
+| 143 | PTQ1_0 (Prism ternary group 128) | PrismML | yes |
+| 144 | IQ4_KS | ik_llama (planned) | yes |
+| 145 | IQ2_KS | ik_llama (planned) | yes |
+| 146 | IQ4_KSS | ik_llama (planned) | yes |
+| 152 | IQ5_KS | ik_llama (planned) | yes |
+| 156 | IQ3_KS | ik_llama (planned) | yes |
+| 157 | IQ2_KL | ik_llama (planned) | yes |
+| | COUNT 144 today → 159 with the ik types | | |
+
+ik_llama runtime-only types (97–99, 136, 147–151) and repacked `_R*` types are never written to or
+read from GGUF. Known-but-unsupported ik IDs must fail with a clear error at load.
+
+Other enums:
+
+- `ggml_ftype`: PrismML PQ2_0 = 128, PTQ1_0 = 129; ConvRot Q8_CR/Q5_CR/Q6_CR = 130–132
+  (29 reserved for upstream F8_E4M3).
+- `llama_ftype`: PrismML PQ2_0 = 141, PQ2_0_LEGACY = 142, PTQ1_0 = 143; TheTom TQ3_1S = 150,
+  TQ4_1S = 151, Q8_CR = 152, Q5_CR = 153, Q6_CR = 154 (42 reserved for upstream F8_E4M3).
+- `ggml_op`: TheTom `GGML_OP_TURBO_WHT` is the last op, after PrismML's
+  `GGML_OP_GATED_DELTA_NET_REPLAY`.
+
+## Feature branches
+
+The expert residency work and the ik_llama ports live on feature branches until they land on
+`prism`. Their file lists are part of the generated appendix (snapshot at generation time).
+Expert residency follows the hook rule: logic in `src/llama-expert-*.{h,cpp}`, hooks in
+`llama-graph.cpp`, `llama-context.cpp`, `llama-model.cpp`, `include/llama.h`, `common/arg.cpp`,
+and the `MUL_MAT_ID` expert table in `ggml.h`/`ggml.c`, `ggml-cpu`, and CUDA `mmvq.cu`/`mmq.cu`.
+
+## Regenerating the appendix
+
+```sh
+scripts/quasar-patch-surface.sh prism \
+    --branch feat/expert-residency-p1 --branch feat/expert-residency-p2 \
+    --branch feat/expert-residency-p3 --branch feat/ik-ports > /tmp/appendix.md
+```
+
+Replace everything from the `<!-- generated by ... -->` line to the end of this file with the output. The curated tables above are
+maintained by hand; update them when a sync changes which side wins.
+
+## Appendix: generated file list
+
+Origin `turboquant` means the file is also changed on TheTom's branch; `quasar` lists our own
+commits that touch it; `merge` means the change exists only in the merge resolution.
+
+<!-- generated by scripts/quasar-patch-surface.sh prism (3fd24e65a) vs prismml/prism (5628c7338) -->
+
+| file | st | area | origin | quasar commits |
+|---|---|---|---|---|
+| `AGENTS.md` | M | docs | turboquant |  |
+| `benchmarks/benchmark_kv_memory.py` | A | other | turboquant |  |
+| `benchmarks/benchmark_kv_stream.py` | A | other | turboquant |  |
+| `benchmarks/benchmark_kv_type_matrix.py` | A | other | turboquant |  |
+| `benchmarks/README.md` | A | docs | turboquant |  |
+| `common/arg.cpp` | M | common / CLI | turboquant+quasar | 73d5a3f10 |
+| `common/chat-auto-parser-generator.cpp` | M | common / CLI | turboquant |  |
+| `common/CMakeLists.txt` | M | common / CLI | quasar | 73d5a3f10 |
+| `common/common.cpp` | M | common / CLI | turboquant |  |
+| `common/common.h` | M | common / CLI | turboquant+quasar | 73d5a3f10 |
+| `common/speculative-adaptive.h` | A | common / CLI | turboquant |  |
+| `common/speculative.cpp` | M | common / CLI | turboquant+quasar | 650922771 73d5a3f10 |
+| `common/suffix-tree.cpp` | A | common / CLI | quasar | 73d5a3f10 |
+| `common/suffix-tree.h` | A | common / CLI | quasar | 73d5a3f10 |
+| `conversion/fish_omni.py` | A | python / conversion | turboquant |  |
+| `conversion/__init__.py` | M | python / conversion | turboquant |  |
+| `conversion/laguna.py` | M | python / conversion | turboquant |  |
+| `docs/backend/MOE-CACHE.md` | A | docs | turboquant |  |
+| `docs/KV-cache-quantization.md` | A | docs | turboquant |  |
+| `docs/kv-stream.md` | A | docs | turboquant |  |
+| `docs/quality-benchmarks.md` | A | docs | turboquant |  |
+| `docs/speculative.md` | M | docs | turboquant |  |
+| `examples/CMakeLists.txt` | M | tools / examples | turboquant |  |
+| `examples/drama3/backbone.cpp` | A | tools / examples | turboquant |  |
+| `examples/drama3/check_runtime.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/CMakeLists.txt` | A | tools / examples | turboquant |  |
+| `examples/drama3/compare_teacher.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/encode_reference.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/external_audio.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/packed_to_gguf.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/prepare_backbone.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/README.md` | A | tools / examples | turboquant |  |
+| `examples/drama3/requirements-runtime.lock` | A | tools / examples | turboquant |  |
+| `examples/drama3/runtime_assets.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/setup_runtime.sh` | A | tools / examples | turboquant |  |
+| `examples/drama3/test_conversion.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/test_native_bridge.py` | A | tools / examples | turboquant |  |
+| `examples/drama3/test_runtime_assets.py` | A | tools / examples | turboquant |  |
+| `examples/turboanchorkv/CMakeLists.txt` | A | tools / examples | turboquant |  |
+| `examples/turboanchorkv/make-needle-prompt.py` | A | tools / examples | turboquant |  |
+| `examples/turboanchorkv/README.md` | A | tools / examples | turboquant |  |
+| `examples/turboanchorkv/turboanchorkv.cpp` | A | tools / examples | turboquant |  |
+| `ggml/include/ggml-cuda.h` | M | ggml core / ABI | turboquant |  |
+| `ggml/include/ggml.h` | M | ggml core / ABI | turboquant |  |
+| `ggml/include/ggml-rpc.h` | M | ggml core / ABI | turboquant |  |
+| `ggml/include/ggml-vulkan.h` | M | ggml core / ABI | turboquant |  |
+| `ggml/src/CMakeLists.txt` | M | ggml other | turboquant |  |
+| `ggml/src/ggml-backend.cpp` | M | ggml backend / scheduler | turboquant |  |
+| `ggml/src/ggml-backend-meta.cpp` | M | ggml backend / scheduler | turboquant |  |
+| `ggml/src/ggml-backend-moe-cache.h` | A | ggml backend / scheduler | turboquant |  |
+| `ggml/src/ggml-backend-reg.cpp` | M | ggml backend / scheduler | turboquant |  |
+| `ggml/src/ggml.c` | M | ggml core / ABI | turboquant |  |
+| `ggml/src/ggml-common.h` | M | ggml core / ABI | turboquant |  |
+| `ggml/src/ggml-cpu/ggml-cpu.c` | M | CPU / quants | turboquant |  |
+| `ggml/src/ggml-cpu/ggml-cpu-impl.h` | M | CPU / quants | turboquant |  |
+| `ggml/src/ggml-cpu/ops.cpp` | M | CPU / quants | turboquant |  |
+| `ggml/src/ggml-cpu/ops.h` | M | CPU / quants | turboquant |  |
+| `ggml/src/ggml-cuda/chain.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/chain.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/CMakeLists.txt` | M | CUDA / HIP | turboquant+quasar | a9db4156d |
+| `ggml/src/ggml-cuda/common.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/convert.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/convrot.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/convrot.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/cpy.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/dequantize.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/dsv4-hc.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/fattn-common.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/fattn.cu` | M | CUDA / HIP | turboquant+quasar | a9db4156d |
+| `ggml/src/ggml-cuda/fattn.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/fattn-mma-f16.cuh` | M | CUDA / HIP | turboquant+quasar | a9db4156d |
+| `ggml/src/ggml-cuda/fattn-mma-turbo.cuh` | A | CUDA / HIP | turboquant+quasar | a9db4156d |
+| `ggml/src/ggml-cuda/fattn-swizzle.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/fattn-tile.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/fattn-tile.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/fattn-vec.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/getrows.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/ggml-cuda-kv-stream-testing.h` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/kv-stream-span-tuner.h` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmq-config-cdna.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmq-config-rdna2.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmq-config-rdna3.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmq.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmq.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmq-load-tiles.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmv-cr.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmv-cr.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmvf.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmvq.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmvq.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmvq-tq.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/mmvq-tq.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/moe-devsort.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/moe-devsort.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/quantize.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/set-rows.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/set-rows.cuh` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq128-ncols1_1-ncols2_8.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq128-ncols1_2-ncols2_4.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq128-ncols1_2-ncols2_8.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq128-ncols1_4-ncols2_2.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq128-ncols1_4-ncols2_4.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq128-ncols1_4-ncols2_8.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq128-ncols1_8-ncols2_1.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq256-ncols1_1-ncols2_8.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq256-ncols1_2-ncols2_4.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq256-ncols1_2-ncols2_8.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq256-ncols1_4-ncols2_2.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq256-ncols1_4-ncols2_4.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq256-ncols1_4-ncols2_8.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-mma-turbo-instance-dkq256-ncols1_8-ncols2_1.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-tile-instance-dkq640-dv512.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-turbo2_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-turbo3_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-turbo4_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-turbo5_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-f16-turbo6_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-bf16.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-f16.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-q8_0.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-turbo2_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-turbo3_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-turbo4_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-turbo5_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-q8_0-turbo6_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-f16.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-q8_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-turbo2_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-turbo3_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-turbo4_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-turbo5_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo2_0-turbo6_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-f16.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-q8_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-turbo2_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-turbo3_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-turbo4_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-turbo5_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo3_0-turbo6_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-f16.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-q8_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-turbo2_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-turbo3_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-turbo4_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-turbo5_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo4_0-turbo6_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo5_0-f16.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo5_0-q8_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo5_0-turbo2_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo5_0-turbo3_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo5_0-turbo4_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo5_0-turbo5_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo5_0-turbo6_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo6_0-f16.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo6_0-q8_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo6_0-turbo2_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo6_0-turbo3_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo6_0-turbo4_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo6_0-turbo5_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/fattn-vec-instance-turbo6_0-turbo6_0.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/generate_cu_files.py` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/template-instances/mmq-instance-tq4_1s.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/top-k.cu` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/turbo-innerq.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/turbo-innerq.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/turbo-quant.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/turbo-wht.cu` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/turbo-wht.cuh` | A | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/vendors/hip.h` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-cuda/vendors/musa.h` | M | CUDA / HIP | turboquant |  |
+| `ggml/src/ggml-hip/CMakeLists.txt` | M | CUDA / HIP | turboquant+quasar | a9db4156d |
+| `ggml/src/ggml-metal/CMakeLists.txt` | M | Metal | turboquant |  |
+| `ggml/src/ggml-metal/ggml-metal-common.cpp` | M | Metal | merge |  |
+| `ggml/src/ggml-metal/ggml-metal.cpp` | M | Metal | turboquant |  |
+| `ggml/src/ggml-metal/ggml-metal-device.cpp` | M | Metal | turboquant |  |
+| `ggml/src/ggml-metal/ggml-metal-device.h` | M | Metal | turboquant |  |
+| `ggml/src/ggml-metal/ggml-metal-device.m` | M | Metal | turboquant |  |
+| `ggml/src/ggml-metal/ggml-metal-impl.h` | M | Metal | turboquant |  |
+| `ggml/src/ggml-metal/ggml-metal-ops.cpp` | M | Metal | turboquant |  |
+| `ggml/src/ggml-metal/ggml-metal-ops.h` | M | Metal | turboquant |  |
+| `ggml/src/ggml-metal/kernels/fa_turbo.metal` | A | Metal | merge |  |
+| `ggml/src/ggml-metal/kernels/fa_vec_common.metal` | M | Metal | merge |  |
+| `ggml/src/ggml-metal/kernels/fa_vec_turbo.metal` | A | Metal | merge |  |
+| `ggml/src/ggml-metal/kernels/mul_mm.metal` | M | Metal | merge |  |
+| `ggml/src/ggml-metal/kernels/mul_mv.metal` | M | Metal | merge |  |
+| `ggml/src/ggml-metal/kernels/quantize.metal` | M | Metal | merge |  |
+| `ggml/src/ggml-metal/kernels/turbo.h` | A | Metal | merge |  |
+| `ggml/src/ggml-metal/kernels/turbo.metal` | A | Metal | merge |  |
+| `ggml/src/ggml-metal/turbo-matrices.h` | A | Metal | turboquant |  |
+| `ggml/src/ggml-metal/turbo-wht.h` | A | Metal | turboquant |  |
+| `ggml/src/ggml-moe-cache-common.h` | A | ggml other | turboquant |  |
+| `ggml/src/ggml-musa/CMakeLists.txt` | M | CUDA / HIP | quasar | a9db4156d |
+| `ggml/src/ggml-quants.c` | M | CPU / quants | turboquant |  |
+| `ggml/src/ggml-quants.h` | M | CPU / quants | turboquant |  |
+| `ggml/src/ggml-sycl/CMakeLists.txt` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/common.hpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/convert.cpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/cpy.cpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/fattn-common.hpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/fattn.cpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/fattn-vec.hpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/mmvq.cpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/set_rows.cpp` | M | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-f16-turbo2_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-f16-turbo3_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-f16-turbo4_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-q8_0-turbo2_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-q8_0-turbo3_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-q8_0-turbo4_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo2_0-f16.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo2_0-q8_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo2_0-turbo2_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo2_0-turbo3_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo2_0-turbo4_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo3_0-f16.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo3_0-q8_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo3_0-turbo2_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo3_0-turbo3_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo3_0-turbo4_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo4_0-f16.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo4_0-q8_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo4_0-turbo2_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo4_0-turbo3_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-turbo4_0-turbo4_0.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/turbo-quant.hpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/turbo-wht.cpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-sycl/turbo-wht.hpp` | A | SYCL | turboquant |  |
+| `ggml/src/ggml-turbo-quant.c` | A | CPU / quants | turboquant |  |
+| `ggml/src/ggml-vulkan/ggml-vulkan.cpp` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/ggml-vulkan-types.h` | M | Vulkan | merge |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/copy_from_quant.comp` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_1s.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq4_1s.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/dequant_turbo2_0.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/dequant_turbo3_0.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/dequant_turbo4_0.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/fa_types.glsl` | M | Vulkan | merge |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm2.comp` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/ggml_type_ids.glsl` | M | Vulkan | merge |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq3_1s.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq4_1s.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/tq_rotate_act.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/turbo_wht.comp` | A | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/types.glsl` | M | Vulkan | turboquant |  |
+| `ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp` | M | Vulkan | turboquant |  |
+| `gguf-py/gguf/constants.py` | M | python / conversion | turboquant |  |
+| `gguf-py/gguf/gguf_writer.py` | M | python / conversion | turboquant |  |
+| `gguf-py/gguf/quants.py` | M | python / conversion | turboquant |  |
+| `gguf-py/gguf/tensor_mapping.py` | M | python / conversion | turboquant |  |
+| `.github/actions/windows-setup-openvino/action.yml` | D | CI / packaging | turboquant |  |
+| `.github/FUNDING.yml` | A | CI / packaging | turboquant |  |
+| `.github/labeler.yml` | M | CI / packaging | turboquant |  |
+| `.github/workflows/build-apple.yml` | M | CI / packaging | turboquant |  |
+| `.github/workflows/build-cann.yml` | M | CI / packaging | turboquant |  |
+| `.github/workflows/build-openvino.yml` | M | CI / packaging | turboquant |  |
+| `.github/workflows/docker.yml` | M | CI / packaging | turboquant |  |
+| `.github/workflows/hip-quality-check.yml` | M | CI / packaging | turboquant |  |
+| `.github/workflows/release.yml` | M | CI / packaging | turboquant |  |
+| `.github/workflows/server-self-hosted.yml` | M | CI / packaging | turboquant |  |
+| `.github/workflows/tqp-linux-release.yml` | A | CI / packaging | turboquant |  |
+| `.github/workflows/tqp-release.yml` | A | CI / packaging | turboquant |  |
+| `.github/workflows/ui-publish.yml` | M | CI / packaging | turboquant |  |
+| `include/llama.h` | M | llama runtime / API | turboquant |  |
+| `scripts/hip/gcn-cdna-vgpr-check.py` | M | scripts | turboquant |  |
+| `scripts/ppl_test.sh` | A | scripts | turboquant |  |
+| `skills/add-new-model/SKILL.md` | M | docs | turboquant |  |
+| `skills/code-review/SKILL.md` | M | docs | turboquant |  |
+| `src/CMakeLists.txt` | M | llama runtime / API | turboquant |  |
+| `src/llama-batch.h` | M | llama runtime / API | turboquant |  |
+| `src/llama-chat.cpp` | M | llama runtime / API | turboquant |  |
+| `src/llama-chat.h` | M | llama runtime / API | turboquant |  |
+| `src/llama-context.cpp` | M | llama runtime / API | turboquant |  |
+| `src/llama-context.h` | M | llama runtime / API | turboquant |  |
+| `src/llama-cparams.h` | M | llama runtime / API | turboquant |  |
+| `src/llama.cpp` | M | llama runtime / API | turboquant |  |
+| `src/llama-ext.h` | M | llama runtime / API | turboquant |  |
+| `src/llama-graph.cpp` | M | llama runtime / API | turboquant |  |
+| `src/llama-impl.h` | M | llama runtime / API | turboquant |  |
+| `src/llama-kv-cache.cpp` | M | KV cache / memory | turboquant |  |
+| `src/llama-kv-cache-dsv4.cpp` | M | KV cache / memory | turboquant |  |
+| `src/llama-kv-cache-dsv4.h` | M | KV cache / memory | turboquant |  |
+| `src/llama-kv-cache.h` | M | KV cache / memory | turboquant |  |
+| `src/llama-kv-cache-iswa.cpp` | M | KV cache / memory | turboquant |  |
+| `src/llama-kv-cache-iswa.h` | M | KV cache / memory | turboquant |  |
+| `src/llama-kv-stream-config.cpp` | A | KV cache / memory | turboquant |  |
+| `src/llama-kv-stream-config.h` | A | KV cache / memory | turboquant |  |
+| `src/llama-kv-stream-plan.cpp` | A | KV cache / memory | turboquant |  |
+| `src/llama-kv-stream-plan.h` | A | KV cache / memory | turboquant |  |
+| `src/llama-memory.h` | M | KV cache / memory | turboquant |  |
+| `src/llama-memory-hybrid.cpp` | M | KV cache / memory | turboquant |  |
+| `src/llama-memory-hybrid.h` | M | KV cache / memory | turboquant |  |
+| `src/llama-memory-hybrid-iswa.cpp` | M | KV cache / memory | turboquant |  |
+| `src/llama-memory-hybrid-iswa.h` | M | KV cache / memory | turboquant |  |
+| `src/llama-model.cpp` | M | models / loader | turboquant |  |
+| `src/llama-model-loader.cpp` | M | models / loader | turboquant |  |
+| `src/llama-quant.cpp` | M | llama runtime / API | turboquant |  |
+| `src/llama-vocab.cpp` | M | models / loader | turboquant |  |
+| `src/models/glm-dsa.cpp` | M | models / loader | turboquant |  |
+| `src/models/laguna.cpp` | M | models / loader | turboquant |  |
+| `src/models/qwen35moe.cpp` | M | models / loader | turboquant |  |
+| `src/turbo-rotation-data-32.h` | A | llama runtime / API | turboquant |  |
+| `src/turbo-rotation-data.h` | A | llama runtime / API | turboquant |  |
+| `tests/CMakeLists.txt` | M | tests | turboquant |  |
+| `tests/llama-kv-stream-softmax.cpp` | A | tests | turboquant |  |
+| `tests/llama-kv-stream-softmax.h` | A | tests | turboquant |  |
+| `tests/test-arg-parser.cpp` | M | tests | turboquant |  |
+| `tests/test-backend-ops.cpp` | M | tests | turboquant |  |
+| `tests/test-drama3-rope.cpp` | A | tests | turboquant |  |
+| `tests/test-kv-stream-bench-config.cpp` | A | tests | turboquant |  |
+| `tests/test-kv-stream-config.cpp` | A | tests | turboquant |  |
+| `tests/test-kv-stream-cuda-attn.cpp` | A | tests | turboquant |  |
+| `tests/test-kv-stream-cuda-buffer.cpp` | A | tests | turboquant |  |
+| `tests/test-kv-stream-cuda-set-rows.cpp` | A | tests | turboquant |  |
+| `tests/test-kv-stream-plan.cpp` | A | tests | turboquant |  |
+| `tests/test-kv-stream-softmax.cpp` | A | tests | turboquant |  |
+| `tests/test-quantize-fns.cpp` | M | tests | turboquant |  |
+| `tests/test-speculative-adaptive.cpp` | A | tests | turboquant |  |
+| `tests/test-turbo-quant.c` | A | tests | turboquant |  |
+| `tools/cli/cli-context.cpp` | M | tools / examples | turboquant |  |
+| `tools/cli/README.md` | M | tools / examples | turboquant |  |
+| `tools/CMakeLists.txt` | M | tools / examples | turboquant+quasar | 5fe234372 |
+| `tools/kv-stream-bench/CMakeLists.txt` | A | tools / examples | turboquant |  |
+| `tools/kv-stream-bench/kv-stream-bench-config.cpp` | A | tools / examples | turboquant |  |
+| `tools/kv-stream-bench/kv-stream-bench-config.h` | A | tools / examples | turboquant |  |
+| `tools/kv-stream-bench/main.cpp` | A | tools / examples | turboquant |  |
+| `tools/llama-bench/llama-bench.cpp` | M | tools / examples | turboquant |  |
+| `tools/perplexity/perplexity.cpp` | M | tools / examples | turboquant |  |
+| `tools/quantize/quantize.cpp` | M | tools / examples | turboquant |  |
+| `tools/server/README.md` | M | tools / examples | turboquant |  |
+| `tools/server/server-chat.cpp` | M | tools / examples | turboquant |  |
+| `tools/server/server-context.cpp` | M | tools / examples | turboquant |  |
+| `tools/server/tests/unit/test_compat_anthropic.py` | M | tools / examples | turboquant |  |
+| `tools/sweep-bench/CMakeLists.txt` | A | tools / examples | quasar | 5fe234372 |
+| `tools/sweep-bench/README.md` | A | tools / examples | quasar | 5fe234372 |
+| `tools/sweep-bench/sweep-bench.cpp` | A | tools / examples | quasar | 650922771 5fe234372 |
+| `tools/sweep-bench/sweep-bench-plot.py` | A | tools / examples | quasar | 5fe234372 |
+
+### Branch `feat/expert-residency-p1` (3 commits ahead of prism)
+
+| file | st | area |
+|---|---|---|
+| `CMakeLists.txt` | M | other |
+| `common/arg.cpp` | M | common / CLI |
+| `common/common.cpp` | M | common / CLI |
+| `common/common.h` | M | common / CLI |
+| `include/llama.h` | M | llama runtime / API |
+| `src/CMakeLists.txt` | M | llama runtime / API |
+| `src/llama.cpp` | M | llama runtime / API |
+| `src/llama-expert-cache.cpp` | A | expert residency |
+| `src/llama-expert-cache.h` | A | expert residency |
+| `src/llama-expert-catalog.cpp` | A | expert residency |
+| `src/llama-expert-catalog.h` | A | expert residency |
+| `src/llama-expert-io.cpp` | A | expert residency |
+| `src/llama-expert-io.h` | A | expert residency |
+| `src/llama-expert-residency.cpp` | A | expert residency |
+| `src/llama-expert-residency.h` | A | expert residency |
+| `src/llama-model.cpp` | M | models / loader |
+| `src/llama-model.h` | M | models / loader |
+| `tests/CMakeLists.txt` | M | tests |
+| `tests/test-expert-residency.cpp` | A | tests |
+
+### Branch `feat/expert-residency-p2` (7 commits ahead of prism)
+
+| file | st | area |
+|---|---|---|
+| `CMakeLists.txt` | M | other |
+| `common/arg.cpp` | M | common / CLI |
+| `common/common.cpp` | M | common / CLI |
+| `common/common.h` | M | common / CLI |
+| `ggml/include/ggml.h` | M | ggml core / ABI |
+| `ggml/src/ggml-backend.cpp` | M | ggml backend / scheduler |
+| `ggml/src/ggml.c` | M | ggml core / ABI |
+| `ggml/src/ggml-cpu/ggml-cpu.c` | M | CPU / quants |
+| `ggml/src/ggml-cpu/ggml-cpu.cpp` | M | CPU / quants |
+| `ggml/src/ggml-cpu/tiled/tiled.cpp` | M | CPU / quants |
+| `ggml/src/ggml-cuda/common.cuh` | M | CUDA / HIP |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | M | CUDA / HIP |
+| `ggml/src/ggml-cuda/mmq.cu` | M | CUDA / HIP |
+| `ggml/src/ggml-cuda/mmq.cuh` | M | CUDA / HIP |
+| `ggml/src/ggml-cuda/mmvq.cu` | M | CUDA / HIP |
+| `ggml/src/ggml-impl.h` | M | ggml core / ABI |
+| `include/llama.h` | M | llama runtime / API |
+| `src/CMakeLists.txt` | M | llama runtime / API |
+| `src/llama-context.cpp` | M | llama runtime / API |
+| `src/llama-context.h` | M | llama runtime / API |
+| `src/llama.cpp` | M | llama runtime / API |
+| `src/llama-expert-cache.cpp` | A | expert residency |
+| `src/llama-expert-cache.h` | A | expert residency |
+| `src/llama-expert-catalog.cpp` | A | expert residency |
+| `src/llama-expert-catalog.h` | A | expert residency |
+| `src/llama-expert-io.cpp` | A | expert residency |
+| `src/llama-expert-io.h` | A | expert residency |
+| `src/llama-expert-residency.cpp` | A | expert residency |
+| `src/llama-expert-residency.h` | A | expert residency |
+| `src/llama-expert-runtime.cpp` | A | expert residency |
+| `src/llama-expert-runtime.h` | A | expert residency |
+| `src/llama-graph.cpp` | M | llama runtime / API |
+| `src/llama-graph.h` | M | llama runtime / API |
+| `src/llama-model.cpp` | M | models / loader |
+| `src/llama-model.h` | M | models / loader |
+| `tests/CMakeLists.txt` | M | tests |
+| `tests/test-backend-ops.cpp` | M | tests |
+| `tests/test-expert-residency.cpp` | A | tests |
+| `tests/test-llama-archs.cpp` | M | tests |
+| `tests/test-mul-mat-id-table.cpp` | A | tests |
+
+### Branch `feat/expert-residency-p3` (7 commits ahead of prism)
+
+| file | st | area |
+|---|---|---|
+| `CMakeLists.txt` | M | other |
+| `common/arg.cpp` | M | common / CLI |
+| `common/common.cpp` | M | common / CLI |
+| `common/common.h` | M | common / CLI |
+| `ggml/include/ggml.h` | M | ggml core / ABI |
+| `ggml/src/ggml-backend.cpp` | M | ggml backend / scheduler |
+| `ggml/src/ggml.c` | M | ggml core / ABI |
+| `ggml/src/ggml-cpu/ggml-cpu.c` | M | CPU / quants |
+| `ggml/src/ggml-cpu/ggml-cpu.cpp` | M | CPU / quants |
+| `ggml/src/ggml-cpu/tiled/tiled.cpp` | M | CPU / quants |
+| `ggml/src/ggml-cuda/common.cuh` | M | CUDA / HIP |
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | M | CUDA / HIP |
+| `ggml/src/ggml-cuda/mmq.cu` | M | CUDA / HIP |
+| `ggml/src/ggml-cuda/mmq.cuh` | M | CUDA / HIP |
+| `ggml/src/ggml-cuda/mmvq.cu` | M | CUDA / HIP |
+| `ggml/src/ggml-impl.h` | M | ggml core / ABI |
+| `include/llama.h` | M | llama runtime / API |
+| `src/CMakeLists.txt` | M | llama runtime / API |
+| `src/llama-context.cpp` | M | llama runtime / API |
+| `src/llama-context.h` | M | llama runtime / API |
+| `src/llama.cpp` | M | llama runtime / API |
+| `src/llama-expert-cache.cpp` | A | expert residency |
+| `src/llama-expert-cache.h` | A | expert residency |
+| `src/llama-expert-catalog.cpp` | A | expert residency |
+| `src/llama-expert-catalog.h` | A | expert residency |
+| `src/llama-expert-io.cpp` | A | expert residency |
+| `src/llama-expert-io.h` | A | expert residency |
+| `src/llama-expert-residency.cpp` | A | expert residency |
+| `src/llama-expert-residency.h` | A | expert residency |
+| `src/llama-expert-runtime.cpp` | A | expert residency |
+| `src/llama-expert-runtime.h` | A | expert residency |
+| `src/llama-graph.cpp` | M | llama runtime / API |
+| `src/llama-graph.h` | M | llama runtime / API |
+| `src/llama-model.cpp` | M | models / loader |
+| `src/llama-model.h` | M | models / loader |
+| `tests/CMakeLists.txt` | M | tests |
+| `tests/test-backend-ops.cpp` | M | tests |
+| `tests/test-expert-residency.cpp` | A | tests |
+| `tests/test-llama-archs.cpp` | M | tests |
+| `tests/test-mul-mat-id-table.cpp` | A | tests |
+
+### Branch `feat/ik-ports` (1 commits ahead of prism)
+
+| file | st | area |
+|---|---|---|
+| `ggml/src/gguf.cpp` | M | ggml core / ABI |
+| `src/llama-model-loader.cpp` | M | models / loader |
+| `src/llama-model-loader.h` | M | models / loader |
+| `src/models/deepseek41.cpp` | M | models / loader |
+| `tests/CMakeLists.txt` | M | tests |
+| `tests/test-gguf-ik-compat.cpp` | A | tests |
