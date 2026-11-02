@@ -1,12 +1,11 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
-// TheTom's fused turbo MMA decode path (fattn-mma-turbo.cuh) is built on its older flash_attn_ext_f16 kernel
-// (type_K/type_V template, fattn-swizzle.cuh layout) and is not ported to the PrismML/upstream MMA kernel yet.
-// Turbo KV caches use the VEC kernels until then. GGML_CUDA_TURBO_MMA_FUSED is never defined by the build.
-#ifdef GGML_CUDA_TURBO_MMA_FUSED
+// fused turbo MMA decode (turbo K/V read in place by the MMA kernel): NVIDIA Turing+ only, like the native
+// q4_0/q8_0 MMA variants; the instances are not built for HIP / MUSA.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "fattn-mma-turbo.cuh"
-#endif // GGML_CUDA_TURBO_MMA_FUSED
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -2738,7 +2737,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     }
 }
 
-#ifdef GGML_CUDA_TURBO_MMA_FUSED
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // ---------------------------------------------------------------------------
 // turbo4 fused MMA decode dispatch (mirrors the f16 switch helpers, type-parametric).
 // Only reached from the gate for turbo4 K==V, D in {128,256}, Q->ne[1] <= 4, turing MMA.
@@ -2822,7 +2821,7 @@ static bool ggml_cuda_turbo_mma_fused() {
     }();
     return v;
 }
-#endif // GGML_CUDA_TURBO_MMA_FUSED
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -3673,7 +3672,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return;
     }
 
-#ifdef GGML_CUDA_TURBO_MMA_FUSED
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Fused turbo MMA decode gate (DEFAULT ON, see ggml_cuda_turbo_mma_fused; GGML_TURBO_MMA_FUSED=0 disables).
     // Routes turbo2/3/4 K==V, D in {128,256}, decode (Q->ne[1] <= 4) onto the GQA-packed
     // MMA path (KV read once per head-group instead of per query head). Q is ALREADY
@@ -3741,7 +3740,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             }
         }
     }
-#endif // GGML_CUDA_TURBO_MMA_FUSED
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:

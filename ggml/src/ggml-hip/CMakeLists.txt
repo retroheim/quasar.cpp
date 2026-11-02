@@ -68,7 +68,7 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
 # Native q4_0/q8_0 K/V MMA instances are NVIDIA-only (ggml_cuda_fattn_mma_kv_native_supported).
 list(FILTER SRCS EXCLUDE REGEX "fattn-mma-f16-instance-q[48]_0-")
-# fused turbo MMA decode instances need fattn-mma-turbo.cuh, not ported to this MMA kernel (see fattn.cu)
+# Fused turbo MMA decode instances are NVIDIA-only (the fattn.cu turbo gate needs Turing MMA).
 list(FILTER SRCS EXCLUDE REGEX "fattn-mma-turbo-instance")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
