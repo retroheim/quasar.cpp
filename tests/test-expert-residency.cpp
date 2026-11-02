@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -292,6 +293,52 @@ static void test_blob_tier(const model_data & md, const fs::path & blob_dir, lla
     CHECK(s.failures == 0);
 }
 
+// hybrid recency + router-score eviction of the RAM tier: within the window of least recently used entries, the one
+// with the lowest (decayed) score goes first; window 1 is plain SLRU
+static void test_scored_eviction() {
+    auto layout_of = [](uint64_t n) {
+        return llama_expert_layout::compact({ n });
+    };
+    const uint64_t n = 64*1024;
+    const llama_expert_layout lay = layout_of(n);
+
+    for (int window : { 1, 8 }) {
+        llama_expert_ram_cache cache(lay.total*3, nullptr);
+        cache.set_score_policy(window, 0.5f);
+        std::vector<llama_expert_key> evicted;
+        auto on_evict = [&](const llama_expert_ram_cache::entry & e) { evicted.push_back(e.key); };
+        for (int32_t i = 0; i < 3; ++i) {
+            auto * e = cache.insert(llama_expert_make_key(0, i), lay, on_evict);
+            CHECK(e != nullptr);
+            e->state = llama_expert_ram_cache::READY;
+        }
+        // expert 0 is the least recently used, but it carries the most router weight
+        cache.add_score(cache.find(llama_expert_make_key(0, 0)), 2.0f);
+        cache.add_score(cache.find(llama_expert_make_key(0, 1)), 0.1f);
+        cache.add_score(cache.find(llama_expert_make_key(0, 2)), 1.0f);
+        auto * e3 = cache.insert(llama_expert_make_key(0, 3), lay, on_evict);
+        CHECK(e3 != nullptr);
+        CHECK(evicted.size() == 1);
+        if (evicted.size() == 1) {
+            CHECK(evicted[0] == llama_expert_make_key(0, window == 1 ? 0 : 1));
+        }
+        // scores age with the ticks
+        auto * e2 = cache.find(llama_expert_make_key(0, 2));
+        cache.tick();
+        cache.tick();
+        CHECK(std::fabs(cache.score(*e2) - 0.25f) < 1e-6f);
+        // pinned entries are never victims, even with the lowest score
+        if (window > 1) {
+            e3->state = llama_expert_ram_cache::READY;
+            e3->refs  = 1;
+            evicted.clear();
+            CHECK(cache.insert(llama_expert_make_key(0, 4), lay, on_evict) != nullptr);
+            CHECK(evicted.size() == 1 && evicted[0] != llama_expert_make_key(0, 3));
+            e3->refs = 0;
+        }
+    }
+}
+
 static void test_budget_and_pins(const model_data & md) {
     const auto cat = llama_expert_catalog::from_files(md.paths);
     const auto & layer = *cat.layer(2);
@@ -371,6 +418,8 @@ static void test_concurrency(const model_data & md, const fs::path & blob_dir, l
 }
 
 int main() {
+    test_scored_eviction();
+    printf("scored eviction\n");
 #if defined(_WIN32)
     printf("skipped on Windows\n");
     return 0;

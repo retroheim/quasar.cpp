@@ -1038,6 +1038,7 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         const char * route   = nullptr; // LLAMA_EXPERT_ROUTE for this run
         const char * prefill = nullptr; // LLAMA_EXPERT_PREFILL_ROUTE for this run
         const char * pf      = nullptr; // LLAMA_EXPERT_PREFETCH for this run
+        const char * skip    = nullptr; // LLAMA_EXPERT_SKIP_MISS_WEIGHT: an approximation, logits are not compared
     };
 
     const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
@@ -1115,6 +1116,11 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             setenv("LLAMA_EXPERT_ROUTE", rc.route, 1);
         } else {
             unsetenv("LLAMA_EXPERT_ROUTE");
+        }
+        if (rc.skip) {
+            setenv("LLAMA_EXPERT_SKIP_MISS_WEIGHT", rc.skip, 1);
+        } else {
+            unsetenv("LLAMA_EXPERT_SKIP_MISS_WEIGHT");
         }
         if (rc.pf) {
             setenv("LLAMA_EXPERT_PREFETCH", rc.pf, 1);
@@ -1244,6 +1250,8 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             configs.push_back({ "stream prefetch ub1",      ram_tiny, true, 0,    1, nullptr, nullptr, "router+temporal" });
             configs.push_back({ "stream prefetch + T0 ub4", ram_tiny, true, vram, 4, nullptr, nullptr, "router+temporal" });
             configs.push_back({ "stream prefetch temporal ub1", ram_tiny, true, 0, 1, nullptr, nullptr, "temporal" });
+            // low-weight misses left out: runs and skips, not bit-exact by design
+            configs.push_back({ "stream skip-weight (approx)", ram_tiny, true, 0, 4, nullptr, nullptr, nullptr, "0.6" });
         }
         if (configs.size() == 2) {
             LOG_INF("%s: %s: the experts are too small to exercise the stream mode\n", __func__, llm_arch_name(arch));
@@ -1261,7 +1269,10 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             bool ok = got.size() == ref.size();
             for (size_t i = 0; ok && i < got.size(); ++i) {
                 ok = got[i].size() == ref[i].size() &&
-                     memcmp(got[i].data(), ref[i].data(), got[i].size()*sizeof(float)) == 0;
+                     (rc.skip != nullptr || memcmp(got[i].data(), ref[i].data(), got[i].size()*sizeof(float)) == 0);
+                for (size_t j = 0; ok && rc.skip != nullptr && j < got[i].size(); ++j) {
+                    ok = std::isfinite(got[i][j]);
+                }
             }
             // the stream configs must actually use the CPU miss branch (and the wave configs the waves)
             const bool is_stream = strncmp(rc.label, "stream", 6) == 0;
@@ -1270,14 +1281,16 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             const bool used_wave = strstr(rc.label, "waves") == nullptr || rs.wave_layers > 0;
             const bool used_up   = strstr(rc.label, "prefill upload") == nullptr || rs.inbatch_uploads > 0;
             const bool used_pf   = rc.pf == nullptr || rs.pf_predicted > 0;
+            const bool used_skip = rc.skip == nullptr || rs.skipped_misses > 0;
             n_tests++;
-            n_failed += !(ok && used_cpu && used_zc && used_wave && used_up && used_pf);
+            n_failed += !(ok && used_cpu && used_zc && used_wave && used_up && used_pf && used_skip);
             LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu, waves %llu, in-graph uploads %llu, predicted %llu, useful %llu)\n",
                     llm_arch_name(arch), rc.label,
                     !ok ? "\033[1;31mFAIL\033[0m (logits differ)" : !used_cpu ? "\033[1;31mFAIL\033[0m (CPU branch unused)" :
                     !used_zc ? "\033[1;31mFAIL\033[0m (zero-copy unused)" : !used_wave ? "\033[1;31mFAIL\033[0m (waves unused)" :
                     !used_up ? "\033[1;31mFAIL\033[0m (prefill upload unused)" :
-                    !used_pf ? "\033[1;31mFAIL\033[0m (prefetch unused)" : "\033[1;32mOK\033[0m  ",
+                    !used_pf ? "\033[1;31mFAIL\033[0m (prefetch unused)" :
+                    !used_skip ? "\033[1;31mFAIL\033[0m (nothing skipped)" : "\033[1;32mOK\033[0m  ",
                     (unsigned long long) rs.cpu_experts, (unsigned long long) rs.cpu_loads, (unsigned long long) rs.hits_t0,
                     (unsigned long long) rs.hits_zc, (unsigned long long) rs.promotions, (unsigned long long) rs.waves,
                     (unsigned long long) rs.inbatch_uploads, (unsigned long long) rs.pf_predicted,
@@ -1290,6 +1303,7 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
     unsetenv("LLAMA_EXPERT_PREFILL_ROUTE");
     unsetenv("LLAMA_EXPERT_PREFILL_MIN_TOKENS");
     unsetenv("LLAMA_EXPERT_PREFETCH");
+    unsetenv("LLAMA_EXPERT_SKIP_MISS_WEIGHT");
 
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
 

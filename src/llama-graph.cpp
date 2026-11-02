@@ -2540,6 +2540,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (ids_obs) {
         cb(ids_obs, "ffn_moe_ids_obs", il);
         ggml_build_forward_expand(gf, ids_obs);
+        if (ggml_tensor * w_obs = expert_rt->weights_node(il)) {
+            cb(w_obs, "ffn_moe_weights_obs", il);
+            ggml_build_forward_expand(gf, w_obs);
+        }
     }
 
     ggml_tensor * slots = ids_obs ? nullptr : build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);

@@ -2900,6 +2900,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             common_set_env("LLAMA_EXPERT_PREFILL_MIN_TOKENS", std::to_string(value));
         }
     ));
+    add_opt(common_arg(
+        {"--moe-stream-skip-weight"}, "W",
+        "[EXPERIMENTAL] expert residency, stream mode: do not compute missing experts whose router weight is below W for "
+        "every token that selects them (approximation, check quality with KL divergence; default: 0, off; alias "
+        "LLAMA_EXPERT_SKIP_MISS_WEIGHT)",
+        [](common_params &, const std::string & value) {
+            const float w = std::stof(value);
+            if (!(w >= 0.0f && w < 1.0f)) {
+                throw std::invalid_argument("invalid value");
+            }
+            common_set_env("LLAMA_EXPERT_SKIP_MISS_WEIGHT", value);
+        }
+    ));
     // named after the upstream weight prefetch toggle (--prefetch-weights, PR #21067)
     add_opt(common_arg(
         {"--prefetch-experts"}, "{off,temporal,router,router+temporal}",

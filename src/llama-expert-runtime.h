@@ -145,6 +145,9 @@ public:
     ggml_tensor * observe_ids(ggml_context * ctx, int il, ggml_tensor * ids,
             ggml_tensor * weights = nullptr, ggml_tensor * x = nullptr, int gating_op = 0);
 
+    // the copy node of layer il's router weights made by the last observe_ids (add it to the graph), nullptr if none
+    ggml_tensor * weights_node(int il) const;
+
     // waves (llama_expert_binding::n_waves > 1): the CPU table of wave k of expert tensor w; `after` is the CPU matmul of
     // the previous wave of w (nullptr for wave 0). The fetch of a wave runs after `after`, and after the last wave of the
     // previous expert tensor of the layer (recorded with cpu_wave_done), so the waves never hold more than one group.
