@@ -11,6 +11,7 @@
 #include "llama-model-loader.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
+#include "llama-expert-runtime.h"
 
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -317,8 +318,25 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
     try {
+        // tiered expert residency: the routed expert weights are read through the residency tiers, so the model keeps
+        // them in host memory (mmap'd, never touched) instead of loading them into VRAM; user overrides still apply
+        // to everything else
+        std::vector<llama_model_tensor_buft_override> buft_overrides;
+        const llama_model_tensor_buft_override * tensor_buft_overrides = params.tensor_buft_overrides;
+        if (params.expert_ram_size > 0 && !params.vocab_only) {
+            buft_overrides.push_back({ "_exps\\.weight$", ggml_backend_cpu_buffer_type() });
+            for (const auto * o = params.tensor_buft_overrides; o && o->pattern; ++o) {
+                buft_overrides.push_back(*o);
+            }
+            buft_overrides.push_back({ nullptr, nullptr });
+            tensor_buft_overrides = buft_overrides.data();
+            if ((params.load_mode & LLAMA_LOAD_MODE_MMAP) == 0) {
+                LLAMA_LOG_WARN("%s: expert residency works best with mmap: without it the expert weights are also read into RAM\n", __func__);
+            }
+        }
+
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
-            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, tensor_buft_overrides);
 
         ml.lazy.mode = params.lazy_mode;
 
@@ -379,6 +397,32 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
                 rparams.ram_size  = params.expert_ram_size;
                 rparams.blob_dir  = params.expert_blob_dir ? params.expert_blob_dir : "";
                 rparams.blob_size = params.expert_blob_size;
+                model->expert_vram_size = params.expert_vram_size;
+
+                // T1 in pinned host memory of a backend that reads expert pointer tables (CUDA), so its GPUs can
+                // compute experts straight from RAM; with unified addressing the host pointers are device pointers
+                for (const auto & d : model->devices) {
+                    if (d.is_meta || ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        continue;
+                    }
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d.dev);
+                    if (reg == nullptr || ggml_backend_reg_get_proc_address(reg, "ggml_backend_supports_mul_mat_id_expert_table") == nullptr) {
+                        continue;
+                    }
+                    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(d.dev);
+                    if (host_buft == nullptr) {
+                        continue;
+                    }
+                    rparams.allocator = llama_expert_pinned_allocator(host_buft, params.expert_ram_size);
+                    if (rparams.allocator) {
+                        model->expert_t1_pinned = true;
+                        LLAMA_LOG_INFO("%s: expert T1 in %s\n", __func__, ggml_backend_buft_name(host_buft));
+                    } else {
+                        LLAMA_LOG_WARN("%s: could not allocate %.2f MiB of pinned memory for the expert T1, GPUs will not read it\n",
+                                __func__, params.expert_ram_size/1024.0/1024.0);
+                    }
+                    break;
+                }
 
                 const std::vector<std::string> paths = splits.empty() ? std::vector<std::string>{ fname } : splits;
                 model->expert_residency = llama_expert_residency_init(paths, rparams);

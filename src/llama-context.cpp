@@ -45,12 +45,19 @@ static void llama_verify_hadamard_graph(
         ggml_cgraph * gf,
         const llama_hadamard_rotations & rotations,
         const llama_hadamard_rotations & inverses,
-        const llama_moe_cache * moe_cache) {
+        const llama_moe_cache * moe_cache,
+        const llama_expert_runtime * expert_rt) {
     // the MoE cache gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
+    // (and so does the placeholder of the expert residency pointer tables)
     llama_hadamard_rotations forward = rotations;
     for (const auto & [w, t] : rotations) {
         if (const ggml_tensor * cached = moe_cache ? moe_cache->get_experts(w) : nullptr) {
             forward.emplace(cached, t);
+        }
+        ggml_tensor * rt_experts = nullptr;
+        ggml_tensor * rt_table   = nullptr;
+        if (expert_rt && expert_rt->bind(w, &rt_experts, &rt_table)) {
+            forward.emplace(rt_experts, t);
         }
     }
 
@@ -863,6 +870,19 @@ llama_context::llama_context(
 
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
 
+        // tiered expert residency: bind the routed experts of this context to pointer tables
+        if (model.expert_residency) {
+            expert_rt = std::make_unique<llama_expert_runtime>(model, *model.expert_residency,
+                    model.expert_vram_size, model.expert_t1_pinned, cparams.n_ubatch);
+            if (expert_rt->empty()) {
+                LLAMA_LOG_WARN("%s: expert residency: no layer could be bound (device without pointer-table support?)\n", __func__);
+                expert_rt.reset();
+            } else if (cparams.moe_cache_size > 0) {
+                LLAMA_LOG_WARN("%s: expert residency replaces the MoE cache, ignoring moe_cache_size\n", __func__);
+                cparams.moe_cache_size = 0;
+            }
+        }
+
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
         bool pipeline_parallel =
@@ -871,7 +891,13 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0; // not supported by the MoE cache
+            cparams.moe_cache_size == 0 && // not supported by the MoE cache
+            !(expert_rt && expert_rt->sync_mode()); // the sync-mode eval callback synchronizes every layer
+
+        if (expert_rt && expert_rt->sync_mode()) {
+            LLAMA_LOG_INFO("%s: expert residency: T1 cannot hold every expert, layers resolve their experts at compute time "
+                    "(pipeline parallelism off)\n", __func__);
+        }
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -2623,7 +2649,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (expert_rt && expert_rt->sync_mode()) {
+            ggml_backend_sched_set_eval_callback(sched.get(), sched_eval_experts, this);
+        } else {
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        }
 
         //const auto t_start_us = ggml_time_us();
 
@@ -2969,6 +2999,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const auto & hparams = model.hparams;
 
     const int64_t n_vocab = vocab.n_tokens();
+
+    // tiered expert residency: promotions and table updates happen between batches, with every backend idle
+    if (expert_rt) {
+        ggml_backend_sched_synchronize(sched.get());
+        expert_rt->begin_batch();
+    }
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -3890,7 +3926,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!hdmd.rot.empty() || !hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, hdmd.rot, hdmd.inv, moe_cache.get());
+        llama_verify_hadamard_graph(gf, hdmd.rot, hdmd.inv, moe_cache.get(), expert_rt.get());
         hadamard_verified = true;
     }
 
@@ -3942,6 +3978,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.expert_rt   =*/ expert_rt.get(),
     };
 }
 
@@ -3995,6 +4032,26 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+bool llama_context::sched_eval_experts(ggml_tensor * t, bool ask, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
+    const bool mine = lctx->expert_rt && lctx->expert_rt->eval_ask(t);
+    const auto user = lctx->cparams.cb_eval;
+
+    if (ask) {
+        const bool user_wants = user && user(t, true, lctx->cparams.cb_eval_user_data);
+        return mine || user_wants;
+    }
+
+    if (mine) {
+        lctx->expert_rt->eval(t);
+    }
+    if (user && user(t, true, lctx->cparams.cb_eval_user_data)) {
+        return user(t, false, lctx->cparams.cb_eval_user_data);
+    }
+    return true;
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

@@ -631,6 +631,7 @@ struct common_params {
     size_t      expert_ram_size  = 0;  // host RAM tier for routed experts in bytes, 0 = disabled
     std::string expert_blob_dir  = ""; // expert blob cache directory (fast SSD, e.g. Optane), empty = disabled
     size_t      expert_blob_size = 0;  // expert blob cache capacity in bytes
+    size_t      expert_vram_size = 0;  // per-device VRAM tier for the hottest experts in bytes, 0 = disabled
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

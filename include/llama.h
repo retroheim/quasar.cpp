@@ -364,6 +364,7 @@ extern "C" {
         size_t       expert_ram_size;  // host RAM tier for routed experts in bytes, 0 = disabled
         const char * expert_blob_dir;  // directory of the expert blob cache (e.g. an Optane mount), NULL = no blob cache
         size_t       expert_blob_size; // capacity of the expert blob cache in bytes
+        size_t       expert_vram_size; // per-device VRAM tier for the hottest experts in bytes, 0 = read every expert from RAM
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights

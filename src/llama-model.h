@@ -905,6 +905,8 @@ struct llama_model {
 
     // tiered expert residency for the routed experts [EXPERIMENTAL], nullptr when disabled
     std::unique_ptr<llama_expert_residency> expert_residency;
+    bool     expert_t1_pinned = false; // T1 lives in pinned host memory that the GPUs can read (pointer tables)
+    uint64_t expert_vram_size = 0;     // per-device T0 budget of the contexts (llama_model_params::expert_vram_size)
 
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();

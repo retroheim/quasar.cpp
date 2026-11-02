@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-expert-runtime.h"
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
@@ -314,6 +315,9 @@ private:
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 
+    // expert residency sync mode: resolves each layer's selected experts, then forwards to cparams.cb_eval
+    static bool sched_eval_experts(ggml_tensor * t, bool ask, void * user_data);
+
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
@@ -392,6 +396,9 @@ private:
     // instead of riding batch.token/embd.
     llama_dspark_ctx dspark_ctx;
     llama_moe_cache_ptr moe_cache;
+
+    // tiered expert residency, device side (pointer tables, T0) [EXPERIMENTAL]
+    std::unique_ptr<llama_expert_runtime> expert_rt;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
