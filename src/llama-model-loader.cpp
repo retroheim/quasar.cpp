@@ -50,6 +50,18 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q8_CR:     name = LLAMA_FTYPE_PREFIX "Q8_CR (ConvRot)"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_CR:     name = LLAMA_FTYPE_PREFIX "Q5_CR (ConvRot)"; break;
         case LLAMA_FTYPE_MOSTLY_Q6_CR:     name = LLAMA_FTYPE_PREFIX "Q6_CR (ConvRot)"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0: name = LLAMA_FTYPE_PREFIX "Q6_0 - 6.5 bpw"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ2_K: name = LLAMA_FTYPE_PREFIX "IQ2_K - 2.375 bpw non-linear"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ3_K: name = LLAMA_FTYPE_PREFIX "IQ3_K - 3.4375 bpw non-linear"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ4_K: name = LLAMA_FTYPE_PREFIX "IQ4_K - 4.5 bpw non-linear"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ5_K: name = LLAMA_FTYPE_PREFIX "IQ5_K - 5.5 bpw non-linear"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ6_K: name = LLAMA_FTYPE_PREFIX "IQ6_K - 6.5 bpw non-linear"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ4_KS: name = LLAMA_FTYPE_PREFIX "IQ4_KS - 4.25 bpw non-linear, row scale"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ2_KS: name = LLAMA_FTYPE_PREFIX "IQ2_KS - 2.1875 bpw non-linear, row scale"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ4_KSS: name = LLAMA_FTYPE_PREFIX "IQ4_KSS - 4.0 bpw non-linear, row scale"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ5_KS: name = LLAMA_FTYPE_PREFIX "IQ5_KS - 5.25 bpw non-linear, row scale"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ3_KS: name = LLAMA_FTYPE_PREFIX "IQ3_KS - 3.1875 bpw non-linear, row scale"; break;
+        case LLAMA_FTYPE_MOSTLY_IQ2_KL: name = LLAMA_FTYPE_PREFIX "IQ2_KL - 2.6875 bpw non-linear, row scale"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -802,6 +814,18 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q8_CR:   ftype = LLAMA_FTYPE_MOSTLY_Q8_CR;   break;
             case GGML_TYPE_Q5_CR:   ftype = LLAMA_FTYPE_MOSTLY_Q5_CR;   break;
             case GGML_TYPE_Q6_CR:   ftype = LLAMA_FTYPE_MOSTLY_Q6_CR;   break;
+            case GGML_TYPE_Q6_0: ftype = LLAMA_FTYPE_MOSTLY_Q6_0; break;
+            case GGML_TYPE_IQ2_K: ftype = LLAMA_FTYPE_MOSTLY_IQ2_K; break;
+            case GGML_TYPE_IQ3_K: ftype = LLAMA_FTYPE_MOSTLY_IQ3_K; break;
+            case GGML_TYPE_IQ4_K: ftype = LLAMA_FTYPE_MOSTLY_IQ4_K; break;
+            case GGML_TYPE_IQ5_K: ftype = LLAMA_FTYPE_MOSTLY_IQ5_K; break;
+            case GGML_TYPE_IQ6_K: ftype = LLAMA_FTYPE_MOSTLY_IQ6_K; break;
+            case GGML_TYPE_IQ4_KS: ftype = LLAMA_FTYPE_MOSTLY_IQ4_KS; break;
+            case GGML_TYPE_IQ2_KS: ftype = LLAMA_FTYPE_MOSTLY_IQ2_KS; break;
+            case GGML_TYPE_IQ4_KSS: ftype = LLAMA_FTYPE_MOSTLY_IQ4_KSS; break;
+            case GGML_TYPE_IQ5_KS: ftype = LLAMA_FTYPE_MOSTLY_IQ5_KS; break;
+            case GGML_TYPE_IQ3_KS: ftype = LLAMA_FTYPE_MOSTLY_IQ3_KS; break;
+            case GGML_TYPE_IQ2_KL: ftype = LLAMA_FTYPE_MOSTLY_IQ2_KL; break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));

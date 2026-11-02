@@ -159,3 +159,5 @@ GGML_API void iq3xs_free_impl(int grid_size);
 #ifdef __cplusplus
 }
 #endif
+
+#include "ggml-iqk-quants.h"
