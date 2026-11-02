@@ -1,0 +1,34 @@
+{
+    "name": "Kimi K3",
+    "source": "https://huggingface.co/moonshotai/Kimi-K3 (config.json and safetensors parameter counts, fetched 2026-11-02)",
+    "total_params": 2779931000000,
+    "config": {
+        "model_type": "kimi_linear",
+        "hidden_size": 7168,
+        "intermediate_size": 33792,
+        "moe_intermediate_size": 3072,
+        "routed_expert_hidden_size": 3584,
+        "num_hidden_layers": 93,
+        "num_attention_heads": 96,
+        "num_key_value_heads": 96,
+        "num_experts": 896,
+        "num_experts_per_token": 16,
+        "num_shared_experts": 2,
+        "first_k_dense_replace": 1,
+        "vocab_size": 163840,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "tie_word_embeddings": false
+    },
+    "planner": {
+        "lookup_params": 0,
+        "kv_elems_per_token_per_layer": 576,
+        "kv_layers": 24
+    },
+    "assumptions": [
+        "total_params: 2.7227T routed (MXFP4 in the release) + 57.2B BF16 + 11M F32",
+        "routed experts run at the latent width routed_expert_hidden_size=3584 (up/gate 3584->3072, down 3072->3584)",
+        "every non-routed parameter (MLA + KDA attention, 2 shared experts, latent projections, first dense layer, embeddings) is read for every token",
+        "KV: 24 full-attention MLA layers cache kv_lora_rank + rope = 576 elements per token; the 69 KDA layers keep a fixed-size state instead of a KV cache"
+    ]
+}
