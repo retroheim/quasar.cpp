@@ -3779,29 +3779,42 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
 // Stores all suffixes of the rolling token history in a trie and uses it to
 // guess upcoming tokens whenever the current context end matches a recurring
 // pattern. No draft model required.
-struct common_speculative_state_suffix : public common_speculative_state {
-    common_suffix_tree tree;
+struct common_speculative_impl_suffix : public common_speculative_impl {
+    common_params_speculative_suffix params;
+
+    // offline corpus, shared across all sequences (read-only after load)
     common_suffix_tree corpus_tree;
-    bool   has_corpus  = false;
-    size_t cache_size  = 0;
+    bool               has_corpus = false;
 
-    // Adaptive p_min state: tighten when we keep generating low-acceptance drafts.
-    size_t n_draft_last = 0;
-    bool   had_accept   = false;
-    int    n_low        = 0;
-    float  base_p_min   = 0.1f;
-    float  eff_p_min    = 0.1f;
+    struct seq_info {
+        std::unique_ptr<common_suffix_tree> tree;
+        size_t cache_size = 0;
 
-    common_speculative_state_suffix(
-            enum common_speculative_type type,
-            int                          max_depth,
-            const std::string &          corpus_path,
-            const llama_model *          model)
-        : common_speculative_state(type)
-        , tree(max_depth)
-        , corpus_tree(max_depth)
-    {
-        if (!corpus_path.empty()) {
+        // adaptive p_min: tighten when we keep generating low-acceptance drafts
+        size_t n_draft_last = 0;
+        bool   had_accept   = false;
+        int    n_low        = 0;
+        float  eff_p_min    = 0.1f;
+
+        explicit seq_info(int max_depth) : tree(std::make_unique<common_suffix_tree>(max_depth)) {}
+    };
+
+    std::vector<seq_info> sinfos;
+
+    common_speculative_impl_suffix(
+            const common_params_speculative & params,
+            uint32_t                          n_seq,
+            const llama_model *               model)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SUFFIX, n_seq, params.suffix.n_max)
+        , params(params.suffix)
+        , corpus_tree(params.suffix.max_depth > 0 ? params.suffix.max_depth : 64) {
+        const int depth = this->params.max_depth > 0 ? this->params.max_depth : 64;
+
+        SPC_TRC("%s", "adding speculative implementation 'suffix'\n");
+        SPC_TRC("- max_depth=%d, min_match_len=%d, n_max=%d, p_min=%.2f\n",
+                depth, this->params.min_match_len, this->params.n_max, (double) this->params.p_min);
+
+        if (!this->params.corpus_path.empty()) {
             std::function<std::vector<llama_token>(const std::string &)> tokenize_fn;
             if (model) {
                 const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -3809,103 +3822,127 @@ struct common_speculative_state_suffix : public common_speculative_state {
                     return common_tokenize(vocab, text, false, true);
                 };
             }
-            has_corpus = corpus_tree.load_corpus(corpus_path, tokenize_fn);
+            has_corpus = corpus_tree.load_corpus(this->params.corpus_path, tokenize_fn);
+        }
+
+        sinfos.reserve(n_seq);
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            sinfos.emplace_back(depth);
+            sinfos.back().eff_p_min = this->params.p_min;
         }
     }
 
-    void begin(const llama_tokens & prompt) override {
-        cache_size   = 0;
-        n_draft_last = 0;
-        had_accept   = false;
-        n_low        = 0;
-        GGML_UNUSED(prompt);
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        auto & sinfo = sinfos[seq_id];
+
+        sinfo.tree->clear();
+        sinfo.cache_size   = 0;
+        sinfo.n_draft_last = 0;
+        sinfo.had_accept   = false;
+        sinfo.n_low        = 0;
+        sinfo.eff_p_min    = params.p_min;
     }
 
-    void draft(
-            const common_params_speculative & params,
-            const llama_tokens &              prompt_tgt,
-            llama_token                       id_last,
-            llama_tokens &                    result) override {
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
 
-        const auto & sp = params.suffix;
-        base_p_min = sp.p_min;
-        if (n_draft_last > 0 && !had_accept) {
-            if (++n_low >= 3) {
-                eff_p_min = std::min(eff_p_min + 0.1f, 0.5f);
-                n_low     = 0;
+    void draft_one(llama_seq_id seq_id, common_speculative_draft_params & dp) {
+        auto & sinfo  = sinfos[seq_id];
+        auto & result = *dp.result;
+
+        const auto & prompt_tgt = *dp.prompt;
+
+        if (sinfo.n_draft_last > 0 && !sinfo.had_accept) {
+            if (++sinfo.n_low >= 3) {
+                sinfo.eff_p_min = std::min(sinfo.eff_p_min + 0.1f, 0.5f);
+                sinfo.n_low     = 0;
             }
         }
-        had_accept = false;
+        sinfo.had_accept = false;
 
-        if (cache_size < prompt_tgt.size() + 1) {
+        // the prompt can shrink (e.g. context shift / rollback): rebuild the history from scratch
+        if (sinfo.cache_size > prompt_tgt.size() + 1) {
+            sinfo.tree->clear();
+            sinfo.cache_size = 0;
+        }
+
+        if (sinfo.cache_size < prompt_tgt.size() + 1) {
             llama_tokens tokens_new;
-            tokens_new.reserve(prompt_tgt.size() + 1 - cache_size);
-            for (size_t j = cache_size; j < prompt_tgt.size(); ++j) {
+            tokens_new.reserve(prompt_tgt.size() + 1 - sinfo.cache_size);
+            for (size_t j = sinfo.cache_size; j < prompt_tgt.size(); ++j) {
                 tokens_new.push_back(prompt_tgt[j]);
             }
-            tokens_new.push_back(id_last);
+            tokens_new.push_back(dp.id_last);
 
-            tree.extend(tokens_new.data(), (int)tokens_new.size());
-            cache_size = prompt_tgt.size() + 1;
+            sinfo.tree->extend(tokens_new.data(), (int) tokens_new.size());
+            sinfo.cache_size = prompt_tgt.size() + 1;
         }
 
-        const int ctx_len = std::min((int)(prompt_tgt.size() + 1), tree.max_depth());
+        const int ctx_len = std::min((int) (prompt_tgt.size() + 1), sinfo.tree->max_depth());
         llama_tokens context;
         context.reserve(ctx_len);
-        const int ctx_start = (int)prompt_tgt.size() + 1 - ctx_len;
-        for (int j = ctx_start; j < (int)prompt_tgt.size(); ++j) {
+        const int ctx_start = (int) prompt_tgt.size() + 1 - ctx_len;
+        for (int j = ctx_start; j < (int) prompt_tgt.size(); ++j) {
             context.push_back(prompt_tgt[j]);
         }
-        context.push_back(id_last);
-        const int min_match_len = std::max(1, sp.min_match_len);
+        context.push_back(dp.id_last);
 
-        result = tree.speculate(
-            context.data(), (int)context.size(),
-            sp.n_max,
-            eff_p_min,
-            1,
-            min_match_len);
+        const int min_match_len = std::max(1, params.min_match_len);
+        int n_spec = params.n_max;
+        if (dp.n_max >= 0) {
+            n_spec = std::min(n_spec, dp.n_max);
+        }
+
+        result = sinfo.tree->speculate(context.data(), (int) context.size(), n_spec, sinfo.eff_p_min, 1, min_match_len);
 
         if (has_corpus) {
-            auto corpus_result = corpus_tree.speculate(
-                context.data(), (int)context.size(),
-                sp.n_max,
-                eff_p_min,
-                1,
-                min_match_len);
+            auto corpus_result = corpus_tree.speculate(context.data(), (int) context.size(), n_spec, sinfo.eff_p_min, 1, min_match_len);
             if (corpus_result.size() > result.size()) {
                 result = std::move(corpus_result);
             }
         }
 
-        n_draft_last = result.size();
+        sinfo.n_draft_last = result.size();
     }
 
-    void accept(uint16_t n_accepted) override {
-        if (n_draft_last == 0) {
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            draft_one(seq_id, dp);
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other) {
             return;
         }
-        had_accept = true;
-        const double f_acc = (double)n_accepted / (double)n_draft_last;
+
+        auto & sinfo = sinfos[seq_id];
+
+        if (sinfo.n_draft_last == 0) {
+            return;
+        }
+        sinfo.had_accept = true;
+
+        const double f_acc = (double) n_accepted / (double) sinfo.n_draft_last;
         if (f_acc < 0.5) {
-            if (++n_low >= 3) {
-                eff_p_min = std::min(eff_p_min + 0.1f, 0.5f);
-                n_low     = 0;
+            if (++sinfo.n_low >= 3) {
+                sinfo.eff_p_min = std::min(sinfo.eff_p_min + 0.1f, 0.5f);
+                sinfo.n_low     = 0;
             }
         } else {
-            n_low = 0;
-            if (eff_p_min > base_p_min) {
-                eff_p_min = std::max(eff_p_min - 0.05f, base_p_min);
+            sinfo.n_low = 0;
+            if (sinfo.eff_p_min > params.p_min) {
+                sinfo.eff_p_min = std::max(sinfo.eff_p_min - 0.05f, params.p_min);
             }
         }
-    }
-
-    int32_t n_max(const common_params_speculative & params) const override {
-        return params.suffix.n_max;
-    }
-
-    int32_t n_min(const common_params_speculative & /*params*/) const override {
-        return 0;
     }
 };
 
@@ -4082,6 +4119,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_SUFFIX:
+                n_max = std::max(n_max, std::max(0, spec->suffix.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -4498,12 +4538,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_SUFFIX: {
-                const int depth = config.params.suffix.max_depth > 0 ? config.params.suffix.max_depth : 64;
-                impls.push_back(std::make_unique<common_speculative_state_suffix>(
-                    config.type,
-                    depth,
-                    config.params.suffix.corpus_path,
-                    llama_get_model(ctx_tgt)));
+                const llama_context * ctx_tgt = config.params.draft.ctx_tgt;
+                impls.push_back(std::make_unique<common_speculative_impl_suffix>(
+                    config.params, n_seq, ctx_tgt ? llama_get_model(ctx_tgt) : nullptr));
                 break;
             }
             default:

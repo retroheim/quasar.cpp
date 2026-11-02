@@ -29,6 +29,24 @@ struct sweep_opts {
     bool batch_warmup = false;
 };
 
+// local llama_batch helpers (common_batch_clear/add were replaced upstream by the common_batch class)
+static void common_batch_clear(llama_batch & batch) {
+    batch.n_tokens = 0;
+}
+
+static void common_batch_add(llama_batch & batch, llama_token id, llama_pos pos,
+                             const std::vector<llama_seq_id> & seq_ids, bool logits) {
+    GGML_ASSERT(batch.seq_id[batch.n_tokens] && "llama_batch size exceeded");
+    batch.token   [batch.n_tokens] = id;
+    batch.pos     [batch.n_tokens] = pos;
+    batch.n_seq_id[batch.n_tokens] = seq_ids.size();
+    for (size_t i = 0; i < seq_ids.size(); ++i) {
+        batch.seq_id[batch.n_tokens][i] = seq_ids[i];
+    }
+    batch.logits  [batch.n_tokens] = logits;
+    batch.n_tokens++;
+}
+
 // Strip sweep-bench-specific flags from argv so common_params_parse does not see them.
 // Returns the remaining argc; argv is rewritten in place.
 static int extract_sweep_opts(int argc, char ** argv, sweep_opts & out) {
