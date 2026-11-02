@@ -12,12 +12,14 @@
 #include "../src/llama-model-saver.h"
 #include "../src/llama-expert-catalog.h"
 #include "../src/llama-expert-io.h"
+#include "../src/llama-expert-runtime.h"
 
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <cstdint>
 #include <random>
 #include <regex>
@@ -1000,8 +1002,10 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
 
 // tiered expert residency: a model whose routed experts are read through pointer tables (from the RAM tier, the blob
 // cache, the GGUF itself or the T0 slot pool) must give bit-identical logits to the same model without it. Covers the
-// resident mode (T1 holds every expert), the sync mode (T1 holds about one layer, the rest comes from T2/T3 while the
-// graph runs) and T0 promotions between batches. CPU only: the tables then hold host addresses.
+// resident mode (T1 holds every expert), the stream mode (T1 holds about one layer: the CPU miss branch computes the
+// experts the device branch does not have, loading them from T2/T3 while the graph runs), the zero-copy set and T0
+// promotions between batches. Each config runs a single sequence in one batch, two sequences in one batch and an
+// incremental decode (one token per batch), at several ubatch sizes. CPU only: the tables then hold host addresses.
 static int test_expert_residency(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
     struct user_data_t {
         struct {
@@ -1030,11 +1034,71 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         size_t       ram;
         bool         blob;
         size_t       vram;
+        uint32_t     n_ubatch;
+        const char * route = nullptr; // LLAMA_EXPERT_ROUTE for this run
     };
 
     const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
 
-    auto run = [&](const std::string & path, const rconfig & rc, int n_runs) {
+    // logits of: [0] the tokens as one sequence in one batch, [1] the tokens split into two interleaved sequences in
+    // one batch, [2] a prompt of 16 tokens followed by one token per batch; each run twice in a row so the second pass
+    // reads promoted experts from T0
+    auto run_modes = [&](llama_model * model, llama_context * lctx) {
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        std::vector<std::vector<float>> out;
+        for (int pass = 0; pass < 2; ++pass) {
+            llama_memory_clear(llama_get_memory(lctx), true);
+            out.push_back(get_logits(model, lctx, tokens));
+
+            llama_memory_clear(llama_get_memory(lctx), true);
+            {
+                common_batch batch(lctx);
+                const uint32_t half = tokens.size()/2;
+                for (uint32_t i = 0; i < half; ++i) {
+                    batch.add(tokens[i],        i, 0, true);
+                    batch.add(tokens[half + i], i, 1, true);
+                }
+                if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("failed to decode the two-sequence batch");
+                }
+                std::vector<float> ret;
+                for (uint32_t i = 0; i < 2*half; ++i) {
+                    const float * l = llama_get_logits_ith(lctx, i);
+                    ret.insert(ret.end(), l, l + n_vocab);
+                }
+                out.push_back(std::move(ret));
+            }
+
+            llama_memory_clear(llama_get_memory(lctx), true);
+            {
+                const uint32_t n_prompt = 16;
+                const uint32_t n_gen    = 12;
+                std::vector<float> ret;
+                common_batch batch(lctx);
+                for (uint32_t i = 0; i < n_prompt; ++i) {
+                    batch.add(tokens[i], i, 0, i == n_prompt - 1);
+                }
+                if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("failed to decode the prompt");
+                }
+                const float * l = llama_get_logits_ith(lctx, -1);
+                ret.insert(ret.end(), l, l + n_vocab);
+                for (uint32_t i = n_prompt; i < n_prompt + n_gen; ++i) {
+                    common_batch one(lctx);
+                    one.add(tokens[i], i, 0, true);
+                    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, one.get())) {
+                        throw std::runtime_error("failed to decode a token");
+                    }
+                    l = llama_get_logits_ith(lctx, -1);
+                    ret.insert(ret.end(), l, l + n_vocab);
+                }
+                out.push_back(std::move(ret));
+            }
+        }
+        return out;
+    };
+
+    auto run = [&](const std::string & path, const rconfig & rc, llama_expert_runtime_stats * rt_stats) {
         llama_model_params mparams = llama_model_default_params();
         mparams.progress_callback = silent_model_load_progress;
         ggml_backend_dev_t devs[] = { nullptr }; // CPU only
@@ -1042,8 +1106,14 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         mparams.expert_ram_size  = rc.ram;
         const std::string blob_dir = dir;
         mparams.expert_blob_dir  = rc.blob ? blob_dir.c_str() : nullptr;
-        mparams.expert_blob_size = rc.blob ? rc.ram*8 : 0;
+        mparams.expert_blob_size = rc.blob ? std::max<size_t>(rc.ram*8, 64u << 20) : 0;
         mparams.expert_vram_size = rc.vram;
+
+        if (rc.route) {
+            setenv("LLAMA_EXPERT_ROUTE", rc.route, 1);
+        } else {
+            unsetenv("LLAMA_EXPERT_ROUTE");
+        }
 
         llama_model_ptr model(llama_model_load_from_file(path.c_str(), mparams));
         if (!model) {
@@ -1051,17 +1121,22 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         }
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx           = 0;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
         cparams.n_threads       = 4;
         cparams.n_threads_batch = 4;
-        cparams.n_ubatch        = 16; // several ubatches per batch
+        cparams.n_batch         = 256;
+        cparams.n_ubatch        = rc.n_ubatch;
         llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
         if (!lctx) {
             throw std::runtime_error("failed to create a context for " + path);
         }
-        std::vector<std::vector<float>> out;
-        for (int i = 0; i < n_runs; i++) {
-            llama_memory_clear(llama_get_memory(lctx.get()), true);
-            out.push_back(get_logits(model.get(), lctx.get(), tokens));
+        auto out = run_modes(model.get(), lctx.get());
+        if (rt_stats) {
+            *rt_stats = {};
+            if (const llama_expert_runtime * rt = llama_get_expert_runtime(lctx.get())) {
+                *rt_stats = rt->stats();
+            }
         }
         return out;
     };
@@ -1081,6 +1156,8 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         const std::string path = dir + "/" + llm_arch_name(arch) + "-moe-residency.gguf";
         {
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+            // sparse routing (2 of 16 experts), so the tiers hold a real subset of the experts
+            gguf_set_val_u32(gguf_ctx.get(), (std::string(llm_arch_name(arch)) + ".expert_count").c_str(), 16);
             auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
             llama_model_save_to_file(model_and_ctx.first.get(), path.c_str());
         }
@@ -1090,6 +1167,7 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         uint64_t total_aligned = 0;
         uint64_t layer_max     = 0;
         uint64_t expert_max    = 0;
+        uint64_t expert_al_max = 0;
         for (const auto & l : cat.layers) {
             uint64_t per_expert = 0;
             for (const auto & part : l.parts) {
@@ -1098,39 +1176,80 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             total_aligned += per_expert*l.n_expert;
             layer_max      = std::max<uint64_t>(layer_max, per_expert*l.n_expert);
             expert_max     = std::max<uint64_t>(expert_max, l.expert_nbytes() + 1024*l.parts.size());
+            expert_al_max  = std::max<uint64_t>(expert_al_max, per_expert);
         }
 
         const size_t ram_all  = total_aligned*2 + (16u << 20);
-        const size_t ram_tiny = layer_max + layer_max/2;
+        const size_t ram_tiny = layer_max + layer_max/2;    // about one layer: the CPU branch fetches most experts
+        // a few experts: enough for the selection of one token per ubatch (two sequences -> ubatches of one token)
+        uint32_t n_used = 8;
+        {
+            gguf_init_params gp = { true, nullptr };
+            gguf_context_ptr g(gguf_init_from_file(path.c_str(), gp));
+            const int64_t k = g ? gguf_find_key(g.get(), (std::string(llm_arch_name(arch)) + ".expert_used_count").c_str()) : -1;
+            if (k >= 0) {
+                n_used = gguf_get_val_u32(g.get(), k);
+            }
+        }
+        const size_t ram_ub1  = expert_al_max*(n_used + 2);
+        // just below every expert: stream mode with room for a zero-copy set and T0 staging
+        const size_t ram_big  = total_aligned - expert_al_max;
         const size_t vram     = expert_max*6;
 
-        const std::vector<std::vector<float>> ref = run(path, { "off", 0, false, 0 }, 1);
-
         std::vector<rconfig> configs = {
-            { "resident",      ram_all,  false, 0    },
-            { "resident + T0", ram_all,  false, vram },
+            { "resident",          ram_all,  false, 0,    16 },
+            { "resident + T0",     ram_all,  false, vram, 16 },
         };
-        if (cat.layers.size() >= 2 && ram_tiny < total_aligned) {
-            configs.push_back({ "sync + T2",      ram_tiny, true, 0    });
-            configs.push_back({ "sync + T2 + T0", ram_tiny, true, vram });
-        } else {
-            LOG_INF("%s: %s: too few MoE layers to exercise the sync mode\n", __func__, llm_arch_name(arch));
+        if (ram_tiny < total_aligned) {
+            configs.push_back({ "stream + T2 ub16",      ram_tiny, true, 0,    16 });
+            configs.push_back({ "stream + T2 + T0 ub16", ram_tiny, true, vram, 16 });
+            configs.push_back({ "stream + T2 + T0 ub4",  ram_tiny, true, vram, 4  });
+            configs.push_back({ "stream + T2 ub32",      ram_tiny, true, 0,    32 });
+        }
+        if (ram_ub1 < layer_max) {
+            configs.push_back({ "stream small ub1",      ram_ub1,  true, 0,    1  });
+            configs.push_back({ "stream small + T0 ub1", ram_ub1,  true, vram, 1  });
+        }
+        if (cat.layers.size() >= 2) {
+            configs.push_back({ "stream big zc ub4",      ram_big, false, 0,    4, "zero-copy" });
+            configs.push_back({ "stream big zc + T0 ub4", ram_big, true,  vram, 4, "zero-copy" });
+            configs.push_back({ "stream big cpu + T0 ub8",ram_big, true,  vram, 8, "cpu"       });
+        }
+        if (configs.size() == 2) {
+            LOG_INF("%s: %s: the experts are too small to exercise the stream mode\n", __func__, llm_arch_name(arch));
         }
 
+        std::map<uint32_t, std::vector<std::vector<float>>> refs; // per ubatch size
         for (const auto & rc : configs) {
-            const std::vector<std::vector<float>> got = run(path, rc, 4); // later runs read promoted experts from T0
-            bool ok = true;
-            for (const auto & logits : got) {
-                ok = ok && logits.size() == ref[0].size() &&
-                     memcmp(logits.data(), ref[0].data(), logits.size()*sizeof(float)) == 0;
+            if (refs.find(rc.n_ubatch) == refs.end()) {
+                refs[rc.n_ubatch] = run(path, { "off", 0, false, 0, rc.n_ubatch }, nullptr);
             }
+            const auto & ref = refs[rc.n_ubatch];
+
+            llama_expert_runtime_stats rs;
+            const std::vector<std::vector<float>> got = run(path, rc, &rs);
+            bool ok = got.size() == ref.size();
+            for (size_t i = 0; ok && i < got.size(); ++i) {
+                ok = got[i].size() == ref[i].size() &&
+                     memcmp(got[i].data(), ref[i].data(), got[i].size()*sizeof(float)) == 0;
+            }
+            // the stream configs must actually use the CPU miss branch
+            const bool is_stream = strncmp(rc.label, "stream", 6) == 0;
+            const bool used_cpu  = !is_stream || rs.cpu_experts > 0;
+            const bool used_zc   = !(rc.route && strcmp(rc.route, "zero-copy") == 0) || rs.hits_zc > 0;
             n_tests++;
-            n_failed += !ok;
-            LOG("%-12s %-16s %s\n", llm_arch_name(arch), rc.label, ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m (logits differ)");
+            n_failed += !(ok && used_cpu && used_zc);
+            LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu)\n",
+                    llm_arch_name(arch), rc.label,
+                    !ok ? "\033[1;31mFAIL\033[0m (logits differ)" : !used_cpu ? "\033[1;31mFAIL\033[0m (CPU branch unused)" :
+                    !used_zc ? "\033[1;31mFAIL\033[0m (zero-copy unused)" : "\033[1;32mOK\033[0m  ",
+                    (unsigned long long) rs.cpu_experts, (unsigned long long) rs.cpu_loads, (unsigned long long) rs.hits_t0,
+                    (unsigned long long) rs.hits_zc, (unsigned long long) rs.promotions);
         }
 
         std::remove(path.c_str());
     }
+    unsetenv("LLAMA_EXPERT_ROUTE");
 
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
 
