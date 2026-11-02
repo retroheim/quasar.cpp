@@ -381,6 +381,10 @@ const llama_expert_catalog & llama_expert_residency::catalog() const {
     return pimpl->catalog;
 }
 
+const llama_expert_residency_params & llama_expert_residency::params() const {
+    return pimpl->params;
+}
+
 const char * llama_expert_residency::io_name() const {
     return pimpl->io->name();
 }
@@ -421,6 +425,23 @@ std::vector<llama_expert_ref> llama_expert_residency::request(int32_t il, const 
 llama_expert_ref llama_expert_residency::request(int32_t il, int32_t expert) {
     auto refs = request(il, &expert, 1);
     return std::move(refs[0]);
+}
+
+llama_expert_ref llama_expert_residency::try_pin(int32_t il, int32_t expert) {
+    auto & p = *pimpl;
+    llama_expert_ref ref;
+
+    const llama_expert_key key = llama_expert_make_key(il, expert);
+    std::lock_guard<std::mutex> lock(p.mtx);
+    llama_expert_ram_cache::entry * e = p.t1->find(key);
+    if (e == nullptr || e->state != llama_expert_ram_cache::READY) {
+        return ref;
+    }
+    e->refs++;
+    ref.mgr_   = this;
+    ref.entry_ = e;
+    ref.key_   = key;
+    return ref;
 }
 
 void llama_expert_residency::prefetch(int32_t il, const int32_t * ids, size_t n_ids) {

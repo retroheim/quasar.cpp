@@ -19,6 +19,7 @@ struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
 class  llama_expert_residency;
+struct llama_expert_host_allocator;
 
 // available models
 enum llm_type {
@@ -905,7 +906,7 @@ struct llama_model {
 
     // tiered expert residency for the routed experts [EXPERIMENTAL], nullptr when disabled
     std::unique_ptr<llama_expert_residency> expert_residency;
-    bool     expert_t1_pinned = false; // T1 lives in pinned host memory that the GPUs can read (pointer tables)
+    std::shared_ptr<llama_expert_host_allocator> expert_t1_alloc; // pinned T1 arena shared by the GPUs that can read it (pointer tables)
     uint64_t expert_vram_size = 0;     // per-device T0 budget of the contexts (llama_model_params::expert_vram_size)
 
     explicit llama_model(const llama_model_params & params);

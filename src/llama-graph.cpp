@@ -1839,25 +1839,38 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = nullptr;
-    ggml_tensor * rt_experts = nullptr;
-    ggml_tensor * rt_table   = nullptr;
+    ggml_tensor * res     = nullptr;
+    ggml_tensor * res_cpu = nullptr;
+    llama_expert_binding rt;
     if (slots != nullptr) {
         res = ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
-    } else if (expert_rt != nullptr && expert_rt->bind(w, &rt_experts, &rt_table)) {
+    } else if (expert_rt != nullptr && expert_rt->bind(ctx0, w, rt)) {
         // tiered expert residency: the experts are read through the layer's pointer table (T0 slot or pinned T1)
-        res = ggml_mul_mat_id(ctx0, rt_experts, cur_mm, ids);
-        ggml_mul_mat_id_set_expert_table(res, rt_table);
+        res = ggml_mul_mat_id(ctx0, rt.experts, cur_mm, ids);
+        ggml_mul_mat_id_set_expert_table(res, rt.table);
+        if (rt.cpu_table != nullptr) {
+            // stream mode: the CPU computes the selected experts the device branch does not have; every row is
+            // non-zero in exactly one of the two branches
+            res_cpu = ggml_mul_mat_id(ctx0, rt.cpu_experts, cur_mm, ids);
+            ggml_mul_mat_id_set_expert_table(res_cpu, rt.cpu_table);
+        }
     } else {
         res = ggml_mul_mat_id(ctx0, w, cur_mm, ids);
     }
 
-    if (prec_policy) {
-        prec_policy->apply(res);
+    for (ggml_tensor * mm : { res, res_cpu }) {
+        if (mm == nullptr) {
+            continue;
+        }
+        if (prec_policy) {
+            prec_policy->apply(mm);
+        }
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(mm, GGML_PREC_BF16);
+        }
     }
-
-    if (w->type == GGML_TYPE_NVFP4) {
-        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    if (res_cpu != nullptr) {
+        res = ggml_add(ctx0, res, res_cpu);
     }
 
     if (w_s) {

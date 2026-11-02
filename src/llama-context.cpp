@@ -873,7 +873,7 @@ llama_context::llama_context(
         // tiered expert residency: bind the routed experts of this context to pointer tables
         if (model.expert_residency) {
             expert_rt = std::make_unique<llama_expert_runtime>(model, *model.expert_residency,
-                    model.expert_vram_size, model.expert_t1_pinned, cparams.n_ubatch);
+                    model.expert_vram_size, model.expert_t1_alloc.get(), cparams.n_ubatch, cparams.n_threads_batch);
             if (expert_rt->empty()) {
                 LLAMA_LOG_WARN("%s: expert residency: no layer could be bound (device without pointer-table support?)\n", __func__);
                 expert_rt.reset();
@@ -891,12 +891,11 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            cparams.moe_cache_size == 0 && // not supported by the MoE cache
-            !(expert_rt && expert_rt->sync_mode()); // the sync-mode eval callback synchronizes every layer
+            cparams.moe_cache_size == 0; // not supported by the MoE cache
 
-        if (expert_rt && expert_rt->sync_mode()) {
-            LLAMA_LOG_INFO("%s: expert residency: T1 cannot hold every expert, layers resolve their experts at compute time "
-                    "(pipeline parallelism off)\n", __func__);
+        if (expert_rt && expert_rt->stream_mode()) {
+            LLAMA_LOG_INFO("%s: expert residency: T1 cannot hold every expert, the CPU computes the experts the devices "
+                    "do not have (stream mode)\n", __func__);
         }
 
         // pipeline parallelism requires support for async compute and events in all devices
@@ -2649,11 +2648,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        if (expert_rt && expert_rt->sync_mode()) {
-            ggml_backend_sched_set_eval_callback(sched.get(), sched_eval_experts, this);
-        } else {
-            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
-        }
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -2691,6 +2686,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     const int64_t t_cs2 = chain_stats ? ggml_time_us() : 0;
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+
+    // tiered expert residency: read the selected experts back for the promotion heat (consumed by the next batch)
+    if (expert_rt && status == GGML_STATUS_SUCCESS) {
+        expert_rt->end_ubatch(sched.get());
+    }
 
     if (chain_stats) {
         const int64_t t_cs3 = ggml_time_us();
@@ -3003,7 +3003,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // tiered expert residency: promotions and table updates happen between batches, with every backend idle
     if (expert_rt) {
         ggml_backend_sched_synchronize(sched.get());
-        expert_rt->begin_batch();
+        expert_rt->begin_batch((uint32_t) std::min<size_t>(batch_inp.tokens.size(), cparams.n_ubatch));
     }
 
     // when computing embeddings, all tokens are output
@@ -4032,26 +4032,6 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
-}
-
-bool llama_context::sched_eval_experts(ggml_tensor * t, bool ask, void * user_data) {
-    auto * lctx = static_cast<llama_context *>(user_data);
-
-    const bool mine = lctx->expert_rt && lctx->expert_rt->eval_ask(t);
-    const auto user = lctx->cparams.cb_eval;
-
-    if (ask) {
-        const bool user_wants = user && user(t, true, lctx->cparams.cb_eval_user_data);
-        return mine || user_wants;
-    }
-
-    if (mine) {
-        lctx->expert_rt->eval(t);
-    }
-    if (user && user(t, true, lctx->cparams.cb_eval_user_data)) {
-        return user(t, false, lctx->cparams.cb_eval_user_data);
-    }
-    return true;
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
@@ -6132,4 +6112,8 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+const llama_expert_runtime * llama_get_expert_runtime(const llama_context * ctx) {
+    return ctx ? ctx->expert_rt.get() : nullptr;
 }

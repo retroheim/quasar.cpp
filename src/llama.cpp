@@ -413,9 +413,9 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
                     if (host_buft == nullptr) {
                         continue;
                     }
-                    rparams.allocator = llama_expert_pinned_allocator(host_buft, params.expert_ram_size);
+                    rparams.allocator = llama_expert_pinned_allocator(d.dev, host_buft, params.expert_ram_size);
                     if (rparams.allocator) {
-                        model->expert_t1_pinned = true;
+                        model->expert_t1_alloc = rparams.allocator;
                         LLAMA_LOG_INFO("%s: expert T1 in %s\n", __func__, ggml_backend_buft_name(host_buft));
                     } else {
                         LLAMA_LOG_WARN("%s: could not allocate %.2f MiB of pinned memory for the expert T1, GPUs will not read it\n",

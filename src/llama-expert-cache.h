@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ggml-backend.h"
+
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -49,6 +51,11 @@ struct llama_expert_host_allocator {
     virtual void *       alloc(size_t nbytes)            = 0; // nullptr on failure
     virtual void         free (void * ptr, size_t nbytes) = 0;
     virtual const char * name () const                    = 0;
+
+    // can kernels of device dev read this memory through its host addresses (pointer table entries)?
+    // one T1 arena serves every device that answers true; a backend that needs an import step (e.g. Vulkan host-visible
+    // memory) would override this and translate addresses in its own allocator
+    virtual bool device_accessible(ggml_backend_dev_t dev) const { (void) dev; return false; }
 };
 
 std::shared_ptr<llama_expert_host_allocator> llama_expert_default_allocator();
