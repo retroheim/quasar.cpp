@@ -138,6 +138,11 @@ public:
 
     void set_prefetch_limit(int n);
 
+    // eviction score: add the router weight w[i] (1 if w is null) of each selection to the expert's T1 entry, if it is
+    // in T1; tick() ages every score by one step (LLAMA_EXPERT_T1_SCORE_DECAY, window LLAMA_EXPERT_T1_SCORE_WINDOW)
+    void add_scores(int32_t il, const int32_t * ids, const float * w, size_t n);
+    void tick();
+
     // wait until no load or T2 write is in flight
     void flush();
 

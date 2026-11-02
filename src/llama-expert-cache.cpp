@@ -1,5 +1,7 @@
 #include "llama-expert-cache.h"
 
+#include <cmath>
+
 #include "llama-expert-io.h"
 #include "llama-impl.h"
 
@@ -104,16 +106,30 @@ llama_expert_ram_cache::entry * llama_expert_ram_cache::insert(llama_expert_key 
         std::vector<entry *> victims;
         uint64_t freed = 0;
         for (int seg = 0; seg < 2 && used_ + need - freed > budget_; ++seg) {
-            for (llama_expert_key k : lru_[seg]) {
-                entry & v = map_.at(k);
-                if (v.refs > 0 || v.state != READY) {
-                    continue;
+            // a window of the least recently used eligible entries (not pinned, loaded) of the segment, refilled in
+            // LRU order; the lowest-score entry of the window goes first
+            std::vector<entry *> win;
+            auto it = lru_[seg].begin();
+            auto refill = [&]() {
+                while ((int) win.size() < window_ && it != lru_[seg].end()) {
+                    entry & v = map_.at(*it++);
+                    if (v.refs == 0 && v.state == READY) {
+                        win.push_back(&v);
+                    }
                 }
-                victims.push_back(&v);
-                freed += v.mem_size;
-                if (used_ + need - freed <= budget_) {
-                    break;
+            };
+            refill();
+            while (!win.empty() && used_ + need - freed > budget_) {
+                size_t best = 0;
+                for (size_t i = 1; i < win.size(); ++i) {
+                    if (score(*win[i]) < score(*win[best])) {
+                        best = i;
+                    }
                 }
+                victims.push_back(win[best]);
+                freed += win[best]->mem_size;
+                win.erase(win.begin() + best);
+                refill();
             }
         }
         if (used_ + need - freed > budget_) {
@@ -154,6 +170,18 @@ void llama_expert_ram_cache::touch(entry * e) {
         unlink(d);
         push_back(d, false);
     }
+}
+
+void llama_expert_ram_cache::add_score(entry * e, float w) {
+    e->score      = score(*e) + w;
+    e->score_tick = tick_;
+}
+
+float llama_expert_ram_cache::score(const entry & e) const {
+    if (e.score == 0.0f || tick_ == e.score_tick) {
+        return e.score;
+    }
+    return e.score * std::pow(decay_, (float) (tick_ - e.score_tick));
 }
 
 void llama_expert_ram_cache::erase(entry * e) {

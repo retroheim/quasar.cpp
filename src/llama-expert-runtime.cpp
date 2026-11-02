@@ -172,6 +172,12 @@ struct llama_expert_runtime::impl {
         ggml_tensor * ids_node = nullptr; // the copy node of the graph built last
         int64_t       ids_n    = 0;       // ids in ids_node
 
+        // the router weights of the same selections (eviction score): F32 view of the device's weight buffer
+        ggml_tensor * w_buf    = nullptr;
+        size_t        w_off    = 0;
+        ggml_tensor * w_node   = nullptr;
+        int64_t       w_n      = 0;
+
         // graph build, stream mode
         ggml_tensor * ids_src = nullptr; // the selected experts of the graph built last
         ggml_tensor * fetch   = nullptr; // the fetch op of that graph
@@ -230,6 +236,7 @@ struct llama_expert_runtime::impl {
     struct id_readback {
         int32_t              slot = -1;
         std::vector<int64_t> ids_n; // per layer of the device, ids copied
+        std::vector<int64_t> w_n;   // per layer of the device, weights copied (0 = none)
     };
 
     struct device_rt {
@@ -250,6 +257,8 @@ struct llama_expert_runtime::impl {
 
         ggml_tensor * ids_all  = nullptr;     // I32 [n_used_max, n_ubatch, n_layers of the device]
         size_t        ids_size = 0;           // bytes of ids_all
+        ggml_tensor * w_all    = nullptr;     // F32 [n_used_max, n_ubatch, n_layers of the device]
+        size_t        w_size   = 0;
 
         // id readbacks of the ubatches since the last begin_batch
         ggml_backend_buffer_ptr  ids_host;    // pinned ring of ID_RING copies of ids_all (GPU)
@@ -265,9 +274,10 @@ struct llama_expert_runtime::impl {
         uint64_t                    staged_bytes   = 0;
         uint64_t                    inflight_bytes = 0; // stream mode: T1 bytes pinned as sources of uploads in flight
 
+        // ring slot: the ids, then the weights
         uint8_t * ring(int32_t slot) {
             uint8_t * base = ids_host ? (uint8_t *) ggml_backend_buffer_get_base(ids_host.get()) : ids_host_mem.data();
-            return base + (size_t) slot*ids_size;
+            return base + (size_t) slot*(ids_size + w_size);
         }
     };
 
@@ -281,6 +291,10 @@ struct llama_expert_runtime::impl {
     // recency-weighted heat: decayed per batch, so it tracks recent reuse rather than all-time frequency (upstream
     // #27861 found strong temporal reuse but no useful static hot set for large expert counts)
     float    heat_decay   = 0.9f;
+    // hybrid heat: each selection adds 1 + score_gain * its router weight (LLAMA_EXPERT_SCORE_GAIN, 0 = counts only)
+    float    score_gain   = 1.0f;
+    // stream mode: misses whose router weight is below this are not computed (LLAMA_EXPERT_SKIP_MISS_WEIGHT, 0 = off)
+    float    skip_weight  = 0.0f;
     uint32_t max_upload_per_layer = 0;    // promotions per layer per batch, 0 = n_used_max
     uint64_t staging_limit = 0;            // stream mode: T1 bytes a device may pin for candidates that are still loading
     uint64_t zc_budget     = 0;            // stream mode: T1 bytes pinned for zero-copy reads by the devices
@@ -443,13 +457,14 @@ struct llama_expert_runtime::impl {
         L.dirty = true;
     }
 
-    void account_ids(layer_rt & L, const int32_t * ids, int64_t n) {
+    void account_ids(layer_rt & L, const int32_t * ids, const float * w, int64_t n) {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
             if (e < 0 || e >= L.n_expert) {
                 continue;
             }
-            L.heat[e] += 1.0f;
+            const float wi = w && std::isfinite(w[i]) ? std::max(0.0f, w[i]) : 0.0f;
+            L.heat[e] += 1.0f + score_gain*wi;
             st.selections++;
             if (L.slot_of[e] >= 0) {
                 st.hits_t0++;
@@ -471,7 +486,8 @@ struct llama_expert_runtime::impl {
             for (size_t k = 0; k < d.layers.size(); ++k) {
                 layer_rt & L = layers[d.layers[k]];
                 if (rb.ids_n[k] > 0) {
-                    account_ids(L, (const int32_t *) (base + L.ids_off), rb.ids_n[k]);
+                    const float * w = rb.w_n[k] == rb.ids_n[k] ? (const float *) (base + d.ids_size + L.w_off) : nullptr;
+                    account_ids(L, (const int32_t *) (base + L.ids_off), w, rb.ids_n[k]);
                 }
             }
         }
@@ -802,6 +818,37 @@ struct llama_expert_runtime::impl {
             p.pf_tr.observe(L.li, selected.data(), selected.size());
         }
 
+        // router weights of the selections: T1 eviction score, and the low-weight miss skip
+        if (fc.weights) {
+            const ggml_tensor * w = dst->src[1];
+            std::vector<int32_t> sids;
+            std::vector<float>   sw;
+            std::vector<float>   wmax(p.skip_weight > 0.0f ? L.n_expert : 0, 0.0f);
+            for (int64_t t = 0; t < ids->ne[1]; ++t) {
+                for (int64_t k = 0; k < ids->ne[0]; ++k) {
+                    const int32_t e  = *(const int32_t *) ((const char *) ids->data + k*ids->nb[0] + t*ids->nb[1]);
+                    const float   wk = *(const float *)   ((const char *) w->data   + k*w->nb[1]   + t*w->nb[2]);
+                    if (e < 0 || e >= L.n_expert) {
+                        continue;
+                    }
+                    sids.push_back(e);
+                    sw.push_back(std::isfinite(wk) ? wk : 0.0f);
+                    if (!wmax.empty()) {
+                        wmax[e] = std::max(wmax[e], sw.back());
+                    }
+                }
+            }
+            p.mgr.add_scores(L.il, sids.data(), sw.data(), sids.size());
+
+            // approximation, off by default: a miss that no token weights above the threshold is left out (zero)
+            if (!wmax.empty()) {
+                const size_t n0 = missing.size();
+                missing.erase(std::remove_if(missing.begin(), missing.end(),
+                            [&](int32_t e) { return wmax[e] < p.skip_weight; }), missing.end());
+                p.st.skipped_misses += n0 - missing.size();
+            }
+        }
+
         if (missing.empty()) {
             if (pf_on) {
                 p.issue_prefetch(fc, dst);
@@ -966,6 +1013,12 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
     }
     if (const char * env = getenv("LLAMA_EXPERT_HEAT_DECAY")) {
         p.heat_decay = std::min(1.0f, std::max(0.0f, (float) atof(env)));
+    }
+    if (const char * env = getenv("LLAMA_EXPERT_SCORE_GAIN")) {
+        p.score_gain = std::max(0.0f, (float) atof(env));
+    }
+    if (const char * env = getenv("LLAMA_EXPERT_SKIP_MISS_WEIGHT")) {
+        p.skip_weight = std::max(0.0f, (float) atof(env));
     }
     if (const char * env = getenv("LLAMA_EXPERT_UPLOAD_PER_LAYER")) {
         p.max_upload_per_layer = (uint32_t) std::max(0, atoi(env));
@@ -1181,7 +1234,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
     }
 
     // device buffers: T0 pool, zero matrix, tables, id buffer; placeholders point into them
-    p.ctx_meta.reset(ggml_init({ (p.layers.size()*8 + 8)*ggml_tensor_overhead(), nullptr, true }));
+    p.ctx_meta.reset(ggml_init({ (p.layers.size()*10 + 8)*ggml_tensor_overhead(), nullptr, true }));
 
     for (int32_t di = 0; di < (int32_t) p.devices.size(); ++di) {
         auto & d = p.devices[di];
@@ -1214,7 +1267,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
             d.n_slots  -= n_scratch;
         }
 
-        d.ctx.reset(ggml_init({ (n_tables + 4)*ggml_tensor_overhead(), nullptr, true }));
+        d.ctx.reset(ggml_init({ (n_tables + 5)*ggml_tensor_overhead(), nullptr, true }));
         d.pool = ggml_new_tensor_1d(d.ctx.get(), GGML_TYPE_I8, (int64_t) (d.n_slots + d.n_scratch)*d.slot_bytes + T0_TAIL_PAD);
         ggml_format_name(d.pool, "expert_t0_pool.%s", ggml_backend_dev_name(d.dev));
 
@@ -1238,6 +1291,10 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
                 (int64_t) d.layers.size());
         ggml_format_name(d.ids_all, "expert_ids.%s", ggml_backend_dev_name(d.dev));
         d.ids_size = ggml_nbytes(d.ids_all);
+        d.w_all = ggml_new_tensor_3d(d.ctx.get(), GGML_TYPE_F32, n_used_max, std::max<uint32_t>(1, n_ubatch),
+                (int64_t) d.layers.size());
+        ggml_format_name(d.w_all, "expert_weights.%s", ggml_backend_dev_name(d.dev));
+        d.w_size = ggml_nbytes(d.w_all);
 
         d.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), ggml_backend_dev_buffer_type(d.dev)));
         if (!d.buf) {
@@ -1260,16 +1317,22 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
             L.ids_buf->buffer = d.buf.get();
             L.ids_buf->data   = (char *) d.ids_all->data + L.ids_off;
             ggml_format_name(L.ids_buf, "expert_ids.%d", L.il);
+
+            L.w_off = k*d.w_all->nb[2];
+            L.w_buf = ggml_view_2d(p.ctx_meta.get(), d.w_all, n_used_max, d.w_all->ne[1], d.w_all->nb[1], L.w_off);
+            L.w_buf->buffer = d.buf.get();
+            L.w_buf->data   = (char *) d.w_all->data + L.w_off;
+            ggml_format_name(L.w_buf, "expert_weights.%d", L.il);
         }
 
         // host ring of id readbacks
         if (!d.is_cpu) {
             if (ggml_backend_buffer_type_t hb = ggml_backend_dev_host_buffer_type(d.dev)) {
-                d.ids_host.reset(ggml_backend_buft_alloc_buffer(hb, ID_RING*d.ids_size));
+                d.ids_host.reset(ggml_backend_buft_alloc_buffer(hb, ID_RING*(d.ids_size + d.w_size)));
             }
         }
         if (!d.ids_host) {
-            d.ids_host_mem.resize(ID_RING*d.ids_size);
+            d.ids_host_mem.resize(ID_RING*(d.ids_size + d.w_size));
         }
 
         d.upload.reset(ggml_backend_dev_init(d.dev, nullptr));
@@ -1563,6 +1626,17 @@ ggml_tensor * llama_expert_runtime::observe_ids(ggml_context * ctx, int il, ggml
     ggml_tensor * dst = ggml_view_2d(ctx, L.ids_buf, ids->ne[0], ids->ne[1], ids->ne[0]*sizeof(int32_t), 0);
     L.ids_node = ggml_cpy(ctx, ids, dst);
     L.ids_n    = ggml_nelements(ids);
+
+    // the router weights of the selection, same layout (hybrid heat)
+    L.w_node = nullptr;
+    L.w_n    = 0;
+    if (L.weights_src) {
+        ggml_tensor * w2 = ggml_is_contiguous(L.weights_src) ? L.weights_src : ggml_cont(ctx, L.weights_src);
+        w2 = ggml_reshape_2d(ctx, w2, ids->ne[0], ids->ne[1]);
+        ggml_tensor * wdst = ggml_view_2d(ctx, L.w_buf, ids->ne[0], ids->ne[1], ids->ne[0]*sizeof(float), 0);
+        L.w_node = ggml_cpy(ctx, w2, wdst);
+        L.w_n    = L.ids_n;
+    }
     return L.ids_node;
 }
 
@@ -1590,6 +1664,14 @@ ggml_tensor * llama_expert_runtime::cpu_wave_table(ggml_context * ctx, const ggm
             impl::wave_fetch_op, 1, wc);
     ggml_format_name(t, "expert_wave.%d.%d.%d", L.il, wc->bi, k);
     return t;
+}
+
+ggml_tensor * llama_expert_runtime::weights_node(int il) const {
+    const auto & p = *pimpl;
+    if (il < 0 || il >= (int) p.layer_of_il.size() || p.layer_of_il[il] < 0) {
+        return nullptr;
+    }
+    return p.layers[p.layer_of_il[il]].w_node;
 }
 
 void llama_expert_runtime::cpu_wave_done(const ggml_tensor * w, ggml_tensor * last) {
@@ -1623,6 +1705,7 @@ void llama_expert_runtime::end_ubatch(ggml_backend_sched_t sched) {
         rb.slot = (int32_t) d.readbacks.size();
         for (int32_t li : d.layers) {
             rb.ids_n.push_back(p.layers[li].ids_n);
+            rb.w_n.push_back(p.layers[li].w_n);
         }
 
         ggml_backend_t backend = nullptr;
@@ -1638,6 +1721,7 @@ void llama_expert_runtime::end_ubatch(ggml_backend_sched_t sched) {
         if (backend) {
             // ordered after the graph on the device's stream: the next ubatch cannot overwrite the ids first
             ggml_backend_tensor_get_async(backend, d.ids_all, d.ring(rb.slot), 0, d.ids_size);
+            ggml_backend_tensor_get_async(backend, d.w_all,   d.ring(rb.slot) + d.ids_size, 0, d.w_size);
             d.readback_backend = backend;
         } else {
             // the CPU computes synchronously: the ids are final
@@ -1645,6 +1729,7 @@ void llama_expert_runtime::end_ubatch(ggml_backend_sched_t sched) {
                 ggml_backend_sched_synchronize(sched);
             }
             ggml_backend_tensor_get(d.ids_all, d.ring(rb.slot), 0, d.ids_size);
+            ggml_backend_tensor_get(d.w_all,   d.ring(rb.slot) + d.ids_size, 0, d.w_size);
         }
         d.readbacks.push_back(std::move(rb));
         p.st.id_readbacks++;
@@ -1660,6 +1745,9 @@ void llama_expert_runtime::begin_batch(uint32_t n_tokens) {
 
     // the previous batch is done: its CPU branch T1 references can go
     p.cpu_held.clear();
+    if (p.stream) {
+        p.mgr.tick(); // age the T1 eviction scores
+    }
 
     for (auto & L : p.layers) {
         for (auto & h : L.heat) {

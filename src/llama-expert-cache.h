@@ -83,6 +83,8 @@ public:
         bool                prot     = false; // in the protected segment
         bool                prefetched = false; // loaded by a prefetch and not demanded since
         bool                pf_loading = false; // a prefetch load in flight
+        float               score      = 0.0f;  // router weight mass of its selections, decayed per tick
+        uint64_t            score_tick = 0;
         std::list<llama_expert_key>::iterator it;
     };
 
@@ -101,6 +103,13 @@ public:
     // a hit: move to the most recently used end of the protected segment, keeping that segment within half the budget
     void touch(entry * e);
 
+    // hybrid recency + router-score eviction: victims are taken from the least recently used end of each segment, but
+    // within a window of `window` eligible entries the one with the lowest decayed score goes first (window 1 = SLRU)
+    void  add_score(entry * e, float w);
+    float score    (const entry & e) const;
+    void  tick     () { tick_++; }
+    void  set_score_policy(int window, float decay) { window_ = window < 1 ? 1 : window; decay_ = decay; }
+
     void erase(entry * e);
 
     uint64_t budget() const { return budget_; }
@@ -116,6 +125,10 @@ private:
     uint64_t budget_;
     uint64_t used_ = 0;
     uint64_t seg_bytes_[2] = { 0, 0 }; // probation, protected
+
+    uint64_t tick_   = 0;
+    int      window_ = 1;
+    float    decay_  = 0.9f;
 
     std::shared_ptr<llama_expert_host_allocator> alloc_;
     std::unordered_map<llama_expert_key, entry>  map_;

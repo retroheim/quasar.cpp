@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -385,6 +386,18 @@ llama_expert_residency::llama_expert_residency(llama_expert_catalog catalog, con
     }
 
     p.t1 = std::make_unique<llama_expert_ram_cache>(params.ram_size, params.allocator);
+    {
+        // hybrid recency + router-score eviction (idea from kmbandy/llama.cpp, MIT); window 1 = plain SLRU
+        int   window = 8;
+        float decay  = 0.9f;
+        if (const char * env = getenv("LLAMA_EXPERT_T1_SCORE_WINDOW")) {
+            window = std::max(1, atoi(env));
+        }
+        if (const char * env = getenv("LLAMA_EXPERT_T1_SCORE_DECAY")) {
+            decay = std::min(1.0f, std::max(0.0f, (float) atof(env)));
+        }
+        p.t1->set_score_policy(window, decay);
+    }
 
     if (!params.blob_dir.empty() && params.blob_size > 0) {
         p.t2 = llama_expert_blob_cache::open(params.blob_dir, params.blob_size, params.direct_io);
@@ -517,6 +530,25 @@ size_t llama_expert_residency::cancel_prefetch(int32_t il, const int32_t * ids, 
         p.pf_queue.clear();
     }
     return n;
+}
+
+void llama_expert_residency::add_scores(int32_t il, const int32_t * ids, const float * w, size_t n) {
+    auto & p = *pimpl;
+    std::lock_guard<std::mutex> lock(p.mtx);
+    for (size_t i = 0; i < n; ++i) {
+        if (ids[i] < 0) {
+            continue;
+        }
+        if (llama_expert_ram_cache::entry * e = p.t1->find(llama_expert_make_key(il, ids[i]))) {
+            p.t1->add_score(e, w ? w[i] : 1.0f);
+        }
+    }
+}
+
+void llama_expert_residency::tick() {
+    auto & p = *pimpl;
+    std::lock_guard<std::mutex> lock(p.mtx);
+    p.t1->tick();
 }
 
 void llama_expert_residency::pump_prefetch() {
