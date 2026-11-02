@@ -22,7 +22,56 @@ static bool dsv41_env_on(const char * name) {
     return !v || atoi(v) != 0;
 }
 
+// GGUFs converted by ik_llama.cpp name the Engram and candidate-selection keys differently and do not store the
+// kv / index source layers (ik derives them from the tensors present): map them onto the keys read below
+static void dsv41_alias_ik_metadata(llama_model_loader & ml) {
+    const std::string arch = ml.get_arch_name();
+    const auto ik = [&](const char * suffix) { return arch + "." + suffix; };
+
+    ml.alias_key(ik("engram.layer_ids"),      ml.llm_kv(LLM_KV_PLE_LAYERS));
+    ml.alias_key(ik("engram.max_ngram_size"), ml.llm_kv(LLM_KV_PLE_NGRAM_SIZE));
+    ml.alias_key(ik("engram.head_count"),     ml.llm_kv(LLM_KV_PLE_HEADS_PER_NGRAM));
+    ml.alias_key(ik("engram.key_length"),     ml.llm_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER));
+    ml.alias_key(ik("engram.multipliers"),    ml.llm_kv(LLM_KV_PLE_LAYER_MULTIPLIERS));
+    ml.alias_key(ik("engram.offsets"),        ml.llm_kv(LLM_KV_PLE_HEAD_OFFSETS));
+    ml.alias_key(ik("engram.primes"),         ml.llm_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES));
+    ml.alias_key(ik("engram.pad_id"),         ml.llm_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID));
+
+    ml.alias_key(ik("attention.candidate_source_layer_id"), ml.llm_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER));
+    ml.alias_key(ik("attention.candidate_block_size"),      ml.llm_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE));
+    ml.alias_key(ik("attention.candidate_topk_blocks"),     ml.llm_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS));
+
+    // a kv source carries the attention compressor, an index source the indexer query projection
+    gguf_context * ctx = ml.metadata;
+    const std::string key_kv  = ml.llm_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYERS);
+    const std::string key_idx = ml.llm_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS);
+    if (gguf_find_key(ctx, key_kv.c_str()) >= 0 && gguf_find_key(ctx, key_idx.c_str()) >= 0) {
+        return;
+    }
+    uint32_t n_layer = 0;
+    ml.get_key(LLM_KV_BLOCK_COUNT, n_layer);
+    std::vector<uint32_t> kv_src;
+    std::vector<uint32_t> idx_src;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (ml.get_tensor_meta(format("blk.%u.attn_compressor_kv.weight", il).c_str()) != nullptr) {
+            kv_src.push_back(il);
+        }
+        if (ml.get_tensor_meta(format("blk.%u.indexer.attn_q_b.weight", il).c_str()) != nullptr) {
+            idx_src.push_back(il);
+        }
+    }
+    if (gguf_find_key(ctx, key_kv.c_str()) < 0) {
+        gguf_set_arr_data(ctx, key_kv.c_str(), GGUF_TYPE_UINT32, kv_src.data(), kv_src.size());
+        LLAMA_LOG_INFO("%s: derived '%s' from tensors (%zu layers)\n", __func__, key_kv.c_str(), kv_src.size());
+    }
+    if (gguf_find_key(ctx, key_idx.c_str()) < 0) {
+        gguf_set_arr_data(ctx, key_idx.c_str(), GGUF_TYPE_UINT32, idx_src.data(), idx_src.size());
+        LLAMA_LOG_INFO("%s: derived '%s' from tensors (%zu layers)\n", __func__, key_idx.c_str(), idx_src.size());
+    }
+}
+
 void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
+    dsv41_alias_ik_metadata(ml);
     llama_model_deepseek4::load_arch_hparams(ml);
 
     hparams.n_embd_out_impl = hparams.n_embd; // no hc_head

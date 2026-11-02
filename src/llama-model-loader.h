@@ -224,6 +224,11 @@ struct llama_model_loader {
 
     struct ggml_tensor * get_tensor_meta(const char * name) const;
 
+    // copy the metadata value of key `from` to key `to` when `to` is absent and `from` is present
+    // used to read GGUFs written by other converters (e.g. ik_llama.cpp) that name a key differently
+    // returns true if the key was aliased
+    bool alias_key(const std::string & from, const std::string & to);
+
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
 
     const struct ggml_tensor * check_tensor_dims(

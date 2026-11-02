@@ -892,6 +892,60 @@ struct ggml_tensor * llama_model_loader::get_tensor_meta(const char * name) cons
     return weight->tensor;
 }
 
+bool llama_model_loader::alias_key(const std::string & from, const std::string & to) {
+    gguf_context * ctx = metadata;
+    const int64_t id_from = gguf_find_key(ctx, from.c_str());
+    if (id_from < 0 || gguf_find_key(ctx, to.c_str()) >= 0) {
+        return false;
+    }
+    const char * key = to.c_str();
+    switch (gguf_get_kv_type(ctx, id_from)) {
+        case GGUF_TYPE_UINT8:   gguf_set_val_u8  (ctx, key, gguf_get_val_u8  (ctx, id_from)); break;
+        case GGUF_TYPE_INT8:    gguf_set_val_i8  (ctx, key, gguf_get_val_i8  (ctx, id_from)); break;
+        case GGUF_TYPE_UINT16:  gguf_set_val_u16 (ctx, key, gguf_get_val_u16 (ctx, id_from)); break;
+        case GGUF_TYPE_INT16:   gguf_set_val_i16 (ctx, key, gguf_get_val_i16 (ctx, id_from)); break;
+        case GGUF_TYPE_UINT32:  gguf_set_val_u32 (ctx, key, gguf_get_val_u32 (ctx, id_from)); break;
+        case GGUF_TYPE_INT32:   gguf_set_val_i32 (ctx, key, gguf_get_val_i32 (ctx, id_from)); break;
+        case GGUF_TYPE_FLOAT32: gguf_set_val_f32 (ctx, key, gguf_get_val_f32 (ctx, id_from)); break;
+        case GGUF_TYPE_UINT64:  gguf_set_val_u64 (ctx, key, gguf_get_val_u64 (ctx, id_from)); break;
+        case GGUF_TYPE_INT64:   gguf_set_val_i64 (ctx, key, gguf_get_val_i64 (ctx, id_from)); break;
+        case GGUF_TYPE_FLOAT64: gguf_set_val_f64 (ctx, key, gguf_get_val_f64 (ctx, id_from)); break;
+        case GGUF_TYPE_BOOL:    gguf_set_val_bool(ctx, key, gguf_get_val_bool(ctx, id_from)); break;
+        case GGUF_TYPE_STRING:  gguf_set_val_str (ctx, key, gguf_get_val_str (ctx, id_from)); break;
+        case GGUF_TYPE_ARRAY:
+            {
+                const enum gguf_type arr_type = gguf_get_arr_type(ctx, id_from);
+                const size_t         n        = gguf_get_arr_n(ctx, id_from);
+                if (arr_type == GGUF_TYPE_STRING) {
+                    std::vector<std::string>  owned(n);
+                    std::vector<const char *> strs(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        owned[i] = gguf_get_arr_str(ctx, id_from, i);
+                        strs[i]  = owned[i].c_str();
+                    }
+                    gguf_set_arr_str(ctx, key, strs.data(), n);
+                } else {
+                    // copy first: gguf_set_arr_data may reallocate the kv storage the source points into
+                    size_t elem_size = 0;
+                    switch (arr_type) {
+                        case GGUF_TYPE_UINT8: case GGUF_TYPE_INT8: case GGUF_TYPE_BOOL:     elem_size = 1; break;
+                        case GGUF_TYPE_UINT16: case GGUF_TYPE_INT16:                        elem_size = 2; break;
+                        case GGUF_TYPE_UINT32: case GGUF_TYPE_INT32: case GGUF_TYPE_FLOAT32: elem_size = 4; break;
+                        case GGUF_TYPE_UINT64: case GGUF_TYPE_INT64: case GGUF_TYPE_FLOAT64: elem_size = 8; break;
+                        default: return false;
+                    }
+                    const char * src = (const char *) gguf_get_arr_data(ctx, id_from);
+                    std::vector<char> data(src, src + n*elem_size);
+                    gguf_set_arr_data(ctx, key, arr_type, data.data(), n);
+                }
+            } break;
+        default:
+            return false;
+    }
+    LLAMA_LOG_INFO("%s: aliased metadata key '%s' -> '%s'\n", __func__, from.c_str(), key);
+    return true;
+}
+
 struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string & name) const {
     struct ggml_tensor * tensor = get_tensor_meta(name.c_str());
     if (!tensor) {

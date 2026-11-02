@@ -266,6 +266,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_SETUP generate-models
     )
 
+    # GGUF compatibility with ik_llama.cpp files (unknown type ids, deepseek41 metadata key names)
+    llama_build_and_test(test-gguf-ik-compat.cpp ARGS --models "${MODEL_DIR}")
+    set_tests_properties(test-gguf-ik-compat PROPERTIES FIXTURES_REQUIRED generate-models)
+
     # Target model for test-speculative-rejection-sampling
     set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
     file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
