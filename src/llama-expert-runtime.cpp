@@ -1,5 +1,7 @@
 #include "llama-expert-runtime.h"
 
+#include "llama-expert-prefetch.h"
+
 #include "llama-impl.h"
 #include "llama-model.h"
 
@@ -7,6 +9,8 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -148,6 +152,7 @@ struct llama_expert_runtime::impl {
 
     struct layer_rt {
         impl *    owner    = nullptr;
+        int32_t   li       = -1; // index into layers
         int32_t   il       = -1;
         int32_t   dev      = -1; // index into devices
         int32_t   n_expert = 0;
@@ -176,6 +181,18 @@ struct llama_expert_runtime::impl {
         // prefill route: the graph built last uploads busy misses into T0 scratch slots (device table from the fetch op)
         bool prefill = false;
 
+        // prefetch: this layer's router (for the lookahead from earlier layers) and, for the graph built last, the
+        // router weights of the selection and the lookahead predictions of later layers
+        const ggml_tensor * router   = nullptr;
+        const ggml_tensor * router_b = nullptr;
+        ggml_tensor *       weights_src = nullptr;
+        struct pred {
+            ggml_tensor * top    = nullptr; // I32 [K, n_tokens]
+            ggml_tensor * score  = nullptr; // F32 [1, K, n_tokens]
+            int32_t       target = -1;      // index into layers
+        };
+        std::vector<pred> preds;
+
         // waves
         uint64_t      t1_bytes     = 0;       // T1 bytes of one expert as the RAM tier accounts it
         ggml_tensor * last_wave_mm = nullptr; // graph build: the last CPU wave matmul of the previous expert tensor
@@ -185,6 +202,14 @@ struct llama_expert_runtime::impl {
         bool on_device(int32_t e) const {
             return slot_of[e] >= 0 || pins[e].valid();
         }
+    };
+
+    // the inputs of one fetch op layout (userdata): src[0] ids, then the router weights if `weights`, then a (top, score)
+    // pair per lookahead target; stable address
+    struct fetch_ctx {
+        layer_rt *           L       = nullptr;
+        bool                 weights = false;
+        std::vector<int32_t> targets;
     };
 
     // one wave of one expert tensor of a layer (userdata of a wave fetch op); stable address
@@ -264,6 +289,11 @@ struct llama_expert_runtime::impl {
     llama_expert_cost_model cost;
     int                     force_route = -1; // LLAMA_EXPERT_ROUTE=zero-copy|cpu overrides the zero-copy decisions
 
+    // prefetch
+    llama_expert_prefetch_params  pf;
+    llama_expert_prefetch_tracker pf_tr;
+    std::map<std::string, std::unique_ptr<fetch_ctx>> fetch_ctxs; // layout key -> ctx
+
     // prefill route
     uint32_t prefill_min_tokens = 32; // LLAMA_EXPERT_PREFILL_MIN_TOKENS
     int      force_prefill      = -1; // LLAMA_EXPERT_PREFILL_ROUTE=upload|cpu overrides the per-expert decisions
@@ -291,8 +321,12 @@ struct llama_expert_runtime::impl {
     }
 
     // the selected experts of a ubatch that the device branch does not compute, in first-seen order
-    static void collect_missing(layer_rt & L, const ggml_tensor * ids, std::vector<int32_t> & missing) {
+    static void collect_missing(layer_rt & L, const ggml_tensor * ids, std::vector<int32_t> & missing,
+            std::vector<int32_t> * selected = nullptr) {
         missing.clear();
+        if (selected) {
+            selected->clear();
+        }
         L.seen.assign(L.n_expert, 0);
         for (int64_t t = 0; t < ids->ne[1]; ++t) {
             for (int64_t k = 0; k < ids->ne[0]; ++k) {
@@ -301,10 +335,80 @@ struct llama_expert_runtime::impl {
                     continue;
                 }
                 L.seen[e] = 1;
+                if (selected) {
+                    selected->push_back(e);
+                }
                 if (!L.on_device(e)) {
                     missing.push_back(e);
                 }
             }
+        }
+    }
+
+    bool pf_skip(const layer_rt & L, const ggml_tensor * ids) const {
+        return (double) ids->ne[0]*ids->ne[1] >= pf.prefill_theta*L.n_expert;
+    }
+
+    // start T2/T3 -> T1 loads for the experts predicted for the layers after L (fetch op, after the misses of L)
+    void issue_prefetch(const fetch_ctx & fc, const ggml_tensor * dst) {
+        layer_rt & L = *fc.L;
+        const ggml_tensor * ids = dst->src[0];
+        if (pf_skip(L, ids)) {
+            return;
+        }
+        const uint32_t n_max = pf.max_per_layer > 0 ? pf.max_per_layer : 2*n_used_max;
+
+        auto issue = [&](layer_rt & T, std::vector<int32_t> & list) {
+            list.erase(std::remove_if(list.begin(), list.end(), [&T](int32_t e) { return T.on_device(e); }), list.end());
+            if (list.empty()) {
+                return;
+            }
+            st.pf_issued += mgr.prefetch(T.il, list.data(), list.size());
+            pf_tr.record(T.li, list.data(), list.size());
+        };
+
+        // router lookahead (+ temporal score of the same target)
+        int s = 1 + (fc.weights ? 1 : 0);
+        for (size_t j = 0; j < fc.targets.size(); ++j, s += 2) {
+            layer_rt & T = layers[fc.targets[j]];
+            const ggml_tensor * top = dst->src[s];
+            const ggml_tensor * sc  = dst->src[s + 1];
+            std::vector<float> agg(T.n_expert, 0.0f);
+            for (int64_t t = 0; t < top->ne[1]; ++t) {
+                for (int64_t k = 0; k < top->ne[0]; ++k) {
+                    const int32_t e = *(const int32_t *) ((const char *) top->data + k*top->nb[0] + t*top->nb[1]);
+                    const float   v = *(const float *)   ((const char *) sc->data  + k*sc->nb[1]  + t*sc->nb[2]);
+                    if (e >= 0 && e < T.n_expert && v >= pf.tau) {
+                        agg[e] += pf.w_router*v;
+                    }
+                }
+            }
+            if (pf.temporal()) {
+                for (int32_t e = 0; e < T.n_expert; ++e) {
+                    const float h = pf_tr.temporal(T.li, e);
+                    if (h >= pf.t_min) {
+                        agg[e] += pf.w_temporal*h;
+                    }
+                }
+            }
+            std::vector<int32_t> list;
+            for (int32_t e = 0; e < T.n_expert; ++e) {
+                if (agg[e] > 0.0f) {
+                    list.push_back(e);
+                }
+            }
+            std::stable_sort(list.begin(), list.end(), [&agg](int32_t a, int32_t b) { return agg[a] > agg[b]; });
+            if (list.size() > n_max) {
+                list.resize(n_max);
+            }
+            issue(T, list);
+        }
+
+        // temporal: a layer t_depth ahead, wrapping into the first layers of the next token
+        if (pf.temporal() && !layers.empty()) {
+            layer_rt & T = layers[(L.li + pf.t_depth) % (int32_t) layers.size()];
+            std::vector<int32_t> list = pf_tr.temporal_top(T.li, n_max, pf.t_min);
+            issue(T, list);
         }
     }
 
@@ -660,7 +764,8 @@ struct llama_expert_runtime::impl {
         if (ith != 0) {
             return;
         }
-        layer_rt & L = *(layer_rt *) userdata;
+        const fetch_ctx & fc = *(const fetch_ctx *) userdata;
+        layer_rt & L = *fc.L;
         impl &     p = *L.owner;
 
         const ggml_tensor * ids = dst->src[0];
@@ -681,9 +786,26 @@ struct llama_expert_runtime::impl {
             }
         }
 
+        const bool pf_on = p.pf.mode != LLAMA_EXPERT_PREFETCH_OFF;
+
         std::vector<int32_t> missing;
-        collect_missing(L, ids, missing);
+        std::vector<int32_t> selected;
+        collect_missing(L, ids, missing, pf_on ? &selected : nullptr);
+
+        if (pf_on) {
+            p.mgr.pump_prefetch();
+            // the real selection of this layer: predictions it did not confirm are dropped if still queued
+            const std::vector<int32_t> cancel = p.pf_tr.resolve(L.li, selected.data(), selected.size());
+            if (!cancel.empty()) {
+                p.st.pf_cancelled += p.mgr.cancel_prefetch(L.il, cancel.data(), cancel.size());
+            }
+            p.pf_tr.observe(L.li, selected.data(), selected.size());
+        }
+
         if (missing.empty()) {
+            if (pf_on) {
+                p.issue_prefetch(fc, dst);
+            }
             return;
         }
 
@@ -694,11 +816,17 @@ struct llama_expert_runtime::impl {
             }
         }
         for (size_t i = 0; i < refs.size(); ++i) {
+            const bool ready = refs[i].valid() && refs[i].ready();
+            const auto t0    = std::chrono::steady_clock::now();
             if (!refs[i].valid() || !refs[i].wait()) {
                 LLAMA_LOG_ERROR("%s: layer %d: expert %d could not be loaded into the T1 tier "
                         "(the RAM budget must hold the experts one layer selects next to the zero-copy set)\n",
                         __func__, L.il, missing[i]);
                 GGML_ABORT("expert residency: T1 too small");
+            }
+            if (pf_on) {
+                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                p.pf_tr.demand(p.pf_tr.predicted(L.li, missing[i]), ready, us);
             }
         }
 
@@ -768,6 +896,10 @@ struct llama_expert_runtime::impl {
             p.st.cpu_experts += n_cpu;
         }
         p.cpu_held = std::move(refs);
+
+        if (pf_on) {
+            p.issue_prefetch(fc, dst);
+        }
     }
 
     // wave k of the CPU miss branch of one expert tensor: load the k-th group of the missing experts into T1 and point
@@ -956,8 +1088,14 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
     if (p.layers.empty()) {
         return;
     }
-    for (auto & L : p.layers) {
+    for (int32_t li = 0; li < (int32_t) p.layers.size(); ++li) {
+        auto & L = p.layers[li];
         L.owner = &p; // stable from here on: layers is not resized any more
+        L.li    = li;
+        if (L.il < (int32_t) model.layers.size()) {
+            L.router   = model.layers[L.il].ffn_gate_inp;
+            L.router_b = model.layers[L.il].ffn_exp_probs_b;
+        }
     }
 
     // resident mode if T1 can keep every bound expert
@@ -991,6 +1129,26 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         if (p.stream) {
             LLAMA_LOG_INFO("%s: stream mode: %.2f MiB zero-copy budget, %.2f MiB T0 staging\n", __func__,
                     p.zc_budget/1024.0/1024.0, p.staging_limit/1024.0/1024.0);
+        }
+    }
+
+    // prefetch: only the stream mode has experts to prefetch
+    p.pf = llama_expert_prefetch_params::from_env();
+    if (!p.stream) {
+        p.pf.mode = LLAMA_EXPERT_PREFETCH_OFF;
+    }
+    {
+        std::vector<int32_t> n_expert;
+        for (const auto & L : p.layers) {
+            n_expert.push_back(L.n_expert);
+        }
+        p.pf_tr.init(n_expert, p.pf.t_decay);
+        if (const char * env = getenv("LLAMA_EXPERT_PREFETCH_INFLIGHT")) {
+            mgr.set_prefetch_limit(atoi(env));
+        }
+        if (p.pf.mode != LLAMA_EXPERT_PREFETCH_OFF) {
+            LLAMA_LOG_INFO("%s: prefetch %s (router lookahead %d layers, temporal %d layers ahead)\n", __func__,
+                    llama_expert_prefetch_mode_name(p.pf.mode), p.pf.depth, p.pf.t_depth);
         }
     }
 
@@ -1242,6 +1400,15 @@ llama_expert_runtime::~llama_expert_runtime() {
         LLAMA_LOG_INFO("%s: prefill: %llu in-graph uploads (%.2f MiB), waves: %llu layer computes, %llu waves\n", __func__,
                 (unsigned long long) s.inbatch_uploads, s.inbatch_upload_bytes/1024.0/1024.0,
                 (unsigned long long) s.wave_layers, (unsigned long long) s.waves);
+        if (pimpl->pf.mode != LLAMA_EXPERT_PREFETCH_OFF) {
+            LLAMA_LOG_INFO("%s: prefetch: %llu predicted, precision %.1f%%, recall %.1f%%, %llu queued, %llu cancelled, "
+                    "%llu timely, %llu late (%.1f us avg wait)\n", __func__,
+                    (unsigned long long) s.pf_predicted, s.pf_predicted ? 100.0*s.pf_useful/s.pf_predicted : 0.0,
+                    s.pf_selected ? 100.0*s.pf_useful/s.pf_selected : 0.0,
+                    (unsigned long long) s.pf_issued, (unsigned long long) s.pf_cancelled,
+                    (unsigned long long) s.pf_timely, (unsigned long long) s.pf_late,
+                    s.pf_late ? s.pf_late_wait_us/s.pf_late : 0.0);
+        }
     }
 }
 
@@ -1304,8 +1471,33 @@ bool llama_expert_runtime::bind(ggml_context * ctx, const ggml_tensor * w, llama
         L.prefill = p.force_prefill != LLAMA_EXPERT_ROUTE_CPU && p.devices[L.dev].n_scratch > 0 &&
             L.ids_src->ne[1] >= (int64_t) p.prefill_min_tokens;
         const int64_t n_cols = (int64_t) L.parts.size()*(L.prefill ? 2 : 1);
-        ggml_tensor * args[] = { L.ids_src };
-        L.fetch = ggml_custom_4d(ctx, GGML_TYPE_I64, L.n_expert, n_cols, 1, 1, args, 1, impl::fetch_op, 1, &L);
+
+        // inputs: ids, the router weights, the lookahead predictions; the layout is part of the userdata
+        std::vector<ggml_tensor *> args = { L.ids_src };
+        std::string key = std::to_string(L.li);
+        if (L.weights_src) {
+            args.push_back(L.weights_src);
+            key += "w";
+        }
+        std::vector<int32_t> targets;
+        for (const auto & pr : L.preds) {
+            if (args.size() + 2 > GGML_MAX_SRC) {
+                break;
+            }
+            args.push_back(pr.top);
+            args.push_back(pr.score);
+            targets.push_back(pr.target);
+            key += "," + std::to_string(pr.target);
+        }
+        auto & fslot = p.fetch_ctxs[key];
+        if (!fslot) {
+            fslot = std::make_unique<impl::fetch_ctx>();
+            fslot->L       = &L;
+            fslot->weights = L.weights_src != nullptr;
+            fslot->targets = targets;
+        }
+        L.fetch = ggml_custom_4d(ctx, GGML_TYPE_I64, L.n_expert, n_cols, 1, 1, args.data(), (int) args.size(),
+                impl::fetch_op, 1, fslot.get());
         ggml_format_name(L.fetch, "expert_fetch.%d", L.il);
     }
     b.cpu_experts = pb.cpu_experts;
@@ -1318,9 +1510,6 @@ bool llama_expert_runtime::bind(ggml_context * ctx, const ggml_tensor * w, llama
 
 ggml_tensor * llama_expert_runtime::observe_ids(ggml_context * ctx, int il, ggml_tensor * ids,
         ggml_tensor * weights, ggml_tensor * x, int gating_op) {
-    GGML_UNUSED(weights);
-    GGML_UNUSED(x);
-    GGML_UNUSED(gating_op);
     auto & p = *pimpl;
     if (il < 0 || il >= (int) p.layer_of_il.size() || p.layer_of_il[il] < 0) {
         return nullptr;
@@ -1331,6 +1520,39 @@ ggml_tensor * llama_expert_runtime::observe_ids(ggml_context * ctx, int il, ggml
     L.ids_src = ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1 ? ids : nullptr;
     L.fetch   = nullptr;
     L.last_wave_mm = nullptr;
+    L.weights_src  = weights && weights->type == GGML_TYPE_F32 && ggml_nelements(weights) == ggml_nelements(ids) ? weights : nullptr;
+    L.preds.clear();
+
+    // router lookahead: the routers of the next layers applied to this layer's FFN input; not during prefill, where a
+    // ubatch selects most experts of a layer anyway
+    if (p.stream && p.pf.router() && L.ids_src && x && x->type == GGML_TYPE_F32 && ggml_n_dims(x) <= 2 && !p.pf_skip(L, ids)) {
+        for (int d = 1; d <= p.pf.depth; ++d) {
+            const int il2 = il + d;
+            if (il2 >= (int) p.layer_of_il.size() || p.layer_of_il[il2] < 0) {
+                continue;
+            }
+            auto & T = p.layers[p.layer_of_il[il2]];
+            if (T.router == nullptr || T.router->ne[0] != x->ne[0] || T.router->ne[1] != T.n_expert) {
+                continue; // e.g. a latent MoE whose experts read a projected input
+            }
+            ggml_tensor * logits = ggml_mul_mat(ctx, const_cast<ggml_tensor *>(T.router), x); // [n_expert, n_tokens]
+            ggml_tensor * probs  = nullptr;
+            switch (gating_op) {
+                case 2: probs = ggml_sigmoid(ctx, logits); break;                          // SIGMOID
+                case 4: probs = ggml_sqrt(ctx, ggml_softplus(ctx, logits)); break;         // SQRT_SOFTPLUS
+                default: probs = ggml_soft_max(ctx, logits); break;                        // SOFTMAX, SOFTMAX_WEIGHT
+            }
+            ggml_tensor * sel = T.router_b && T.router_b->ne[0] == T.n_expert ?
+                ggml_add(ctx, probs, const_cast<ggml_tensor *>(T.router_b)) : probs;
+            const int k = std::min<int>(T.n_expert, (int) std::ceil(p.pf.alpha*ids->ne[0]));
+            impl::layer_rt::pred pr;
+            pr.top    = ggml_top_k(ctx, sel, k);                                        // I32 [k, n_tokens]
+            pr.score  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, T.n_expert, x->ne[1]), pr.top);
+            pr.target = T.li;
+            ggml_format_name(pr.top, "expert_pred.%d.%d", il, il2);
+            L.preds.push_back(pr);
+        }
+    }
 
     if (ids->type != GGML_TYPE_I32 || ids->ne[0] > L.ids_buf->ne[0] || ids->ne[1] > L.ids_buf->ne[1] ||
             ids->ne[2] != 1 || ids->ne[3] != 1) {
@@ -1469,7 +1691,15 @@ void llama_expert_runtime::begin_batch(uint32_t n_tokens) {
 }
 
 llama_expert_runtime_stats llama_expert_runtime::stats() const {
-    return pimpl->st;
+    llama_expert_runtime_stats s = pimpl->st;
+    const auto & ps = pimpl->pf_tr.stats();
+    s.pf_predicted    = ps.predicted;
+    s.pf_useful       = ps.useful;
+    s.pf_selected     = ps.selected;
+    s.pf_timely       = ps.timely;
+    s.pf_late         = ps.late;
+    s.pf_late_wait_us = ps.late_wait_us;
+    return s;
 }
 
 const llama_expert_cost_model & llama_expert_runtime::cost_model() const {

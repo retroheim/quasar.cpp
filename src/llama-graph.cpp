@@ -2536,7 +2536,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of host-resident layers may be read from the MoE cache
     // tiered expert residency: record the selection of a bound layer (promotion heat, and in sync mode the eval callback
     // resolves the selected experts right after this node) and leave the MoE cache out of it
-    ggml_tensor * ids_obs = expert_rt ? expert_rt->observe_ids(ctx0, il, selected_experts) : nullptr;
+    ggml_tensor * ids_obs = expert_rt ? expert_rt->observe_ids(ctx0, il, selected_experts, weights, cur, (int) gating_op) : nullptr;
     if (ids_obs) {
         cb(ids_obs, "ffn_moe_ids_obs", il);
         ggml_build_forward_expand(gf, ids_obs);

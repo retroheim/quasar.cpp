@@ -230,6 +230,33 @@ static void test_cold_and_hot(const model_data & md, llama_expert_io_backend bac
     s = mgr2.stats();
     CHECK(s.prefetches == 3);
     CHECK(s.hits_ram == 3);
+    CHECK(s.prefetch_used == 3);
+
+    // a queue of prefetches with one load in flight at a time: queued ones that are cancelled never load, already
+    // queued or loaded experts are not queued twice
+    llama_expert_residency mgr3(llama_expert_catalog::from_files(md.paths), p2);
+    mgr3.set_prefetch_limit(1);
+    const int32_t q[4] = { 0, 2, 4, 6 };
+    CHECK(mgr3.prefetch(1, q, 4) == 4);
+    CHECK(mgr3.prefetch(1, q, 4) == 0);
+    const int32_t c[2] = { 4, 6 };
+    const size_t n_cancel = mgr3.cancel_prefetch(1, c, 2);
+    CHECK(n_cancel <= 2);
+    mgr3.flush();
+    for (int i = 0; i < 4; ++i) {
+        mgr3.pump_prefetch();
+        mgr3.flush();
+    }
+    s = mgr3.stats();
+    CHECK(s.prefetch_queued == 4);
+    CHECK(s.prefetch_cancelled == n_cancel);
+    CHECK(s.prefetches == 4 - n_cancel);
+    // a demanded prefetched expert counts as used, the request does not load it again
+    auto r0 = mgr3.request(1, 0);
+    CHECK(r0.valid() && r0.ready());
+    s = mgr3.stats();
+    CHECK(s.prefetch_used == 1);
+    CHECK(s.loads_gguf == 4 - n_cancel);
 }
 
 static void test_blob_tier(const model_data & md, const fs::path & blob_dir, llama_expert_io_backend backend) {

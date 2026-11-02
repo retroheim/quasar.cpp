@@ -49,6 +49,13 @@ struct llama_expert_residency_stats {
     uint64_t write_drops    = 0; // evictions not written to T2 (queue full, no space, write error)
     uint64_t evictions_blob = 0;
 
+    uint64_t prefetch_queued    = 0; // prefetch requests queued
+    uint64_t prefetch_cancelled = 0; // removed from the queue before their load started
+    uint64_t prefetch_dropped   = 0; // no T1 room when their turn came
+    uint64_t prefetch_used      = 0; // prefetched experts demanded later
+    uint64_t prefetch_wasted    = 0; // prefetched experts evicted without being demanded
+    uint64_t prefetch_wasted_bytes = 0;
+
     uint64_t ram_used      = 0;
     uint64_t ram_budget    = 0;
     size_t   ram_entries   = 0;
@@ -118,8 +125,18 @@ public:
     // changed; the reference is invalid otherwise
     llama_expert_ref try_pin(int32_t il, int32_t expert);
 
-    // start loading experts into T1 without pinning them
-    void prefetch(int32_t il, const int32_t * ids, size_t n_ids);
+    // queue loads of experts into T1 without pinning them; they land in the probation segment and stay there until a
+    // request demands them. At most `prefetch_limit` prefetch loads are in flight, demand loads never wait for the
+    // queue. Returns the number of experts queued (not in T1 and not queued yet).
+    size_t prefetch(int32_t il, const int32_t * ids, size_t n_ids);
+
+    // drop queued prefetches of these experts whose load has not started; returns how many were dropped
+    size_t cancel_prefetch(int32_t il, const int32_t * ids, size_t n_ids);
+
+    // start queued prefetch loads while there is room in flight (prefetch() and request() also do this)
+    void pump_prefetch();
+
+    void set_prefetch_limit(int n);
 
     // wait until no load or T2 write is in flight
     void flush();
