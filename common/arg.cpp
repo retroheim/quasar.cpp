@@ -2900,6 +2900,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             common_set_env("LLAMA_EXPERT_PREFILL_MIN_TOKENS", std::to_string(value));
         }
     ));
+    // named after the upstream weight prefetch toggle (--prefetch-weights, PR #21067)
+    add_opt(common_arg(
+        {"--prefetch-experts"}, "{off,temporal,router,router+temporal}",
+        "[EXPERIMENTAL] expert residency, stream mode: predict the experts of the next layers (router lookahead and/or "
+        "recent selections) and load them from the blob cache / model file into the RAM tier ahead of time "
+        "(default: off; alias LLAMA_EXPERT_PREFETCH, tuning LLAMA_EXPERT_PREFETCH_{ALPHA,TAU,DEPTH,TEMPORAL_DEPTH,DECAY,MAX,INFLIGHT})",
+        [](common_params &, const std::string & value) {
+            if (value != "off" && value != "temporal" && value != "router" && value != "router+temporal") {
+                throw std::invalid_argument("invalid value");
+            }
+            common_set_env("LLAMA_EXPERT_PREFETCH", value);
+        }
+    ));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"

@@ -81,6 +81,8 @@ public:
         int32_t             refs     = 0;
         llama_expert_tier   source   = LLAMA_EXPERT_TIER_NONE;
         bool                prot     = false; // in the protected segment
+        bool                prefetched = false; // loaded by a prefetch and not demanded since
+        bool                pf_loading = false; // a prefetch load in flight
         std::list<llama_expert_key>::iterator it;
     };
 

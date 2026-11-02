@@ -9,6 +9,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 struct llama_expert_residency::impl {
     llama_expert_catalog          catalog;
@@ -26,6 +27,35 @@ struct llama_expert_residency::impl {
     llama_expert_residency_stats st;
 
     int64_t n_loads_inflight = 0;
+
+    // prefetch queue: a key is wanted while it is in pf_wanted; cancelled keys stay in the deque and are skipped
+    std::deque<llama_expert_key>         pf_queue;
+    std::unordered_set<llama_expert_key> pf_wanted;
+    int64_t                              pf_inflight = 0;
+    int                                  pf_limit    = 16;
+
+    // mtx held
+    void pump() {
+        while (pf_inflight < pf_limit && !pf_queue.empty()) {
+            const llama_expert_key key = pf_queue.front();
+            pf_queue.pop_front();
+            if (pf_wanted.erase(key) == 0) {
+                continue; // cancelled
+            }
+            if (t1->find(key) != nullptr) {
+                continue; // demanded meanwhile
+            }
+            llama_expert_ram_cache::entry * e = start_load(key);
+            if (e == nullptr) {
+                st.prefetch_dropped++;
+                continue;
+            }
+            e->prefetched = true;
+            e->pf_loading = true;
+            pf_inflight++;
+            st.prefetches++;
+        }
+    }
 
     // T2 writes, done by one background thread
     struct write_job {
@@ -68,6 +98,10 @@ struct llama_expert_residency::impl {
     // copy an evicted expert into a compact bounce buffer and queue it for T2; mtx held
     void on_evict(const llama_expert_ram_cache::entry & e) {
         st.evictions_ram++;
+        if (e.prefetched) {
+            st.prefetch_wasted++;
+            st.prefetch_wasted_bytes += e.mem_size;
+        }
         if (!t2 || t2->find(e.key, false) != nullptr) {
             return;
         }
@@ -202,6 +236,10 @@ struct llama_expert_residency::impl {
             blob->readers--;
         }
 
+        if (e->pf_loading) {
+            e->pf_loading = false;
+            pf_inflight--;
+        }
         if (err != 0) {
             LLAMA_LOG_ERROR("%s: failed to load expert %d/%d: %s\n", __func__,
                     llama_expert_key_il(key), llama_expert_key_expert(key), strerror(-err));
@@ -400,6 +438,10 @@ std::vector<llama_expert_ref> llama_expert_residency::request(int32_t il, const 
 
         llama_expert_ram_cache::entry * e = p.t1->find(key);
         if (e != nullptr) {
+            if (e->prefetched) {
+                e->prefetched = false;
+                p.st.prefetch_used++;
+            }
             if (e->state == llama_expert_ram_cache::READY) {
                 p.st.hits_ram++;
                 p.t1->touch(e);
@@ -444,15 +486,49 @@ llama_expert_ref llama_expert_residency::try_pin(int32_t il, int32_t expert) {
     return ref;
 }
 
-void llama_expert_residency::prefetch(int32_t il, const int32_t * ids, size_t n_ids) {
+size_t llama_expert_residency::prefetch(int32_t il, const int32_t * ids, size_t n_ids) {
     auto & p = *pimpl;
     std::lock_guard<std::mutex> lock(p.mtx);
+    size_t n = 0;
     for (size_t i = 0; i < n_ids; ++i) {
         const llama_expert_key key = llama_expert_make_key(il, ids[i]);
-        if (p.t1->find(key) == nullptr && p.start_load(key) != nullptr) {
-            p.st.prefetches++;
+        if (p.t1->find(key) != nullptr || p.pf_wanted.count(key)) {
+            continue;
         }
+        p.pf_wanted.insert(key);
+        p.pf_queue.push_back(key);
+        p.st.prefetch_queued++;
+        n++;
     }
+    p.pump();
+    return n;
+}
+
+size_t llama_expert_residency::cancel_prefetch(int32_t il, const int32_t * ids, size_t n_ids) {
+    auto & p = *pimpl;
+    std::lock_guard<std::mutex> lock(p.mtx);
+    size_t n = 0;
+    for (size_t i = 0; i < n_ids; ++i) {
+        n += p.pf_wanted.erase(llama_expert_make_key(il, ids[i]));
+    }
+    p.st.prefetch_cancelled += n;
+    // keep the deque from growing without bound under heavy cancellation
+    if (p.pf_wanted.empty()) {
+        p.pf_queue.clear();
+    }
+    return n;
+}
+
+void llama_expert_residency::pump_prefetch() {
+    auto & p = *pimpl;
+    std::lock_guard<std::mutex> lock(p.mtx);
+    p.pump();
+}
+
+void llama_expert_residency::set_prefetch_limit(int n) {
+    auto & p = *pimpl;
+    std::lock_guard<std::mutex> lock(p.mtx);
+    p.pf_limit = std::max(1, n);
 }
 
 void llama_expert_residency::flush() {

@@ -1037,6 +1037,7 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         uint32_t     n_ubatch;
         const char * route   = nullptr; // LLAMA_EXPERT_ROUTE for this run
         const char * prefill = nullptr; // LLAMA_EXPERT_PREFILL_ROUTE for this run
+        const char * pf      = nullptr; // LLAMA_EXPERT_PREFETCH for this run
     };
 
     const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
@@ -1114,6 +1115,11 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             setenv("LLAMA_EXPERT_ROUTE", rc.route, 1);
         } else {
             unsetenv("LLAMA_EXPERT_ROUTE");
+        }
+        if (rc.pf) {
+            setenv("LLAMA_EXPERT_PREFETCH", rc.pf, 1);
+        } else {
+            unsetenv("LLAMA_EXPERT_PREFETCH");
         }
         if (rc.prefill) {
             setenv("LLAMA_EXPERT_PREFILL_ROUTE", rc.prefill, 1);
@@ -1234,6 +1240,10 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             // prefill graphs upload the busy misses into T0 scratch slots inside the graph
             configs.push_back({ "stream prefill upload ub16", ram_tiny, true, vram, 16, nullptr, "upload" });
             configs.push_back({ "stream prefill upload ub32", ram_tiny, true, vram, 32, nullptr, "upload" });
+            // prefetch: router lookahead + temporal predictions start T2/T3 loads ahead of the layers
+            configs.push_back({ "stream prefetch ub1",      ram_tiny, true, 0,    1, nullptr, nullptr, "router+temporal" });
+            configs.push_back({ "stream prefetch + T0 ub4", ram_tiny, true, vram, 4, nullptr, nullptr, "router+temporal" });
+            configs.push_back({ "stream prefetch temporal ub1", ram_tiny, true, 0, 1, nullptr, nullptr, "temporal" });
         }
         if (configs.size() == 2) {
             LOG_INF("%s: %s: the experts are too small to exercise the stream mode\n", __func__, llm_arch_name(arch));
@@ -1259,16 +1269,19 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             const bool used_zc   = !(rc.route && strcmp(rc.route, "zero-copy") == 0) || rs.hits_zc > 0;
             const bool used_wave = strstr(rc.label, "waves") == nullptr || rs.wave_layers > 0;
             const bool used_up   = strstr(rc.label, "prefill upload") == nullptr || rs.inbatch_uploads > 0;
+            const bool used_pf   = rc.pf == nullptr || rs.pf_predicted > 0;
             n_tests++;
-            n_failed += !(ok && used_cpu && used_zc && used_wave && used_up);
-            LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu, waves %llu, in-graph uploads %llu)\n",
+            n_failed += !(ok && used_cpu && used_zc && used_wave && used_up && used_pf);
+            LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu, waves %llu, in-graph uploads %llu, predicted %llu, useful %llu)\n",
                     llm_arch_name(arch), rc.label,
                     !ok ? "\033[1;31mFAIL\033[0m (logits differ)" : !used_cpu ? "\033[1;31mFAIL\033[0m (CPU branch unused)" :
                     !used_zc ? "\033[1;31mFAIL\033[0m (zero-copy unused)" : !used_wave ? "\033[1;31mFAIL\033[0m (waves unused)" :
-                    !used_up ? "\033[1;31mFAIL\033[0m (prefill upload unused)" : "\033[1;32mOK\033[0m  ",
+                    !used_up ? "\033[1;31mFAIL\033[0m (prefill upload unused)" :
+                    !used_pf ? "\033[1;31mFAIL\033[0m (prefetch unused)" : "\033[1;32mOK\033[0m  ",
                     (unsigned long long) rs.cpu_experts, (unsigned long long) rs.cpu_loads, (unsigned long long) rs.hits_t0,
                     (unsigned long long) rs.hits_zc, (unsigned long long) rs.promotions, (unsigned long long) rs.waves,
-                    (unsigned long long) rs.inbatch_uploads);
+                    (unsigned long long) rs.inbatch_uploads, (unsigned long long) rs.pf_predicted,
+                    (unsigned long long) rs.pf_useful);
         }
 
         std::remove(path.c_str());
@@ -1276,6 +1289,7 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
     unsetenv("LLAMA_EXPERT_ROUTE");
     unsetenv("LLAMA_EXPERT_PREFILL_ROUTE");
     unsetenv("LLAMA_EXPERT_PREFILL_MIN_TOKENS");
+    unsetenv("LLAMA_EXPERT_PREFETCH");
 
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
 
