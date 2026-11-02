@@ -182,6 +182,28 @@ Branch: `quasar-pr/integration`, recreated from `prism` on each sync.
 4. Run `scripts/quasar-gate.sh` (CPU + Vulkan here, CUDA on the server) and
    `test-llama-archs -r` before moving `prism`.
 
+## Applied in `quasar-pr/integration` (2026-11-02)
+
+Base: `prism` @ `592cf9420` (TheTom's unused MoE-cache provider registry removed first, recipe step 1).
+PR commits cherry-picked with `-x` (original authors kept), in this order:
+
+| PR | PR head at pick | PR commit | our commit | notes |
+|---|---|---|---|---|
+| #28544 moe-trace | `879f4d67a` | `879f4d67a` | `40d541c52` | clean |
+| #31114 Vulkan MoE cache crash | `b765816ac` | `799dfba05` | `cd9bf865c` | clean |
+| | | `b765816ac` | `2ffd5bae6` | clean |
+| #29963 pipeline parallel with host weights | `5547b255c` | `4999b2e0c` | `5f750d864` | clean |
+| | | `6fd039bbb` | `704e233d0` | conflict: PrismML reformatted the `process_ubatch` signature; kept PrismML's signature, took the PR's body |
+| | | `9f58a8008` | `8aa6ff1af` | conflict: PR moves `ggml_backend_sched_is_host_weight` earlier; kept PrismML's ARC-LAB sync-trace helpers, dropped the old definition |
+| | | `33a51bce7` | `6fee21304` | clean |
+| | | `c3426b569` | `3c5732ad2` | clean |
+| | | `5547b255c` | `44affe576` | clean |
+
+Both resolutions are recorded by rerere. When upstream merges these PRs, the next
+PrismML sync should resolve to the same content; if a later revision of a PR
+changes (the watch reports "head changed since review"), re-pick from the new
+head on a fresh integration branch rather than stacking fixups.
+
 ## Conflicts with PrismML / TheTom changes in `prism`
 
 Trial applies of each PR onto `prism` and onto its pure upstream base show which conflicts our fork
