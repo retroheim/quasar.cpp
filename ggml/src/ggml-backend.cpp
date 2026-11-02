@@ -923,8 +923,19 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
     return device->iface.buffer_from_host_ptr(device, ptr, size, max_tensor_size);
 }
 
+// MUL_MAT_ID nodes with a per-expert pointer table (ggml_mul_mat_id_set_expert_table) are only offered to backends that
+// declare support through the "ggml_backend_supports_mul_mat_id_expert_table" proc address
+static bool ggml_backend_dev_supports_expert_table(ggml_backend_dev_t device) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+    return reg != nullptr && reg->iface.get_proc_address != nullptr &&
+        reg->iface.get_proc_address(reg, "ggml_backend_supports_mul_mat_id_expert_table") != nullptr;
+}
+
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(device);
+    if (op->op == GGML_OP_MUL_MAT_ID && op->src[3] != nullptr && !ggml_backend_dev_supports_expert_table(device)) {
+        return false;
+    }
     return device->iface.supports_op(device, op);
 }
 
@@ -2638,6 +2649,41 @@ static void graph_copy_init_tensor(struct ggml_hash_set * hash_set, struct ggml_
     }
 }
 
+// a per-expert pointer table (ggml_mul_mat_id_set_expert_table) holds absolute addresses into source tensors:
+// rewrite the copy's table so every entry points at the same offset of the copy of the tensor it pointed into
+static void graph_copy_remap_expert_table(struct ggml_hash_set * hash_set, struct ggml_tensor ** node_copies, struct ggml_tensor * node) {
+    struct ggml_tensor * table      = node->src[3];
+    struct ggml_tensor * table_copy = node_copies[ggml_hash_find(hash_set, table)];
+
+    const int64_t n = ggml_nelements(table);
+    std::vector<int64_t> entries(n);
+    ggml_backend_tensor_get(table, entries.data(), 0, n*sizeof(int64_t));
+
+    for (int64_t e = 0; e < n; e++) {
+        const uintptr_t addr = (uintptr_t) entries[e];
+        bool found = false;
+        for (size_t j = 0; j < hash_set->size && !found; j++) {
+            if (!ggml_bitset_get(hash_set->used, j)) {
+                continue;
+            }
+            const struct ggml_tensor * t = hash_set->keys[j];
+            if (t->data == NULL || t->view_src != NULL) {
+                continue;
+            }
+            const uintptr_t base = (uintptr_t) t->data;
+            if (addr >= base && addr < base + ggml_nbytes(t)) {
+                entries[e] = (int64_t) ((uintptr_t) node_copies[j]->data + (addr - base));
+                found = true;
+            }
+        }
+        if (!found) {
+            entries[e] = 0; // not inside any tensor of the graph, cannot be translated
+        }
+    }
+
+    ggml_backend_tensor_set(table_copy, entries.data(), 0, n*sizeof(int64_t));
+}
+
 struct ggml_backend_graph_copy ggml_backend_graph_copy(ggml_backend_t backend, struct ggml_cgraph * graph) {
     GGML_ASSERT(graph);
     struct ggml_hash_set hash_set = ggml_hash_set_new(graph->visited_hash_set.size);
@@ -2697,6 +2743,14 @@ struct ggml_backend_graph_copy ggml_backend_graph_copy(ggml_backend_t backend, s
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         graph_copy_init_tensor(&hash_set, node_copies, node_init, node);
+    }
+
+    // translate per-expert pointer tables to the copied tensors
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[3] != NULL) {
+            graph_copy_remap_expert_table(&hash_set, node_copies, node);
+        }
     }
 
     // build graph copy

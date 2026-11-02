@@ -655,7 +655,15 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+// marker for ggml_backend_dev_supports_op: MUL_MAT_ID with a per-expert pointer table is supported
+static bool ggml_backend_cpu_supports_mul_mat_id_expert_table(void) {
+    return true;
+}
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_supports_mul_mat_id_expert_table") == 0) {
+        return (void *)ggml_backend_cpu_supports_mul_mat_id_expert_table;
+    }
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;

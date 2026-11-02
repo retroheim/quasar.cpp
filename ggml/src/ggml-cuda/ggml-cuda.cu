@@ -2756,6 +2756,10 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
     const bool has_scale = ffn_up_scale != nullptr || ffn_gate_scale != nullptr;
 
+    if (ggml_mul_mat_id_get_expert_table(ffn_up) || ggml_mul_mat_id_get_expert_table(ffn_gate)) {
+        return false;
+    }
+
     if (has_bias && (!ffn_up_bias || !ffn_gate_bias)) {
         return false;
     }
@@ -2852,6 +2856,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
+    if (ggml_mul_mat_id_get_expert_table(tensor)) {
+        return false;
+    }
+
     const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
 
     bool use_mul_mat_vec_f =
@@ -2879,6 +2887,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    if (ggml_mul_mat_id_get_expert_table(tensor)) {
+        return false;
+    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -3017,6 +3029,9 @@ static void ggml_cuda_mul_mat_pq2_0_ordered(ggml_backend_cuda_context & ctx, con
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
+        return false;
+    }
+    if (ggml_mul_mat_id_get_expert_table(graph->nodes[routed_idx]) || ggml_mul_mat_id_get_expert_table(graph->nodes[routed_idx + 1])) {
         return false;
     }
     const int nodes[] = { routed_idx, routed_idx + 1, routed_idx + 2, shared_idx, shared_idx + 1, shared_idx + 2 };
@@ -3405,6 +3420,19 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
+    // per-expert pointer table: only MMVQ and MMQ read it on device, everything else takes the sorted fallback
+    if (ggml_mul_mat_id_get_expert_table(dst)) {
+        if (ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_TQ4_1S && src0->type != GGML_TYPE_TQ3_1S) {
+            if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+                return false;
+            }
+            if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // TQ weights: the device-routed matvec (ggml_cuda_mul_mat_id_tq) is capture-safe at small batch with
     // contiguous src1; the TQ4_1S MMQ prefill path is opt-in, everything else synchronizes.
     // Keep in sync with the dispatch in ggml_cuda_mul_mat_id.
@@ -3447,11 +3475,30 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
+    // per-expert pointer table (ggml_mul_mat_id_set_expert_table): MMVQ and MMQ read expert e from table[e] on device;
+    // every other path (TQ, MMF/MMVF, cuBLAS) goes through the sorted fallback below, which reads the table on the host.
+    // Keep in sync with ggml_cuda_mul_mat_id_needs_sync.
+    const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst);
+    if (expert_table) {
+        GGML_ASSERT(expert_table->type == GGML_TYPE_I64 && ggml_nelements(expert_table) == ne02);
+        const bool table_quantized = ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_TQ4_1S && src0->type != GGML_TYPE_TQ3_1S;
+        if (src1->type == GGML_TYPE_F32 && table_quantized) {
+            if (ne2 <= MMVQ_MAX_BATCH_SIZE && ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+                ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+                return;
+            }
+            if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+                ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+                return;
+            }
+        }
+    }
+
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     // TQ weights: small batch uses the capture-safe device-routed matvec (ggml_cuda_mul_mat_id_tq);
     // large batch falls through to the dequant-to-f16 cuBLAS path, which synchronizes the stream.
     const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
-    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !expert_table) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (is_tq_weight_id && ggml_is_contiguous(src1)) {
@@ -3523,6 +3570,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
     ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
 
+    // per-expert pointer table: read it to the host together with the routing (both synchronize below)
+    std::vector<int64_t> expert_table_host;
+    if (expert_table) {
+        expert_table_host.resize(ne02);
+        CUDA_CHECK(cudaMemcpyAsync(expert_table_host.data(), expert_table->data, ne02*sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    }
+
     // Build the expert routing: ids_to_sorted | ids_from_sorted packed into ids_buf_dev,
     // plus tokens_per_expert. By default this is done on-device (a counting sort) so the
     // GPU is not left idle copying ids to the host and sorting token-slots by expert on
@@ -3593,7 +3647,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         src0_slice.nb[3]    = src0_slice.nb[2];
         src0_slice.op       = GGML_OP_VIEW;
         src0_slice.view_src = dst->src[0]; // non-const pointer to src0
-        src0_slice.data     = (char *) src0->data + i02*nb02;
+        src0_slice.data     = expert_table ? (char *) (uintptr_t) expert_table_host[i02] : (char *) src0->data + i02*nb02;
 
         ggml_tensor src1_slice;
         memset(&src1_slice, 0, sizeof(src1_slice));
@@ -10074,8 +10128,16 @@ static void * ggml_backend_cuda_kv_stream_runtime_new_for_device_impl(
             phase_arena, maximum_pool_bytes, params);
 }
 
+// marker for ggml_backend_dev_supports_op: MUL_MAT_ID with a per-expert pointer table is supported
+static bool ggml_backend_cuda_supports_mul_mat_id_expert_table(void) {
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_supports_mul_mat_id_expert_table") == 0) {
+        return (void *)ggml_backend_cuda_supports_mul_mat_id_expert_table;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

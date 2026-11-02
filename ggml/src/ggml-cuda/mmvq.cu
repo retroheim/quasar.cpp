@@ -789,7 +789,13 @@ static __global__ void mul_mat_vec_q(
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
-    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+
+    // per-expert pointer table: x of the selected expert lives at its own address
+    const bool use_expert_table = ids != nullptr && fusion.expert_table != nullptr && !shared_expert;
+    if (use_expert_table) {
+        vx = ggml_cuda_mmid_expert_x(vx, fusion.expert_table, channel_x);
+    }
+    const int kbx_offset = sample_x*stride_sample_x + (use_expert_table ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (small_k && type == GGML_TYPE_PTQ1_0 && ncols_dst == 1 && y_soa && nwarps > 1 && rows_per_cuda_block == nwarps) {
@@ -1302,7 +1308,13 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
-    const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
+
+    // per-expert pointer table: x of the selected expert lives at its own address
+    const bool use_expert_table = fusion.expert_table != nullptr && !shared_expert;
+    if (use_expert_table) {
+        vx = ggml_cuda_mmid_expert_x(vx, fusion.expert_table, channel_x);
+    }
+    const int kbx_offset  = (use_expert_table ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
 
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
@@ -1978,6 +1990,13 @@ void ggml_cuda_mul_mat_vec_q(
     float         *  dst_d =       (float         *)  dst->data;
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
+
+    if (ids) {
+        if (const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst)) {
+            GGML_ASSERT(!fusion && "fused MUL_MAT_ID does not support a per-expert pointer table");
+            fusion_local.expert_table = (const int64_t *) expert_table->data;
+        }
+    }
 
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;

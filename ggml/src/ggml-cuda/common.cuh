@@ -1984,7 +1984,17 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    // per-expert pointer table of a MUL_MAT_ID (ggml_mul_mat_id_set_expert_table), nullptr = experts are slices of x.
+    // Read by the ids kernels whether or not the other fusion fields are used.
+    const int64_t * expert_table = nullptr;
 };
+
+// base address of the x matrix of expert e: the pointer table entry, or the e-th channel of x
+// with a table, the caller must not add e*stride_channel_x again
+static __device__ __forceinline__ const void * ggml_cuda_mmid_expert_x(
+        const void * x, const int64_t * expert_table, const uint32_t e) {
+    return expert_table ? (const void *) expert_table[e] : x;
+}
 
 struct ggml_cuda_kernel_launch_params {
     dim3 block_nums;
