@@ -2839,6 +2839,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--expert-ram-mib"}, "N",
+        "[EXPERIMENTAL] host RAM tier in MiB for the routed experts of MoE models, loaded on demand from the expert blob cache or the model file (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.expert_ram_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_RAM_MIB"));
+    add_opt(common_arg(
+        {"--expert-blob-dir"}, "PATH",
+        "[EXPERIMENTAL] directory on a fast SSD (e.g. Optane) for the expert blob cache, which keeps experts evicted from the RAM tier (default: none)",
+        [](common_params & params, const std::string & value) {
+            params.expert_blob_dir = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_BLOB_DIR"));
+    add_opt(common_arg(
+        {"--expert-blob-mib"}, "N",
+        "[EXPERIMENTAL] capacity in MiB of the expert blob cache (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.expert_blob_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_BLOB_MIB"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

@@ -627,6 +627,11 @@ struct common_params {
     std::string kv_mean_center_path = "";
     size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
 
+    // tiered expert residency [EXPERIMENTAL]
+    size_t      expert_ram_size  = 0;  // host RAM tier for routed experts in bytes, 0 = disabled
+    std::string expert_blob_dir  = ""; // expert blob cache directory (fast SSD, e.g. Optane), empty = disabled
+    size_t      expert_blob_size = 0;  // expert blob cache capacity in bytes
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)

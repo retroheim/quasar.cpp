@@ -360,6 +360,11 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // tiered expert residency for MoE models [EXPERIMENTAL]
+        size_t       expert_ram_size;  // host RAM tier for routed experts in bytes, 0 = disabled
+        const char * expert_blob_dir;  // directory of the expert blob cache (e.g. an Optane mount), NULL = no blob cache
+        size_t       expert_blob_size; // capacity of the expert blob cache in bytes
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
