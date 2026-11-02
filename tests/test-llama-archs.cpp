@@ -10,6 +10,8 @@
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
+#include "../src/llama-expert-catalog.h"
+#include "../src/llama-expert-io.h"
 
 #include <cinttypes>
 #include <cmath>
@@ -133,6 +135,9 @@ static void usage(char ** argv) {
     LOG("  -s, --seed <seed>        Set the random seed for tensor initialization and token generation\n");
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
+    LOG("  -r, --expert-residency <dir>\n");
+    LOG("                           Check that tiered expert residency gives the same logits (models and the blob\n");
+    LOG("                           cache go to <dir>) instead of running backend tests\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  -h, --help               Show this help message\n\n");
@@ -993,6 +998,150 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
     return 0;
 }
 
+// tiered expert residency: a model whose routed experts are read through pointer tables (from the RAM tier, the blob
+// cache, the GGUF itself or the T0 slot pool) must give bit-identical logits to the same model without it. Covers the
+// resident mode (T1 holds every expert), the sync mode (T1 holds about one layer, the rest comes from T2/T3 while the
+// graph runs) and T0 promotions between batches. CPU only: the tables then hold host addresses.
+static int test_expert_residency(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    struct rconfig {
+        const char * label;
+        size_t       ram;
+        bool         blob;
+        size_t       vram;
+    };
+
+    const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
+
+    auto run = [&](const std::string & path, const rconfig & rc, int n_runs) {
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t devs[] = { nullptr }; // CPU only
+        mparams.devices = devs;
+        mparams.expert_ram_size  = rc.ram;
+        const std::string blob_dir = dir;
+        mparams.expert_blob_dir  = rc.blob ? blob_dir.c_str() : nullptr;
+        mparams.expert_blob_size = rc.blob ? rc.ram*8 : 0;
+        mparams.expert_vram_size = rc.vram;
+
+        llama_model_ptr model(llama_model_load_from_file(path.c_str(), mparams));
+        if (!model) {
+            throw std::runtime_error("failed to load " + path);
+        }
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 0;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.n_ubatch        = 16; // several ubatches per batch
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+        if (!lctx) {
+            throw std::runtime_error("failed to create a context for " + path);
+        }
+        std::vector<std::vector<float>> out;
+        for (int i = 0; i < n_runs; i++) {
+            llama_memory_clear(llama_get_memory(lctx.get()), true);
+            out.push_back(get_logits(model.get(), lctx.get(), tokens));
+        }
+        return out;
+    };
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+
+    for (const llm_arch arch : { LLM_ARCH_DEEPSEEK41, LLM_ARCH_KIMI_K3 }) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        if (!llama_model_saver_supports_arch(arch) || !arch_supported(arch) || !moe_implemented(arch)) {
+            LOG_INF("%s: %s MoE model is unsupported, skipping\n", __func__, llm_arch_name(arch));
+            continue;
+        }
+
+        const std::string path = dir + "/" + llm_arch_name(arch) + "-moe-residency.gguf";
+        {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+            auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
+            llama_model_save_to_file(model_and_ctx.first.get(), path.c_str());
+        }
+
+        // tier sizes from the expert catalog of the saved file
+        const llama_expert_catalog cat = llama_expert_catalog::from_files({ path });
+        uint64_t total_aligned = 0;
+        uint64_t layer_max     = 0;
+        uint64_t expert_max    = 0;
+        for (const auto & l : cat.layers) {
+            uint64_t per_expert = 0;
+            for (const auto & part : l.parts) {
+                per_expert += llama_expert_io_align_up(part.expert_nbytes) + LLAMA_EXPERT_IO_ALIGN;
+            }
+            total_aligned += per_expert*l.n_expert;
+            layer_max      = std::max<uint64_t>(layer_max, per_expert*l.n_expert);
+            expert_max     = std::max<uint64_t>(expert_max, l.expert_nbytes() + 1024*l.parts.size());
+        }
+
+        const size_t ram_all  = total_aligned*2 + (16u << 20);
+        const size_t ram_tiny = layer_max + layer_max/2;
+        const size_t vram     = expert_max*6;
+
+        const std::vector<std::vector<float>> ref = run(path, { "off", 0, false, 0 }, 1);
+
+        std::vector<rconfig> configs = {
+            { "resident",      ram_all,  false, 0    },
+            { "resident + T0", ram_all,  false, vram },
+        };
+        if (cat.layers.size() >= 2 && ram_tiny < total_aligned) {
+            configs.push_back({ "sync + T2",      ram_tiny, true, 0    });
+            configs.push_back({ "sync + T2 + T0", ram_tiny, true, vram });
+        } else {
+            LOG_INF("%s: %s: too few MoE layers to exercise the sync mode\n", __func__, llm_arch_name(arch));
+        }
+
+        for (const auto & rc : configs) {
+            const std::vector<std::vector<float>> got = run(path, rc, 4); // later runs read promoted experts from T0
+            bool ok = true;
+            for (const auto & logits : got) {
+                ok = ok && logits.size() == ref[0].size() &&
+                     memcmp(logits.data(), ref[0].data(), logits.size()*sizeof(float)) == 0;
+            }
+            n_tests++;
+            n_failed += !ok;
+            LOG("%-12s %-16s %s\n", llm_arch_name(arch), rc.label, ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m (logits differ)");
+        }
+
+        std::remove(path.c_str());
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+        return 0;
+    }
+    LOG("Summary: %zu/%zu expert residency test(s) passed\n", n_tests - n_failed, n_tests);
+    return n_failed == 0 ? 0 : 1;
+}
+
 // the CPU and the GPU of an Apple SoC carry the same description, the name tells them apart (CPU, MTL0)
 static std::string get_device_label(ggml_backend_dev_t dev) {
     const char * desc = ggml_backend_dev_description(dev);
@@ -1292,6 +1441,7 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     float stdev = 0.1f;
     std::string out;
+    std::string residency_dir;
     const char * target_backend = nullptr;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -1347,6 +1497,13 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--expert-residency") == 0) {
+            if (i + 1 < argc) {
+                residency_dir = argv[++i];
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--backend") == 0) {
             if (i + 1 < argc) {
                 const char * backend_name = argv[++i];
@@ -1375,6 +1532,9 @@ int main(int argc, char ** argv) {
     try {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
+        }
+        if (!residency_dir.empty()) {
+            return test_expert_residency(arch_filter, seed, stdev, verbosity, residency_dir);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
