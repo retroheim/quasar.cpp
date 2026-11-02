@@ -3420,8 +3420,13 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
-    // per-expert pointer table: only MMVQ and MMQ read it on device, everything else takes the sorted fallback
+    // per-expert pointer table: MMVQ, MMQ and the small-batch TQ matvec read it on device, everything else takes the
+    // sorted fallback
     if (ggml_mul_mat_id_get_expert_table(dst)) {
+        if ((src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S) &&
+                dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_is_contiguous(src1)) {
+            return false;
+        }
         if (ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_TQ4_1S && src0->type != GGML_TYPE_TQ3_1S) {
             if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
                 return false;
@@ -3475,12 +3480,17 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
-    // per-expert pointer table (ggml_mul_mat_id_set_expert_table): MMVQ and MMQ read expert e from table[e] on device;
-    // every other path (TQ, MMF/MMVF, cuBLAS) goes through the sorted fallback below, which reads the table on the host.
-    // Keep in sync with ggml_cuda_mul_mat_id_needs_sync.
+    // per-expert pointer table (ggml_mul_mat_id_set_expert_table): MMVQ, MMQ and the small-batch TQ matvec read
+    // expert e from table[e] on device; every other path (large-batch TQ, MMF/MMVF, cuBLAS) goes through the sorted
+    // fallback below, which reads the table on the host. Keep in sync with ggml_cuda_mul_mat_id_needs_sync.
     const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst);
     if (expert_table) {
         GGML_ASSERT(expert_table->type == GGML_TYPE_I64 && ggml_nelements(expert_table) == ne02);
+        if ((src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S) && src1->type == GGML_TYPE_F32 &&
+                ne2 <= MMVQ_MAX_BATCH_SIZE && ggml_is_contiguous(src1)) {
+            ggml_cuda_mul_mat_id_tq(ctx, src0, src1, ids, dst);
+            return;
+        }
         const bool table_quantized = ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_TQ4_1S && src0->type != GGML_TYPE_TQ3_1S;
         if (src1->type == GGML_TYPE_F32 && table_quantized) {
             if (ne2 <= MMVQ_MAX_BATCH_SIZE && ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {

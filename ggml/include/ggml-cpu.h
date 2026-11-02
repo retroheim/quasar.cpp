@@ -147,6 +147,25 @@ extern "C" {
     GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
     GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
 
+    // per-expert kernel seam of MUL_MAT_ID nodes with a per-expert pointer table (the CPU miss branch of the tiered
+    // expert residency) [EXPERIMENTAL]
+    //
+    // Called by every thread for each selected expert, before the built-in kernels; return true if the expert was
+    // computed (the answer must be the same on all threads, e.g. decided from the types and shapes only), false to fall
+    // back. a: the expert's ne01 rows of ne00 values (type_a, row stride nb01). b: src1 converted to type_b (the vec dot
+    // type of type_a), contiguous rows of row_size_b bytes; the row of mapping entry (i1, i2) is (i1 % ne11) + i2*ne11.
+    // Write dst row (i1, i2) at (char *) dst + i1*nb1 + i2*nb2 for each of the n_rows int32 pairs (i1, i2) of
+    // row_mapping, splitting the work by ith/nth without synchronization.
+    typedef bool (*ggml_cpu_mmid_expert_kernel_t)(
+            enum ggml_type type_a, int64_t ne00, int64_t ne01, const void * a, size_t nb01,
+            enum ggml_type type_b, const void * b, size_t row_size_b, int64_t ne11,
+            float * dst, size_t nb1, size_t nb2,
+            const int32_t * row_mapping, int64_t n_rows,
+            int ith, int nth);
+
+    // NULL restores the built-in kernels
+    GGML_BACKEND_API void ggml_cpu_set_mmid_expert_kernel(ggml_cpu_mmid_expert_kernel_t fn);
+
 #ifdef __cplusplus
 }
 #endif

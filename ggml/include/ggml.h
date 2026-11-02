@@ -1553,6 +1553,8 @@ extern "C" {
     //
     // The addresses must be valid for the backend that computes the op: device memory, or host memory mapped into the
     // device address space (pinned memory with unified addressing). Entries of experts that no id selects are not read.
+    // CPU: a NULL (0) entry means the expert is computed elsewhere, and its output rows are zero; other backends need a
+    // valid address for every selected expert (e.g. a matrix of zeros, which gives the same zero rows).
     // Backends that do not support tables report the op as unsupported. The table is stored as src[3].
     GGML_API void ggml_mul_mat_id_set_expert_table(
             struct ggml_tensor * a,
