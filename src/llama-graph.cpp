@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-expert-runtime.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -1690,6 +1691,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    expert_rt        (params.expert_rt),
     mtp_chain_embd   (params.mtp_chain_embd),
     prec_policy      (params.prec_policy),
     dspark_ctx       (params.dspark_ctx),
@@ -1837,9 +1839,18 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
-        ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
+    ggml_tensor * res = nullptr;
+    ggml_tensor * rt_experts = nullptr;
+    ggml_tensor * rt_table   = nullptr;
+    if (slots != nullptr) {
+        res = ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
+    } else if (expert_rt != nullptr && expert_rt->bind(w, &rt_experts, &rt_table)) {
+        // tiered expert residency: the experts are read through the layer's pointer table (T0 slot or pinned T1)
+        res = ggml_mul_mat_id(ctx0, rt_experts, cur_mm, ids);
+        ggml_mul_mat_id_set_expert_table(res, rt_table);
+    } else {
+        res = ggml_mul_mat_id(ctx0, w, cur_mm, ids);
+    }
 
     if (prec_policy) {
         prec_policy->apply(res);
@@ -2500,7 +2511,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, weights);
 
     // the experts of host-resident layers may be read from the MoE cache
-    ggml_tensor * slots = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
+    // tiered expert residency: record the selection of a bound layer (promotion heat, and in sync mode the eval callback
+    // resolves the selected experts right after this node) and leave the MoE cache out of it
+    ggml_tensor * ids_obs = expert_rt ? expert_rt->observe_ids(ctx0, il, selected_experts) : nullptr;
+    if (ids_obs) {
+        cb(ids_obs, "ffn_moe_ids_obs", il);
+        ggml_build_forward_expand(gf, ids_obs);
+    }
+
+    ggml_tensor * slots = ids_obs ? nullptr : build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, il);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 

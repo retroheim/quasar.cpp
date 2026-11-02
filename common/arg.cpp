@@ -2866,6 +2866,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_EXPERT_BLOB_MIB"));
     add_opt(common_arg(
+        {"--expert-vram-mib"}, "N",
+        "[EXPERIMENTAL] per-device VRAM tier in MiB for the hottest routed experts, filled from the RAM tier between batches "
+        "(default: 0, every expert is read from RAM over PCIe; requires --expert-ram-mib)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.expert_vram_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_VRAM_MIB"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

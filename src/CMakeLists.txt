@@ -20,6 +20,7 @@ set(LLAMA_CORE_SOURCES
     llama-expert-catalog.cpp
     llama-expert-io.cpp
     llama-expert-residency.cpp
+    llama-expert-runtime.cpp
     llama-grammar.cpp
     llama-graph.cpp
     llama-hparams.cpp

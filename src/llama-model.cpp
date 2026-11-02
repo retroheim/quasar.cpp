@@ -3434,6 +3434,7 @@ llama_model_params llama_model_default_params() {
         /*.expert_ram_size             =*/ 0,
         /*.expert_blob_dir             =*/ nullptr,
         /*.expert_blob_size            =*/ 0,
+        /*.expert_vram_size            =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
