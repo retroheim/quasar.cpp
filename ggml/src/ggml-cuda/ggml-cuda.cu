@@ -4,6 +4,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include "ggml-cuda/graph-prefill.h"
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -4553,7 +4554,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     return res;
 }
 
-static void ggml_cuda_graph_update_executable(cudaGraphExec_t & instance, cudaGraph_t cuda_graph) {
+// returns false when the executable could neither be updated nor re-instantiated (e.g. out of device memory);
+// instance is then nullptr and nothing was launched
+static bool ggml_cuda_graph_update_executable(cudaGraphExec_t & instance, cudaGraph_t cuda_graph) {
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
@@ -4563,20 +4566,24 @@ static void ggml_cuda_graph_update_executable(cudaGraphExec_t & instance, cudaGr
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &errorNode, &result_info);
 #endif // CUDART_VERSION >= 12000
 
-    if (stat == cudaErrorGraphExecUpdateFailure) {
+    if (stat != cudaSuccess) {
         if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
+            GGML_LOG_DEBUG("%s: CUDA graph update failed (%s)\n", __func__, cudaGetErrorString(stat));
         }
 
-        // The pre-existing graph exec cannot be updated due to violated constraints
-        // so instead clear error and re-instantiate
+        // The pre-existing graph exec cannot be updated (violated constraints, kernels changed across
+        // width thresholds, ...) so instead clear error and re-instantiate. Prefill capture-always hits
+        // this on any ubatch, so instantiation failures are recoverable too.
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance, cuda_graph, nullptr, nullptr, 0));
-    } else {
-        GGML_ASSERT(stat == cudaSuccess);
+        if (cudaGraphInstantiate(&instance, cuda_graph, nullptr, nullptr, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            instance = nullptr;
+            return false;
+        }
     }
+    return true;
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -4588,21 +4595,62 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
-// end the capture of chunk `idx`, update or create its executable and launch it
-static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
-    cudaGraph_t cuda_graph = nullptr;
-    CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+// prefill capture-always: set per device when a prefill capture failed, prefill graphs on that device then run
+// directly for good (a capture-illegal op does not go away)
+static std::atomic<bool> ggml_cuda_prefill_capture_broken[GGML_CUDA_MAX_DEVICES];
 
+enum ggml_cuda_graph_launch_status {
+    GGML_CUDA_GRAPH_LAUNCH_OK,
+    GGML_CUDA_GRAPH_LAUNCH_CAPTURE_FAILED, // the capture was invalidated, e.g. by a capture-illegal call
+    GGML_CUDA_GRAPH_LAUNCH_EXEC_FAILED,    // instantiate/update/launch failed, e.g. out of device memory
+};
+
+// destroy all executables of a graph, used after a failed launch so no chunk can be replayed
+static void ggml_cuda_graph_reset_instances(ggml_cuda_graph * graph) {
+    for (cudaGraphExec_t instance : graph->instances) {
+        if (instance != nullptr) {
+            CUDA_CHECK(cudaGraphExecDestroy(instance));
+        }
+    }
+    graph->instances.clear();
+}
+
+// end the capture of chunk `idx`, update or create its executable and launch it
+// on failure nothing of the chunk has run and the graph has no executables left
+static ggml_cuda_graph_launch_status ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+    cudaGraph_t cuda_graph = nullptr;
+    if (cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph) != cudaSuccess || cuda_graph == nullptr) {
+        (void)cudaGetLastError();
+        if (cuda_graph != nullptr) {
+            CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+        }
+        ggml_cuda_graph_reset_instances(graph);
+        return GGML_CUDA_GRAPH_LAUNCH_CAPTURE_FAILED;
+    }
+
+    bool ok = true;
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph);
+        ok = ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph);
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back(nullptr);
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx], cuda_graph, nullptr, nullptr, 0));
+        if (cudaGraphInstantiate(&graph->instances[idx], cuda_graph, nullptr, nullptr, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            graph->instances[idx] = nullptr;
+            ok = false;
+        }
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
-    CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+    if (ok && cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ok = false;
+    }
+    if (!ok) {
+        ggml_cuda_graph_reset_instances(graph);
+        return GGML_CUDA_GRAPH_LAUNCH_EXEC_FAILED;
+    }
+    return GGML_CUDA_GRAPH_LAUNCH_OK;
 }
 #endif // USE_CUDA_GRAPH
 
@@ -8110,7 +8158,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
+static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, bool use_cuda_graph, bool cuda_graph_update_required, uint64_t graph_key, bool prefill_capture) {
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -8168,7 +8216,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     }();
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
-    const int         chunk_size = ggml_cuda_graph_chunk_size();
+    // a prefill capture is one chunk: if it fails, nothing has run and the graph is re-evaluated directly
+    const int         chunk_size = prefill_capture ? 0 : ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
@@ -8279,7 +8328,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    if (ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++) != GGML_CUDA_GRAPH_LAUNCH_OK) {
+                        GGML_ABORT("%s: CUDA graph chunk launch failed", __func__);
+                    }
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
                 }
@@ -8539,7 +8590,36 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            const ggml_cuda_graph_launch_status status = ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+
+            {
+                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                    ggml_cuda_lock_cv.notify_all();
+                }
+            }
+
+            if (status != GGML_CUDA_GRAPH_LAUNCH_OK) {
+                // only a single-chunk prefill capture can fall back: with earlier chunks already launched a
+                // re-evaluation would run their nodes twice
+                GGML_ASSERT(prefill_capture && n_chunks == 1);
+                static int n_warned = 0;
+                if (n_warned++ < 8) {
+                    GGML_LOG_WARN("%s: prefill CUDA graph %s failed on device %d - executing directly%s\n", __func__,
+                        status == GGML_CUDA_GRAPH_LAUNCH_CAPTURE_FAILED ? "capture" : "instantiate/launch", cuda_ctx->device,
+                        status == GGML_CUDA_GRAPH_LAUNCH_CAPTURE_FAILED ? " from now on" : "");
+                }
+                if (status == GGML_CUDA_GRAPH_LAUNCH_CAPTURE_FAILED) {
+                    // a capture-illegal op in the graph: stop trying. Instantiate/launch failures (memory
+                    // pressure) are retried on the next prefill ubatch.
+                    ggml_cuda_prefill_capture_broken[cuda_ctx->device].store(true, std::memory_order_relaxed);
+                }
+                // nothing of the captured graph ran: evaluate the nodes directly
+                use_cuda_graph             = false;
+                cuda_graph_update_required = false;
+                n_chunks                   = 0;
+                continue;
+            }
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
@@ -8547,11 +8627,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
-
-            std::lock_guard<std::mutex> lock(ggml_cuda_lock);
-            if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
-                ggml_cuda_lock_cv.notify_all();
-            }
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
@@ -8564,6 +8639,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
 #else
         GGML_UNUSED(graph_key);
+        GGML_UNUSED(prefill_capture);
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
     }
@@ -8603,15 +8679,34 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
+    bool prefill_capture            = false;
     uint64_t graph_key = 0;
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    // prefill capture-always, see graph-prefill.h: skips the warmup gate and the property walk
+    static const int64_t prefill_graphs_min_tokens = [] {
+        const char * env = getenv("GGML_CUDA_PREFILL_GRAPHS");
+        return ggml_cuda_prefill_graphs_parse_min_tokens(env != nullptr ? env : getenv("DSV4_PREFILL_GRAPHS"));
+    }();
+    if (prefill_graphs_min_tokens > 0 && ggml_cuda_graph_is_prefill(cgraph, prefill_graphs_min_tokens)) {
+        ggml_cuda_graph_set_enabled(cuda_ctx, GGML_CUDA_GRAPH_KEY_PREFILL);
+        ggml_cuda_graph * pgraph = cuda_ctx->cuda_graph(GGML_CUDA_GRAPH_KEY_PREFILL);
+        if (pgraph->is_enabled() && !ggml_cuda_prefill_capture_broken[cuda_ctx->device].load(std::memory_order_relaxed) &&
+                ggml_cuda_graph_check_compability(cgraph)) {
+            graph_key                  = GGML_CUDA_GRAPH_KEY_PREFILL;
+            use_cuda_graph             = true;
+            cuda_graph_update_required = true;
+            prefill_capture            = true;
+        }
+    }
 
-    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    ggml_cuda_graph * graph = nullptr;
+    if (!prefill_capture) {
+        graph_key = ggml_cuda_graph_get_key(cgraph);
+        ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+        graph = cuda_ctx->cuda_graph(graph_key);
+    }
+    if (!prefill_capture && graph->is_enabled()) {
         // graph->uid is only set for a compatible graph (ggml_cuda_graph_update_required), and an unchanged uid means
         // the same nodes: skip the scan of the nodes
         const bool graph_compatible = (cgraph->uid != 0 && cgraph->uid == graph->uid) || ggml_cuda_graph_check_compability(cgraph);
@@ -8666,7 +8761,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif
     }
 
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key, prefill_capture);
 
     return GGML_STATUS_SUCCESS;
 }
