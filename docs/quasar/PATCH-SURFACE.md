@@ -13,6 +13,17 @@ quasar.cpp is built as:
 3. **Ports** from ik_llama.cpp and ideas from InferSSD, done as our own commits (never merged).
 4. **quasar features**: tiered expert residency (`feat/expert-residency-*`), sync infrastructure.
 
+Sources and licenses:
+
+| source | how it enters | license | notes |
+|---|---|---|---|
+| ggml-org/llama.cpp | through PrismML (`--with-ggml` for a direct merge) | MIT | |
+| PrismML-Eng/llama.cpp `prism` | git merge (first) | MIT | |
+| TheTom/llama-cpp-turboquant | git merge (second) | MIT | |
+| ikawrakow/ik_llama.cpp | ported as our own commits | MIT | credit ik_llama.cpp (Iwan Kawrakow) in commit messages |
+| wici-ai/inferssd | ported as our own commits | Apache-2.0 | keep the Apache-2.0 header and NOTICE attribution on every lifted file |
+| GPL/AGPL projects (KoboldCpp, croco.cpp, esobold, FATE, ...) | ideas only, clean-room | GPL/AGPL | never copy code; see Porting rules |
+
 ggml-org master arrives through PrismML. Merge it directly only with `--with-ggml`, and only
 when PrismML lags far behind.
 
@@ -31,25 +42,41 @@ Every line we change in a file owned by a source fork is a potential conflict on
   sources.
 - When a port has to change an upstream function body, record it in the table below.
 
+## Porting rules
+
+- **Permissive sources (MIT, Apache-2.0):** port code directly. Keep the original copyright and
+  license header on lifted files (Apache-2.0 files keep their header and need a NOTICE entry), and
+  name the source project and commit in the commit message.
+- **GPL / AGPL sources (KoboldCpp, croco.cpp, esobold, FATE, and anything else copyleft):** ideas
+  only, through a clean-room process:
+  1. One agent or person reads the copyleft source and writes a **behavioral spec** in
+     `docs/quasar/specs/` or a scratch area: what the feature does, inputs, outputs, edge cases,
+     observable behavior. No code and no pseudocode copied or paraphrased from the source.
+  2. A **different** agent or person who has never seen the copyleft source implements from the
+     spec alone.
+  3. The commit message says `idea from <project>, clean-room implementation`.
+- Never paste GPL or AGPL code into the tree, including tests, shaders and scripts.
+- Non-commercial or unclear licenses: treat like GPL until the license is confirmed.
+
 ## Which side wins
 
-| area | files | origin | why we diverge | wins on conflict |
-|---|---|---|---|---|
-| ggml core / ABI (`ggml.h`, `ggml.c`, `gguf-py/constants.py`, `llama.h` ftypes) | 6 | turboquant | turbo/TQ/ConvRot types, `GGML_OP_TURBO_WHT`, ftype names | **merge both**; numeric IDs follow the ABI table below, never renumber |
-| CPU / quants | 7 | turboquant | turbo/TQ/ConvRot quantize, dequantize and vec_dot; grouped quantized-KV FA | PrismML for shared code; keep turbo/TQ/CR additions |
-| ggml backend / scheduler | 4 | turboquant | TheTom MoE-cache provider registry (dormant; expert residency will remove it) | PrismML |
-| CUDA / HIP | 116 | turboquant (+6 quasar) | turbo FA vec/MMA instances, TQ MMVQ/MMQ, ConvRot, moe-devsort, kv-stream partials; fused turbo MMA decode port (`a9db4156d`) | PrismML for kernels it owns (MMA, MMQ templates, FWHT, Hopper); keep turbo/TQ dispatch and instances |
-| Vulkan | 23 | turboquant (+3 merge) | turbo/TQ dequant, FA, set_rows, turbo_wht; f32 accumulation for quantized KV in FA | PrismML for pipeline creation; keep turbo/TQ paths |
-| Metal | 19 | turboquant (+9 merge) | TheTom monolithic `ggml-metal.metal` ported into PrismML's split `kernels/` layout | PrismML layout; turbo kernels stay in `kernels/turbo*.metal`, `kernels/fa_*turbo.metal` |
-| SYCL | 34 | turboquant | turbo set_rows/FA, Arc B70 launch geometry | PrismML |
-| KV cache / memory | 15 | turboquant | turbo KV types, head padding, rotation tensors, layer-adaptive types, kv-stream arena | **merge both**; attention rotation policy below |
-| llama runtime / API | 15 | turboquant | decode phase API, kv-stream, turbo FA auto-enable, effective KV type getters | PrismML for MTP chain, GDN replay, MoE cache |
-| models / loader | 6 | turboquant | TQ/ConvRot ftype names and type maps, kv-stream ctor args | PrismML (upstream models are newer) |
-| common / CLI | 9 | turboquant (+6 quasar) | turbo cache types, kv-stream arena, adaptive MTP; suffix-tree speculation (`73d5a3f10`, `650922771`) | PrismML for arg structure; keep our flags |
-| tools / examples | 38 | turboquant (+5 quasar) | llama-bench turbo names, kv-stream-bench, quantize TQ/CR, server Anthropic effort, turboanchorkv; sweep-bench (`5fe234372`) | PrismML; keep tool additions |
-| tests | 16 | turboquant | turbo/TQ/CR test-backend-ops cases, fusion guards, kv-stream tests | merge both |
-| python / conversion | 7 | turboquant | constants for turbo/TQ/CR, laguna `DECODER_ARCH` key | PrismML for converters; keep constants |
-| CI / packaging, docs, scripts | 27 | turboquant | TheTom release workflow, docs | PrismML (private repo has no runners) |
+| area | files | origin | license | why we diverge | wins on conflict |
+|---|---|---|---|---|---|
+| ggml core / ABI (`ggml.h`, `ggml.c`, `gguf-py/constants.py`, `llama.h` ftypes) | 6 | turboquant | MIT | turbo/TQ/ConvRot types, `GGML_OP_TURBO_WHT`, ftype names | **merge both**; numeric IDs follow the ABI table below, never renumber |
+| CPU / quants | 7 | turboquant | MIT | turbo/TQ/ConvRot quantize, dequantize and vec_dot; grouped quantized-KV FA | PrismML for shared code; keep turbo/TQ/CR additions |
+| ggml backend / scheduler | 4 | turboquant | MIT | TheTom MoE-cache provider registry (dormant; expert residency will remove it) | PrismML |
+| CUDA / HIP | 116 | turboquant (+6 quasar) | MIT | turbo FA vec/MMA instances, TQ MMVQ/MMQ, ConvRot, moe-devsort, kv-stream partials; fused turbo MMA decode port (`a9db4156d`) | PrismML for kernels it owns (MMA, MMQ templates, FWHT, Hopper); keep turbo/TQ dispatch and instances |
+| Vulkan | 23 | turboquant (+3 merge) | MIT | turbo/TQ dequant, FA, set_rows, turbo_wht; f32 accumulation for quantized KV in FA | PrismML for pipeline creation; keep turbo/TQ paths |
+| Metal | 19 | turboquant (+9 merge) | MIT | TheTom monolithic `ggml-metal.metal` ported into PrismML's split `kernels/` layout | PrismML layout; turbo kernels stay in `kernels/turbo*.metal`, `kernels/fa_*turbo.metal` |
+| SYCL | 34 | turboquant | MIT | turbo set_rows/FA, Arc B70 launch geometry | PrismML |
+| KV cache / memory | 15 | turboquant | MIT | turbo KV types, head padding, rotation tensors, layer-adaptive types, kv-stream arena | **merge both**; attention rotation policy below |
+| llama runtime / API | 15 | turboquant | MIT | decode phase API, kv-stream, turbo FA auto-enable, effective KV type getters | PrismML for MTP chain, GDN replay, MoE cache |
+| models / loader | 6 | turboquant | MIT | TQ/ConvRot ftype names and type maps, kv-stream ctor args | PrismML (upstream models are newer) |
+| common / CLI | 9 | turboquant (+6 quasar) | MIT | turbo cache types, kv-stream arena, adaptive MTP; suffix-tree speculation (`73d5a3f10`, `650922771`) | PrismML for arg structure; keep our flags |
+| tools / examples | 38 | turboquant (+5 quasar) | MIT | llama-bench turbo names, kv-stream-bench, quantize TQ/CR, server Anthropic effort, turboanchorkv; sweep-bench (`5fe234372`) | PrismML; keep tool additions |
+| tests | 16 | turboquant | MIT | turbo/TQ/CR test-backend-ops cases, fusion guards, kv-stream tests | merge both |
+| python / conversion | 7 | turboquant | MIT | constants for turbo/TQ/CR, laguna `DECODER_ARCH` key | PrismML for converters; keep constants |
+| CI / packaging, docs, scripts | 27 | turboquant | MIT | TheTom release workflow, docs | PrismML (private repo has no runners) |
 
 ### Decisions that a sync must not undo
 
@@ -126,6 +153,11 @@ The expert residency work and the ik_llama ports live on feature branches until 
 Expert residency follows the hook rule: logic in `src/llama-expert-*.{h,cpp}`, hooks in
 `llama-graph.cpp`, `llama-context.cpp`, `llama-model.cpp`, `include/llama.h`, `common/arg.cpp`,
 and the `MUL_MAT_ID` expert table in `ggml.h`/`ggml.c`, `ggml-cpu`, and CUDA `mmvq.cu`/`mmq.cu`.
+
+| feature branch | license of ported code |
+|---|---|
+| `feat/expert-residency-*` | MIT (ours); files lifted from InferSSD keep their Apache-2.0 header |
+| `feat/ik-ports` | MIT (ik_llama.cpp, credited in commit messages) |
 
 ## Regenerating the appendix
 
