@@ -16,6 +16,10 @@ set(LLAMA_CORE_SOURCES
     llama-chat.cpp
     llama-context.cpp
     llama-cparams.cpp
+    llama-expert-cache.cpp
+    llama-expert-catalog.cpp
+    llama-expert-io.cpp
+    llama-expert-residency.cpp
     llama-grammar.cpp
     llama-graph.cpp
     llama-hparams.cpp
@@ -72,6 +76,20 @@ target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 target_link_libraries(llama PUBLIC ggml)
+
+# io_uring for the expert residency reads (Linux); without it the reads fall back to a pread thread pool
+if (LLAMA_IO_URING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_path(LIBURING_INCLUDE_DIR liburing.h)
+    find_library(LIBURING_LIBRARY uring)
+    if (LIBURING_INCLUDE_DIR AND LIBURING_LIBRARY)
+        message(STATUS "llama: using io_uring for expert residency (${LIBURING_LIBRARY})")
+        target_include_directories(llama SYSTEM PRIVATE ${LIBURING_INCLUDE_DIR})
+        target_link_libraries     (llama PRIVATE ${LIBURING_LIBRARY})
+        target_compile_definitions(llama PRIVATE LLAMA_USE_IO_URING)
+    else()
+        message(STATUS "llama: liburing not found, expert residency uses pread (set LIBURING_INCLUDE_DIR / LIBURING_LIBRARY)")
+    endif()
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -120,6 +120,9 @@ option(LLAMA_ALL_WARNINGS_3RD_PARTY "llama: enable all compiler warnings in 3rd 
 # build
 option(LLAMA_FATAL_WARNINGS "llama: enable -Werror flag" OFF)
 
+# expert residency
+option(LLAMA_IO_URING "llama: use io_uring (liburing) for expert residency reads on Linux" ON)
+
 # sanitizers
 option(LLAMA_SANITIZE_THREAD    "llama: enable thread sanitizer"    OFF)
 option(LLAMA_SANITIZE_ADDRESS   "llama: enable address sanitizer"   OFF)
