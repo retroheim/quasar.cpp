@@ -1284,8 +1284,11 @@ void ggml_cuda_mul_mat_id_tq(ggml_backend_cuda_context & ctx,
     // slot or at mapped host memory for an expert that is not resident, without the kernels
     // needing to know. Opt-in while this is being brought up.
     static const bool tq_use_expert_table = getenv("GGML_MOE_EXPERT_TABLE") != nullptr;
-    const void ** expert_tab = tq_use_expert_table
-            ? ctx.moe_expert_table_get(src0, nb_expert, stream)
+    // a per-expert pointer table of the node (ggml_mul_mat_id_set_expert_table) has the same layout: one device
+    // address per expert (I64 == pointer); it is owned by the caller, so paging must not repoint its entries
+    const ggml_tensor * node_table = ggml_mul_mat_id_get_expert_table(dst);
+    const void ** expert_tab = node_table ? (const void **) node_table->data
+            : tq_use_expert_table ? ctx.moe_expert_table_get(src0, nb_expert, stream)
             : nullptr;
 
     // Expert paging, off unless asked for. Requires the address table, since paging works by
@@ -1302,7 +1305,7 @@ void ggml_cuda_mul_mat_id_tq(ggml_backend_cuda_context & ctx,
 #else
     static const bool page_in_on = getenv("GGML_MOE_PAGE_IN") != nullptr;
 #endif
-    if (page_in_on && expert_tab && n_tokens == 1 && nb_expert % (int64_t) sizeof(uint4) == 0) {
+    if (page_in_on && expert_tab && !node_table && n_tokens == 1 && nb_expert % (int64_t) sizeof(uint4) == 0) {
         const int n_expert_total = (int) src0->ne[2];
         auto * cache = ctx.moe_expert_slab_get(src0, nb_expert, n_expert_total, n_expert_used, stream);
         if (cache) {

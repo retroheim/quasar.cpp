@@ -1695,6 +1695,12 @@ static inline const char * ggml_mmid_expert_data(const struct ggml_tensor * src0
     return (const char *) src0->data + e*src0->nb[2];
 }
 
+static ggml_cpu_mmid_expert_kernel_t g_mmid_expert_kernel = NULL;
+
+void ggml_cpu_set_mmid_expert_kernel(ggml_cpu_mmid_expert_kernel_t fn) {
+    g_mmid_expert_kernel = fn;
+}
+
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
     void * ptr = *p;
@@ -1924,6 +1930,26 @@ static void ggml_compute_forward_mul_mat_id_impl(
 
         if (cne1 == 0) {
             continue;
+        }
+
+        // a NULL table entry: the expert is computed elsewhere, its rows are zero
+        if (expert_table && ((const int64_t *) expert_table->data)[cur_a] == 0) {
+            for (int64_t ir1 = ith; ir1 < cne1; ir1 += nth) {
+                const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+                memset((char *) dst->data + row_mapping.i1*nb1 + row_mapping.i2*nb2, 0, ne0*sizeof(float));
+            }
+            continue;
+        }
+
+        // an external per-expert kernel (ggml_cpu_set_mmid_expert_kernel) for pointer-table nodes
+        if (expert_table && g_mmid_expert_kernel && (src1_cont || src1->type != vec_dot_type)) {
+            const void * wdata_k = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+            if (g_mmid_expert_kernel(type, ne00, ne01, ggml_mmid_expert_data(src0, expert_table, cur_a), nb01,
+                        vec_dot_type, wdata_k, ggml_row_size(vec_dot_type, ne10), ne11,
+                        (float *) dst->data, nb1, nb2,
+                        (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), cne1, ith, nth)) {
+                continue;
+            }
         }
 
         // tiled takes over if profitable for this expert (see tiled.h)
