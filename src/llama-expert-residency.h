@@ -107,10 +107,16 @@ public:
 
     const char * io_name() const;
 
+    const llama_expert_residency_params & params() const;
+
     // pin the given experts of layer il, starting loads for the ones not in T1
     // a reference is invalid (valid() == false) if T1 has no room left for that expert
     std::vector<llama_expert_ref> request(int32_t il, const int32_t * ids, size_t n_ids);
     llama_expert_ref              request(int32_t il, int32_t expert);
+
+    // pin expert `expert` of layer il only if it is already READY in T1: no load is started and the LRU order is not
+    // changed; the reference is invalid otherwise
+    llama_expert_ref try_pin(int32_t il, int32_t expert);
 
     // start loading experts into T1 without pinning them
     void prefetch(int32_t il, const int32_t * ids, size_t n_ids);

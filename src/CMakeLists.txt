@@ -18,6 +18,7 @@ set(LLAMA_CORE_SOURCES
     llama-cparams.cpp
     llama-expert-cache.cpp
     llama-expert-catalog.cpp
+    llama-expert-cost.cpp
     llama-expert-io.cpp
     llama-expert-residency.cpp
     llama-expert-runtime.cpp
