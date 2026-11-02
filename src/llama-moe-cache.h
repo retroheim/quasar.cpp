@@ -34,6 +34,9 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // totals over all ubatch sizes (llama_moe_offload stats)
+    void get_stats(size_t & hits, size_t & misses, size_t & bytes) const;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

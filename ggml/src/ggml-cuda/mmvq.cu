@@ -793,6 +793,9 @@ static __global__ void mul_mat_vec_q(
     // per-expert pointer table: x of the selected expert lives at its own address
     const bool use_expert_table = ids != nullptr && fusion.expert_table != nullptr && !shared_expert;
     if (use_expert_table) {
+        if ((int32_t) channel_x < 0) {
+            return; // negative id: no expert, the dst row stays zero (ggml_cuda_mul_mat_id clears dst for table nodes)
+        }
         vx = ggml_cuda_mmid_expert_x(vx, fusion.expert_table, channel_x);
     }
     const int kbx_offset = sample_x*stride_sample_x + (use_expert_table ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
@@ -1312,6 +1315,9 @@ static __global__ void mul_mat_vec_q_moe(
     // per-expert pointer table: x of the selected expert lives at its own address
     const bool use_expert_table = fusion.expert_table != nullptr && !shared_expert;
     if (use_expert_table) {
+        if ((int32_t) channel_x < 0) {
+            return; // negative id: no expert, the dst row stays zero (ggml_cuda_mul_mat_id clears dst for table nodes)
+        }
         vx = ggml_cuda_mmid_expert_x(vx, fusion.expert_table, channel_x);
     }
     const int kbx_offset  = (use_expert_table ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;

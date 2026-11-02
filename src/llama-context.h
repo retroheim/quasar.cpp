@@ -397,6 +397,10 @@ private:
     // tiered expert residency, device side (pointer tables, T0) [EXPERIMENTAL]
     std::unique_ptr<llama_expert_runtime> expert_rt;
 
+    // the MoE offload the graphs use: expert residency when on, else the MoE cache, else none
+    // declared after both so it is destroyed first
+    std::unique_ptr<llama_moe_offload> moe_offload;
+
     friend const llama_expert_runtime * llama_get_expert_runtime(const llama_context * ctx);
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])

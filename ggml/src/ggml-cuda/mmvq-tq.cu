@@ -1004,6 +1004,9 @@ static __global__ void mul_mat_tq3_1s_moe(
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
     const int channel_y   = expert_slot % nchannels_y;
+    if (USE_TABLE && expert < 0) {
+        return; // negative id: no expert, the dst row stays zero
+    }
 
     const int lane = threadIdx.x;
     const int blocks_per_row = ncols_x / QK_TQ3_0;
@@ -1064,6 +1067,9 @@ static __global__ void mul_mat_tq4_1s_scalar_moe(
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
     const int channel_y   = expert_slot % nchannels_y;
+    if (USE_TABLE && expert < 0) {
+        return; // negative id: no expert, the dst row stays zero
+    }
 
     const int lane = threadIdx.x;
     const int blocks_per_row = ncols_x / QK_TQ4_1S;
@@ -1125,6 +1131,9 @@ static __global__ void mul_mat_tq4_1s_dp4a_moe(
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
     const int channel_y   = expert_slot % nchannels_y;
+    if (USE_TABLE && expert < 0) {
+        return; // negative id: no expert, the dst row stays zero
+    }
 
     const int lane = lane_in_row;
     const int blocks_per_row = ncols_x / QK_TQ4_1S;

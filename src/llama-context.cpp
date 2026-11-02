@@ -45,19 +45,13 @@ static void llama_verify_hadamard_graph(
         ggml_cgraph * gf,
         const llama_hadamard_rotations & rotations,
         const llama_hadamard_rotations & inverses,
-        const llama_moe_cache * moe_cache,
-        const llama_expert_runtime * expert_rt) {
-    // the MoE cache gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
-    // (and so does the placeholder of the expert residency pointer tables)
+        const llama_moe_offload * moe_offload) {
+    // the MoE offload gives the matmul a copy of the expert weights (MoE cache) or a placeholder read through a pointer
+    // table (expert residency), so it also needs the transform of its source
     llama_hadamard_rotations forward = rotations;
     for (const auto & [w, t] : rotations) {
-        if (const ggml_tensor * cached = moe_cache ? moe_cache->get_experts(w) : nullptr) {
-            forward.emplace(cached, t);
-        }
-        ggml_tensor * rt_experts = nullptr;
-        ggml_tensor * rt_table   = nullptr;
-        if (expert_rt && expert_rt->bind(w, &rt_experts, &rt_table)) {
-            forward.emplace(rt_experts, t);
+        if (const ggml_tensor * alias = moe_offload ? moe_offload->alias(w) : nullptr) {
+            forward.emplace(alias, t);
         }
     }
 
@@ -892,15 +886,23 @@ llama_context::llama_context(
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
 
         // tiered expert residency: bind the routed experts of this context to pointer tables
+        // both are MoE offloads of the same experts: with expert residency on, the MoE cache budget (moe_cache_size,
+        // --moe-cache-mib) is the residency's per-device T0 budget, unless the model sets one (--expert-vram-mib wins)
         if (model.expert_residency) {
+            const uint64_t t0_size = model.expert_vram_size > 0 ? model.expert_vram_size : (uint64_t) cparams.moe_cache_size;
+            if (model.expert_vram_size > 0 && cparams.moe_cache_size > 0 && model.expert_vram_size != cparams.moe_cache_size) {
+                LLAMA_LOG_WARN("%s: expert residency: T0 budget from expert_vram_size (%.2f MiB), moe_cache_size (%.2f MiB) is not used\n",
+                        __func__, model.expert_vram_size/1024.0/1024.0, cparams.moe_cache_size/1024.0/1024.0);
+            }
             expert_rt = std::make_unique<llama_expert_runtime>(model, *model.expert_residency,
-                    model.expert_vram_size, model.expert_t1_alloc.get(), cparams.n_ubatch, cparams.n_threads_batch);
+                    t0_size, model.expert_t1_alloc.get(), cparams.n_ubatch, cparams.n_threads_batch);
             if (expert_rt->empty()) {
                 LLAMA_LOG_WARN("%s: expert residency: no layer could be bound (device without pointer-table support?)\n", __func__);
                 expert_rt.reset();
-            } else if (cparams.moe_cache_size > 0) {
-                LLAMA_LOG_WARN("%s: expert residency replaces the MoE cache, ignoring moe_cache_size\n", __func__);
-                cparams.moe_cache_size = 0;
+            } else {
+                // the residency T0 takes the place of the MoE cache
+                cparams.moe_cache_size = t0_size;
+                moe_offload = llama_moe_offload_from_runtime(*expert_rt);
             }
         }
 
@@ -945,8 +947,9 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size);
+        if (cparams.moe_cache_size > 0 && !moe_offload) {
+            moe_cache   = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size);
+            moe_offload = llama_moe_offload_from_cache(*moe_cache);
         }
 
         sched_reserve();
@@ -972,6 +975,10 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (moe_offload) {
+        llama_moe_offload_log_stats(*moe_offload);
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.hparams.no_alloc && !opt_ctx) {
@@ -2725,8 +2732,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
 
     // tiered expert residency: read the selected experts back for the promotion heat (consumed by the next batch)
-    if (expert_rt && status == GGML_STATUS_SUCCESS) {
-        expert_rt->end_ubatch(sched.get());
+    if (moe_offload && status == GGML_STATUS_SUCCESS) {
+        moe_offload->end_ubatch(sched.get());
     }
 
     if (chain_stats) {
@@ -3040,7 +3047,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // tiered expert residency: promotions and table updates happen between batches, with every backend idle
     if (expert_rt) {
         ggml_backend_sched_synchronize(sched.get());
-        expert_rt->begin_batch((uint32_t) std::min<size_t>(batch_inp.tokens.size(), cparams.n_ubatch));
+        moe_offload->begin_batch((uint32_t) std::min<size_t>(batch_inp.tokens.size(), cparams.n_ubatch));
     }
 
     // when computing embeddings, all tokens are output
@@ -3966,7 +3973,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!hdmd.rot.empty() || !hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, hdmd.rot, hdmd.inv, moe_cache.get(), expert_rt.get());
+        llama_verify_hadamard_graph(gf, hdmd.rot, hdmd.inv, moe_offload.get());
         hadamard_verified = true;
     }
 
@@ -4013,7 +4020,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_offload =*/ moe_offload.get(),
         /*.prec_policy =*/ &model.prec_policy,
         /*.dspark_ctx  =*/ &dspark_ctx,
         /*.dspark_has_context =*/ !dspark_ctx.v_ctx_feat.empty(),
@@ -4025,7 +4032,6 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
-        /*.expert_rt   =*/ expert_rt.get(),
     };
 }
 
@@ -4087,7 +4093,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     auto * lctx = static_cast<llama_context *>(user_data);
 
     // the slot maps of the MoE cache
-    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+    if (lctx->moe_offload && lctx->moe_offload->copy(backend, src, dst, graph)) {
         return true;
     }
 
@@ -4152,8 +4158,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         // the experts in the MoE cache are copied from device memory, the others are uploaded
         int64_t next = first;
-        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+        for (int64_t e = first; e <= last && lctx->moe_offload; ) {
+            const int64_t n = lctx->moe_offload->copy_experts(backend, src, dst, e, last);
             if (n == 0) {
                 e++;
                 continue;
@@ -5082,8 +5088,8 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
-    if (moe_cache) {
-        for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+    if (moe_offload) {
+        for (const auto & [buft, size] : moe_offload->memory_breakdown()) {
             ret[buft].context += size;
         }
     }

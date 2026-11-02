@@ -633,6 +633,12 @@ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<gg
 
 llama_moe_cache::~llama_moe_cache() = default;
 
+void llama_moe_cache::get_stats(size_t & hits, size_t & misses, size_t & bytes) const {
+    hits   = pimpl->stats_small.hits   + pimpl->stats_large.hits;
+    misses = pimpl->stats_small.misses + pimpl->stats_large.misses;
+    bytes  = pimpl->stats_small.bytes  + pimpl->stats_large.bytes;
+}
+
 ggml_backend_t llama_moe_cache::backend(int32_t il) const {
     return pimpl->backend(il);
 }

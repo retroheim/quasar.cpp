@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama-moe-offload.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-hparams.h"
@@ -24,8 +25,6 @@ struct llama_layer;
 struct llama_prec_policy;
 struct llama_hadamard;
 
-class llama_moe_cache;
-class llama_expert_runtime;
 
 struct llama_memory_context_i;
 
@@ -871,7 +870,7 @@ struct llm_graph_params {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
-    const llama_moe_cache        * moe_cache;
+    llama_moe_offload            * moe_offload; // routed experts of host-resident layers (MoE cache or expert residency)
 
     const llama_prec_policy * prec_policy = nullptr;
 
@@ -905,9 +904,6 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
-
-    // tiered expert residency: routed-expert matmuls read their experts through pointer tables [EXPERIMENTAL]
-    llama_expert_runtime * expert_rt = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1170,8 +1166,7 @@ struct llm_graph_context {
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
-    const llama_moe_cache        * moe_cache;
-    llama_expert_runtime         * expert_rt;
+    llama_moe_offload            * moe_offload;
     ggml_tensor * mtp_chain_embd;
 
     const llama_prec_policy * prec_policy;
@@ -1227,13 +1222,16 @@ struct llm_graph_context {
               ggml_tensor * w_s = nullptr) const;
 
     // do mat_mul_id, while optionally apply lora and per-expert scale
-    // if slots is set, the experts are read from the MoE cache at these slots (see build_moe_cache_slots)
+    // moe is the state of the layer from llama_moe_offload::begin_layer (build_moe_ffn), nullptr elsewhere
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
-              ggml_tensor * w_s   = nullptr,
-              ggml_tensor * slots = nullptr) const;
+              ggml_tensor * w_s = nullptr,
+              const llama_moe_offload_layer * moe = nullptr) const;
+
+    // graph-building helpers for the MoE offload
+    llama_moe_offload::build_ctx moe_build_ctx() const;
 
     // read rows of a token-embedding table; a Hadamard-latent table gets the
     // inverse transform so the result is in the primal basis
@@ -1344,14 +1342,6 @@ struct llm_graph_context {
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
 
-    // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
-    ggml_tensor * build_moe_cache_slots(
-             ggml_tensor * selected_experts,
-             ggml_tensor * up_exps,
-             ggml_tensor * gate_exps,
-             ggml_tensor * down_exps,
-             ggml_tensor * gate_up_exps,
-                     int   il) const;
 
     //
     // inputs

@@ -3486,6 +3486,9 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst);
     if (expert_table) {
         GGML_ASSERT(expert_table->type == GGML_TYPE_I64 && ggml_nelements(expert_table) == ne02);
+        // negative ids select no expert (llama_moe_offload / upstream MoE cache convention): the kernels skip them, so
+        // their dst rows must read as zero
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream()));
         if ((src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S) && src1->type == GGML_TYPE_F32 &&
                 ne2 <= MMVQ_MAX_BATCH_SIZE && ggml_is_contiguous(src1)) {
             ggml_cuda_mul_mat_id_tq(ctx, src0, src1, ids, dst);
