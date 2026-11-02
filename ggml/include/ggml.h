@@ -441,11 +441,28 @@ extern "C" {
         GGML_TYPE_TURBO5_0 = 51, // TurboQuant 5-bit KV cache: WHT + 5-bit PolarQuant (runtime-only KV type)
         GGML_TYPE_TURBO6_0 = 52, // TurboQuant 6-bit KV cache: WHT + 6-bit PolarQuant (runtime-only KV type)
         GGML_TYPE_TURBO2_0 = 53, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant (runtime-only KV type; moved off 43)
+        // ik_llama.cpp types, at ik_llama.cpp's ids so its GGUFs load unchanged
+        // (types with a row scale store row_meta_size bytes in front of each row, see ggml_row_meta_size)
+        GGML_TYPE_Q6_0    = 133, // 6.5 bpw, 32-block legacy-style
+        GGML_TYPE_IQ2_K   = 137, // non-linear 2-bit, 2.375 bpw
+        GGML_TYPE_IQ3_K   = 138, // non-linear 3-bit, 3.4375 bpw
+        GGML_TYPE_IQ4_K   = 139, // non-linear 4-bit, 4.5 bpw
+        GGML_TYPE_IQ5_K   = 140, // non-linear 5-bit, 5.5 bpw
+        GGML_TYPE_IQ6_K   = 141, // non-linear 6-bit, 6.5 bpw
         // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
-        // slots above upstream types; type_traits is sized to COUNT (144) with 54..141 unused.
-        GGML_TYPE_PQ2_0 = 142,
-        GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        // slots above upstream types; ik_llama.cpp uses the same ids for these two.
+        GGML_TYPE_PQ2_0   = 142,
+        GGML_TYPE_PTQ1_0  = 143, // Prism-private ternary, group 128
+        GGML_TYPE_IQ4_KS  = 144, // 4.25 bpw, row scale (f32)
+        GGML_TYPE_IQ2_KS  = 145, // 2.1875 bpw, row scale (f16)
+        GGML_TYPE_IQ4_KSS = 146, // 4.0 bpw, row scale (f32)
+        // 147-151: ik_llama.cpp runtime-only activation types, not implemented
+        GGML_TYPE_IQ5_KS  = 152, // 5.25 bpw, row scale (f32)
+        // 153-155: ik_llama.cpp IQ2_KT/IQ3_KT/IQ4_KT, not implemented
+        GGML_TYPE_IQ3_KS  = 156, // 3.1875 bpw, row scale (f16)
+        GGML_TYPE_IQ2_KL  = 157, // 2.6875 bpw, row scale (f16)
+        // 158: ik_llama.cpp IQ1_KT, not implemented
+        GGML_TYPE_COUNT   = 159,
     };
 
     // [TAG_GGML_PREC]
@@ -783,6 +800,7 @@ extern "C" {
     GGML_API int64_t ggml_blck_size(enum ggml_type type);
     GGML_API size_t  ggml_type_size(enum ggml_type type);             // size in bytes for all elements in a block
     GGML_API size_t  ggml_row_size (enum ggml_type type, int64_t ne); // size in bytes for all elements in a row
+    GGML_API size_t  ggml_row_meta_size(enum ggml_type type);         // bytes stored in front of each row (per-row scale), usually 0
 
     GGML_DEPRECATED(
     GGML_API double ggml_type_sizef(enum ggml_type type), // ggml_type_size()/ggml_blck_size() as float
@@ -3124,6 +3142,7 @@ extern "C" {
         bool                     is_quantized;
         ggml_to_float_t          to_float;
         ggml_from_float_t        from_float_ref;
+        size_t                   row_meta_size; // bytes in front of each row (ik_llama.cpp row-scaled types)
     };
 
     GGML_API const struct ggml_type_traits * ggml_get_type_traits(enum ggml_type type);

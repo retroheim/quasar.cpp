@@ -1,4 +1,5 @@
 #include "getrows.cuh"
+#include "iqk/iqk.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
 
@@ -458,6 +459,11 @@ void get_rows_cuda(
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+
+    if (ggml_cuda_is_iqk_type(src0->type)) {
+        ggml_cuda_iqk_get_rows(ctx, src0, src1, dst);
+        return;
+    }
 
     cudaStream_t stream = ctx.stream();
 

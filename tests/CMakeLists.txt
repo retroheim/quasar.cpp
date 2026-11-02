@@ -266,6 +266,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_SETUP generate-models
     )
 
+    # GGUF compatibility with ik_llama.cpp files (unknown type ids, deepseek41 metadata key names)
+    llama_build_and_test(test-gguf-ik-compat.cpp ARGS --models "${MODEL_DIR}")
+    set_tests_properties(test-gguf-ik-compat PROPERTIES FIXTURES_REQUIRED generate-models)
+
     # Target model for test-speculative-rejection-sampling
     set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
     file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
@@ -403,6 +407,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-iqk-moe.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)

@@ -1,4 +1,5 @@
 #include "convert.cuh"
+#include "iqk/iqk.cuh"
 #include "dequantize.cuh"
 #include "turbo-quant.cuh"
 
@@ -868,7 +869,7 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
         case GGML_TYPE_F16:
             return convert_unary_cont_cuda<half>;
         default:
-            return nullptr;
+            return ggml_cuda_iqk_get_to_bf16(type);
     }
 }
 
@@ -956,7 +957,7 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
         case GGML_TYPE_BF16:
             return convert_unary_cont_cuda<nv_bfloat16>;
         default:
-            return nullptr;
+            return ggml_cuda_iqk_get_to_fp16(type);
     }
 }
 
@@ -1041,7 +1042,7 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
         case GGML_TYPE_BF16:
             return convert_unary_cont_cuda<nv_bfloat16>;
         default:
-            return nullptr;
+            return ggml_cuda_iqk_get_to_fp32(type);
     }
 }
 

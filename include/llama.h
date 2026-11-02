@@ -167,6 +167,20 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q8_CR     = 152, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q5_CR     = 153, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q6_CR     = 154, // except 1d tensors
+        // ik_llama.cpp types: ik_llama.cpp's ftype values where they do not collide with the ones above
+        // (ik uses 141/142/150/154 for IQ5_K/IQ6_K/IQ5_KS/IQ3_KS, which are taken here: those moved to 160-163)
+        LLAMA_FTYPE_MOSTLY_Q6_0     = 135, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_K    = 138, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_K    = 139, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ4_K    = 140, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ5_K    = 160, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ6_K    = 161, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ4_KS   = 145, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_KS   = 147, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ4_KSS  = 148, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ5_KS   = 162, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_KS   = 163, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_KL   = 155, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

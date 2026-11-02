@@ -37,6 +37,7 @@
 #include "ggml-cuda/mmv-cr.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/iqk/iqk.cuh"
 #include "ggml-cuda/moe-reduce.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -2420,6 +2421,7 @@ struct batched_mul_mat_traits<GGML_TYPE_F32> {
     static inline const void* get_alpha() { static const float val = alpha; return &val; }
     static inline const void* get_beta() { static const float val = beta; return &val; }
     static inline auto convert(ggml_type src_type) { return ggml_get_to_fp32_cuda(src_type); }
+    static inline auto convert_iqk_rows(ggml_type src_type) { return ggml_cuda_iqk_get_to_fp32_rows(src_type); }
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp32_nc_cuda(src_type); }
 };
 
@@ -2434,6 +2436,7 @@ struct batched_mul_mat_traits<GGML_TYPE_BF16> {
     static inline const void* get_alpha() { static const float val = alpha; return &val; }
     static inline const void* get_beta() { static const float val = beta; return &val; }
     static inline auto convert(ggml_type src_type) { return ggml_get_to_bf16_cuda(src_type); }
+    static inline auto convert_iqk_rows(ggml_type src_type) { return ggml_cuda_iqk_get_to_bf16_rows(src_type); }
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_bf16_nc_cuda(src_type); }
 };
 
@@ -2448,6 +2451,7 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline const void* get_alpha() { static const half val = alpha; return &val; }
     static inline const void* get_beta() { static const half val = beta; return &val; }
     static inline auto convert(ggml_type src_type) { return ggml_get_to_fp16_cuda(src_type); }
+    static inline auto convert_iqk_rows(ggml_type src_type) { return ggml_cuda_iqk_get_to_fp16_rows(src_type); }
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
@@ -2495,7 +2499,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
-        if (ggml_is_contiguously_allocated(src0)) {
+        if (ggml_row_meta_size(src0->type) != 0) {
+            // ik_llama.cpp row-scaled types: rows carry a scale in front, dequantize them row by row
+            GGML_ASSERT(nb01 == ggml_row_size(src0->type, ne00) && ggml_is_contiguous(src0));
+            traits::convert_iqk_rows(src0->type)(src0->data, src0_alloc.get(), ggml_nrows(src0), ne00, main_stream);
+            s01 = ne00;
+            s02 = ne01*s01;
+            s03 = ne02*s02;
+        } else if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
@@ -2756,7 +2767,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
     const bool has_scale = ffn_up_scale != nullptr || ffn_gate_scale != nullptr;
 
-    if (ggml_mul_mat_id_get_expert_table(ffn_up) || ggml_mul_mat_id_get_expert_table(ffn_gate)) {
+    // pointer tables and the ik_llama.cpp types (own unfused mat-vec path) are not fused
+    if (ggml_mul_mat_id_get_expert_table(ffn_up) || ggml_mul_mat_id_get_expert_table(ffn_gate) ||
+        ggml_cuda_is_iqk_type(ffn_up->src[0]->type) || ggml_cuda_is_iqk_type(ffn_gate->src[0]->type)) {
         return false;
     }
 
@@ -2898,6 +2911,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     const bool is_tq_weight = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && !is_tq_weight &&
+                             !ggml_cuda_is_iqk_type(src0->type) &&
                              src0->type != GGML_TYPE_Q8_CR &&
                              src0->type != GGML_TYPE_Q5_CR &&
                              src0->type != GGML_TYPE_Q6_CR &&
@@ -3110,6 +3124,9 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    if (ggml_cuda_is_iqk_type(up->src[0]->type) || ggml_cuda_is_iqk_type(gate->src[0]->type)) {
+        return false;
+    }
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
         return false;
@@ -3164,6 +3181,16 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const ggml_tensor * src0 = src0_;
     const ggml_tensor * src1 = src1_;
+
+    // ik_llama.cpp types: mat-vec for small batches, dequantize + cuBLAS otherwise
+    if (ggml_cuda_is_iqk_type(src0->type)) {
+        if (src1->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE) {
+            ggml_cuda_iqk_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+        } else {
+            ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        }
+        return;
+    }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const bool is_cr = src0->type == GGML_TYPE_Q8_CR ||
                        src0->type == GGML_TYPE_Q5_CR ||
@@ -3476,6 +3503,12 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    // ik_llama.cpp types: one mat-vec block per (token, expert slot), any batch size
+    if (ggml_cuda_is_iqk_type(src0->type)) {
+        ggml_cuda_iqk_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+        return;
+    }
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
@@ -9447,6 +9480,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (op->op == GGML_OP_MUL_MAT_ID && ggml_get_op_params_i32(op, 3) == GGML_PREC_F32) {
                     return false;
                 }
+                if (ggml_cuda_is_iqk_type(a->type)) {
+                    // ik_llama.cpp types: mat-vec + dequantize/cuBLAS, no MMQ, no split (multi-GPU row) buffers
+                    return b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                        a->nb[1] == ggml_row_size(a->type, a->ne[0]);
+                }
                 if (a->type == GGML_TYPE_Q8_CR || a->type == GGML_TYPE_Q5_CR || a->type == GGML_TYPE_Q6_CR) {
 #ifdef GGML_USE_MUSA
                     return false;
@@ -9512,6 +9550,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             {
+                if (ggml_cuda_is_iqk_type(op->src[0]->type)) {
+                    return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F32:

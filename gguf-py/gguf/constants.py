@@ -6453,6 +6453,19 @@ class GGMLQuantizationType(IntEnum):
     Q2_0    = 42
     PQ2_0   = 142
     PTQ1_0  = 143
+    # ik_llama.cpp types, at ik_llama.cpp's ids
+    Q6_0    = 133
+    IQ2_K   = 137
+    IQ3_K   = 138
+    IQ4_K   = 139
+    IQ5_K   = 140
+    IQ6_K   = 141
+    IQ4_KS  = 144
+    IQ2_KS  = 145
+    IQ4_KSS = 146
+    IQ5_KS  = 152
+    IQ3_KS  = 156
+    IQ2_KL  = 157
     TQ3_1S  = 45
     TQ4_1S  = 46
     Q8_CR   = 48
@@ -6523,6 +6536,19 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q8_CR         = 152  # except 1d tensors, ConvRot-rotated Q8_0
     MOSTLY_Q5_CR         = 153  # except 1d tensors, ConvRot-rotated Q5_0
     MOSTLY_Q6_CR         = 154  # except 1d tensors, ConvRot-rotated Q6_K
+    # ik_llama.cpp types (ik_llama.cpp values except IQ5_K/IQ6_K/IQ5_KS/IQ3_KS, which collide above)
+    MOSTLY_Q6_0          = 135  # except 1d tensors
+    MOSTLY_IQ2_K         = 138  # except 1d tensors
+    MOSTLY_IQ3_K         = 139  # except 1d tensors
+    MOSTLY_IQ4_K         = 140  # except 1d tensors
+    MOSTLY_IQ5_K         = 160  # except 1d tensors
+    MOSTLY_IQ6_K         = 161  # except 1d tensors
+    MOSTLY_IQ4_KS        = 145  # except 1d tensors
+    MOSTLY_IQ2_KS        = 147  # except 1d tensors
+    MOSTLY_IQ4_KSS       = 148  # except 1d tensors
+    MOSTLY_IQ5_KS        = 162  # except 1d tensors
+    MOSTLY_IQ3_KS        = 163  # except 1d tensors
+    MOSTLY_IQ2_KL        = 155  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -6698,6 +6724,29 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q5_CR:   (256, 8 * (2 + 4 + 16)),
     # same layout as Q6_K (256 elements/block), but the rows are rotated in groups of 256 (ConvRot)
     GGMLQuantizationType.Q6_CR:   (256, 2 + 128 + 64 + 16),   # block_q6_K: d(2)+ql(128)+qh(64)+scales(16)
+    # ik_llama.cpp types; the *_KS/_KSS/_KL rows also carry GGML_ROW_META_SIZES bytes
+    GGMLQuantizationType.Q6_0:    (32, 26),
+    GGMLQuantizationType.IQ2_K:   (256, 76),
+    GGMLQuantizationType.IQ3_K:   (256, 110),
+    GGMLQuantizationType.IQ4_K:   (256, 144),
+    GGMLQuantizationType.IQ5_K:   (256, 176),
+    GGMLQuantizationType.IQ6_K:   (256, 212),
+    GGMLQuantizationType.IQ4_KS:  (256, 136),
+    GGMLQuantizationType.IQ2_KS:  (256, 70),
+    GGMLQuantizationType.IQ4_KSS: (256, 128),
+    GGMLQuantizationType.IQ5_KS:  (256, 168),
+    GGMLQuantizationType.IQ3_KS:  (256, 102),
+    GGMLQuantizationType.IQ2_KL:  (256, 86),
+}
+
+# row_meta_size from the ggml.c type traits; ggml_row_size() adds it once per row
+GGML_ROW_META_SIZES: dict[GGMLQuantizationType, int] = {
+    GGMLQuantizationType.IQ2_KS:  2,
+    GGMLQuantizationType.IQ2_KL:  2,
+    GGMLQuantizationType.IQ3_KS:  2,
+    GGMLQuantizationType.IQ4_KS:  4,
+    GGMLQuantizationType.IQ4_KSS: 4,
+    GGMLQuantizationType.IQ5_KS:  4,
 }
 
 

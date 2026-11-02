@@ -206,6 +206,8 @@ add_library(ggml-base
             ggml-threading.h
             ggml-quants.c
             ggml-quants.h
+            ggml-iqk-quants.cpp
+            ggml-iqk-quants.h
             ggml-turbo-quant.c
             gguf.cpp)
 

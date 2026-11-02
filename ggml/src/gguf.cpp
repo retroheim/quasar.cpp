@@ -216,6 +216,86 @@ struct gguf_tensor_info {
     uint64_t offset;      // offset from start of `data`, must be a multiple of `ALIGNMENT`
 };
 
+// names of ggml type ids that other llama.cpp forks (ik_llama.cpp) store in GGUF files,
+// used to report a clear error when this build has no implementation for them
+static const char * gguf_foreign_type_name(int32_t type) {
+    switch (type) {
+        case  31: return "Q4_0_4_4 (ik_llama.cpp)";
+        case  32: return "Q4_0_4_8 (ik_llama.cpp)";
+        case  33: return "Q4_0_8_8 (ik_llama.cpp)";
+        case  36: return "I2_S (ik_llama.cpp)";
+        case  97: return "Q8_0_X4 (ik_llama.cpp, runtime-only)";
+        case  98: return "Q8_1_X4 (ik_llama.cpp, runtime-only)";
+        case  99: return "Q8_2_X4 (ik_llama.cpp, runtime-only)";
+        case 133: return "Q6_0 (ik_llama.cpp)";
+        case 134: return "IQ1_BN (ik_llama.cpp)";
+        case 135: return "IQ2_BN (ik_llama.cpp)";
+        case 136: return "Q8_K64 (ik_llama.cpp, runtime-only)";
+        case 137: return "IQ2_K (ik_llama.cpp)";
+        case 138: return "IQ3_K (ik_llama.cpp)";
+        case 139: return "IQ4_K (ik_llama.cpp)";
+        case 140: return "IQ5_K (ik_llama.cpp)";
+        case 141: return "IQ6_K (ik_llama.cpp)";
+        case 144: return "IQ4_KS (ik_llama.cpp)";
+        case 145: return "IQ2_KS (ik_llama.cpp)";
+        case 146: return "IQ4_KSS (ik_llama.cpp)";
+        case 147: return "Q8_K16 (ik_llama.cpp, runtime-only)";
+        case 148: return "Q8_K32 (ik_llama.cpp, runtime-only)";
+        case 149: return "Q8_KR8 (ik_llama.cpp, runtime-only)";
+        case 150: return "Q8_K128 (ik_llama.cpp, runtime-only)";
+        case 151: return "Q8_KV (ik_llama.cpp)";
+        case 152: return "IQ5_KS (ik_llama.cpp)";
+        case 153: return "IQ2_KT (ik_llama.cpp)";
+        case 154: return "IQ3_KT (ik_llama.cpp)";
+        case 155: return "IQ4_KT (ik_llama.cpp)";
+        case 156: return "IQ3_KS (ik_llama.cpp)";
+        case 157: return "IQ2_KL (ik_llama.cpp)";
+        case 158: return "IQ1_KT (ik_llama.cpp)";
+        case 159: return "Q1_0_G128_R8 (ik_llama.cpp)";
+        case 160: return "PQ2_0_R8 (ik_llama.cpp)";
+        case 161: return "PTQ1_0_R8 (ik_llama.cpp)";
+        default:  break;
+    }
+    if (type >= 200 && type < 400) {
+        return "row-interleaved _R4/_R8/_R16 type (ik_llama.cpp)";
+    }
+    return nullptr;
+}
+
+// on-disk -> internal ggml type id remap, selected by the value of GGUF_KEY_QUANTIZATION_DIALECT
+// lets files from a fork that assigned an id differently load without changing our enum
+// (e.g. an upstream that later uses 44-53 for other types than our TurboQuant ones)
+#define GGUF_KEY_QUANTIZATION_DIALECT "general.quantization_dialect"
+
+struct gguf_type_remap {
+    const char * dialect;
+    int32_t      from;
+    int32_t      to;
+};
+
+static const gguf_type_remap GGUF_TYPE_REMAPS[] = {
+    // { "dialect-name", on-disk id, internal id },
+    { nullptr, 0, 0 },
+};
+
+static int32_t gguf_remap_type(const std::string & dialect, int32_t type) {
+    if (dialect.empty()) {
+        return type;
+    }
+    for (const auto & r : GGUF_TYPE_REMAPS) {
+        if (r.dialect != nullptr && dialect == r.dialect && r.from == type) {
+            return r.to;
+        }
+    }
+    return type;
+}
+
+// a type id inside [0, GGML_TYPE_COUNT) can still be a gap in the enum with no type traits
+static bool gguf_type_is_implemented(int32_t type) {
+    return type >= 0 && type < GGML_TYPE_COUNT && ggml_blck_size((enum ggml_type) type) != 0 &&
+        ggml_type_name((enum ggml_type) type) != nullptr;
+}
+
 struct gguf_context {
     uint32_t version = GGUF_VERSION;
 
@@ -636,6 +716,15 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         }
     }
 
+    // optional dialect tag selecting an on-disk -> internal type id remap
+    std::string quant_dialect;
+    {
+        const int64_t dialect_idx = gguf_find_key(ctx, GGUF_KEY_QUANTIZATION_DIALECT);
+        if (dialect_idx != -1 && gguf_get_kv_type(ctx, dialect_idx) == GGUF_TYPE_STRING) {
+            quant_dialect = gguf_get_val_str(ctx, dialect_idx);
+        }
+    }
+
     // read the tensor info
     std::unordered_set<std::string> seen_tensor_names;
 
@@ -724,15 +813,27 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
         // tensor type
         {
-            ok = ok && gr.read(info.t.type);
+            int32_t type_id = -1;
+            ok = ok && gr.read(type_id);
+            if (!ok) {
+                break;
+            }
+            type_id = gguf_remap_type(quant_dialect, type_id);
 
-            // check that tensor type is within defined range
-            if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT) {
-                GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
-                    __func__, info.t.name, info.t.type, GGML_TYPE_COUNT);
+            // check that tensor type is defined and implemented by this build
+            if (!gguf_type_is_implemented(type_id)) {
+                const char * foreign = gguf_foreign_type_name(type_id);
+                if (foreign != nullptr) {
+                    GGML_LOG_ERROR("%s: tensor '%s' has ggml type %d = %s, which is not supported by this build\n",
+                        __func__, info.t.name, type_id, foreign);
+                } else {
+                    GGML_LOG_ERROR("%s: tensor '%s' has invalid or unknown ggml type %d\n",
+                        __func__, info.t.name, type_id);
+                }
                 ok = false;
                 break;
             }
+            info.t.type = (enum ggml_type) type_id;
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
 
