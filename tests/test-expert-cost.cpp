@@ -85,6 +85,14 @@ static void test_decisions() {
     // n_tokens 0 is treated as 1
     CHECK(m.decide("CUDA0", GGML_TYPE_Q4_K, nb, 0, 8, 0.5, false) == m.decide("CUDA0", GGML_TYPE_Q4_K, nb, 1, 8, 0.5, false));
 
+    // prefill: a miss of one token stays on the CPU, a busy one (many tokens) pays for its copy; the slower x8 link
+    // needs more tokens to break even
+    CHECK(m.decide_in_batch("CUDA0", GGML_TYPE_Q4_K, nb, 1,   8) == LLAMA_EXPERT_ROUTE_CPU);
+    CHECK(m.decide_in_batch("CUDA0", GGML_TYPE_Q4_K, nb, 8,   8) == LLAMA_EXPERT_ROUTE_UPLOAD);
+    CHECK(m.decide_in_batch("CUDA2", GGML_TYPE_Q4_K, nb, 8,   8) == LLAMA_EXPERT_ROUTE_CPU);
+    CHECK(m.decide_in_batch("CUDA2", GGML_TYPE_Q4_K, nb, 32,  8) == LLAMA_EXPERT_ROUTE_UPLOAD);
+    CHECK(m.decide_in_batch("CUDA0", GGML_TYPE_Q4_K, nb, 512, 8) == LLAMA_EXPERT_ROUTE_UPLOAD);
+
     CHECK(std::string(llama_expert_route_name(LLAMA_EXPERT_ROUTE_ZERO_COPY)) == "zero-copy");
     CHECK(std::string(llama_expert_route_name(LLAMA_EXPERT_ROUTE_CPU))       == "cpu");
     CHECK(std::string(llama_expert_route_name(LLAMA_EXPERT_ROUTE_UPLOAD))    == "upload");

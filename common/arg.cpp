@@ -2876,6 +2876,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.expert_vram_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_EXPERT_VRAM_MIB"));
+    // expert residency stream-mode knobs: named after the upstream --moe-stream* family (PR #25294); the runtime reads
+    // the LLAMA_EXPERT_* variables, which remain usable directly
+    add_opt(common_arg(
+        {"--moe-stream-prefill-route"}, "{auto,upload,cpu}",
+        "[EXPERIMENTAL] expert residency, prefill graphs: upload busy missing experts into VRAM scratch slots or compute "
+        "them on the CPU (default: auto, per expert from the cost model; alias LLAMA_EXPERT_PREFILL_ROUTE)",
+        [](common_params &, const std::string & value) {
+            if (value != "auto" && value != "upload" && value != "cpu") {
+                throw std::invalid_argument("invalid value");
+            }
+            common_set_env("LLAMA_EXPERT_PREFILL_ROUTE", value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--moe-stream-prefill-min-tokens"}, "N",
+        "[EXPERIMENTAL] expert residency: ubatches of at least N tokens use the prefill route (default: 32; alias "
+        "LLAMA_EXPERT_PREFILL_MIN_TOKENS)",
+        [](common_params &, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("invalid value");
+            }
+            common_set_env("LLAMA_EXPERT_PREFILL_MIN_TOKENS", std::to_string(value));
+        }
+    ));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
