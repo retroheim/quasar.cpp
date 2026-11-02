@@ -1724,11 +1724,6 @@ static void ggml_compute_forward_mul_mat_id(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    // the MoE cache provider addresses experts as slices of src0
-    if (expert_table) {
-        allow_moe_cache = false;
-    }
-
     enum ggml_type    const vec_dot_type    = ggml_cpu_vec_dot_type(src0);
     ggml_from_float_t const from_float      = type_traits_cpu[vec_dot_type].from_float;
 
