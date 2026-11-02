@@ -76,6 +76,12 @@ public:
     llama_expert_route decide(const std::string & dev, ggml_type t, uint64_t nbytes, uint32_t n_tokens, uint32_t n_used,
             double expected_uses, bool can_upload) const;
 
+    // a missing expert in a prefill graph: upload it into a scratch slot now and compute it on the device (one use,
+    // the copy is the cost), or compute it on the CPU from T1; returns UPLOAD or CPU
+    //   n_tokens - tokens of the ubatch that select this expert
+    llama_expert_route decide_in_batch(const std::string & dev, ggml_type t, uint64_t nbytes, uint32_t n_tokens,
+            uint32_t n_used) const;
+
 private:
     llama_expert_cost_constants c_;
 };

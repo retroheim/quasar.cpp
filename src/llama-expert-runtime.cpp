@@ -173,6 +173,9 @@ struct llama_expert_runtime::impl {
 
         std::vector<uint8_t> seen; // fetch op scratch
 
+        // prefill route: the graph built last uploads busy misses into T0 scratch slots (device table from the fetch op)
+        bool prefill = false;
+
         // waves
         uint64_t      t1_bytes     = 0;       // T1 bytes of one expert as the RAM tier accounts it
         ggml_tensor * last_wave_mm = nullptr; // graph build: the last CPU wave matmul of the previous expert tensor
@@ -215,6 +218,8 @@ struct llama_expert_runtime::impl {
         int64_t            zero_addr = 0;     // table entry of an expert the device branch does not compute
         size_t             slot_bytes = 0;
         int32_t            n_slots    = 0;
+        int32_t            n_scratch  = 0;    // stream mode: slots after n_slots for in-graph uploads of prefill misses
+        ggml_backend_ptr   upload_ib;         // own backend instance for those uploads (blocking, from the fetch op)
 
         std::vector<int32_t> layers;          // indices into layers, in device order
 
@@ -258,6 +263,10 @@ struct llama_expert_runtime::impl {
 
     llama_expert_cost_model cost;
     int                     force_route = -1; // LLAMA_EXPERT_ROUTE=zero-copy|cpu overrides the zero-copy decisions
+
+    // prefill route
+    uint32_t prefill_min_tokens = 32; // LLAMA_EXPERT_PREFILL_MIN_TOKENS
+    int      force_prefill      = -1; // LLAMA_EXPERT_PREFILL_ROUTE=upload|cpu overrides the per-expert decisions
 
     std::vector<device_rt> devices;
     std::vector<layer_rt>  layers;
@@ -661,6 +670,17 @@ struct llama_expert_runtime::impl {
         // every earlier CPU branch has finished (the CPU backend computes in graph order): its experts can go
         p.cpu_held.clear();
 
+        const int64_t n_parts = (int64_t) L.parts.size();
+        // a prefill graph (two table columns per part); not L.prefill, which describes the graph built last
+        const bool prefill = dst->ne[1] == 2*n_parts;
+
+        // prefill graph: the device tables come from here, starting from the tables of the batch
+        if (prefill) {
+            for (int64_t bi = 0; bi < n_parts; ++bi) {
+                memcpy(out + (n_parts + bi)*L.n_expert, L.parts[bi].mirror.data(), L.n_expert*sizeof(int64_t));
+            }
+        }
+
         std::vector<int32_t> missing;
         collect_missing(L, ids, missing);
         if (missing.empty()) {
@@ -680,12 +700,73 @@ struct llama_expert_runtime::impl {
                         __func__, L.il, missing[i]);
                 GGML_ABORT("expert residency: T1 too small");
             }
-            for (size_t bi = 0; bi < L.parts.size(); ++bi) {
-                out[bi*L.n_expert + missing[i]] = p.addr_t1(refs[i], L.parts[bi]);
+        }
+
+        // prefill: the busiest misses go to scratch slots of the device, if the copy beats the CPU for their tokens
+        std::vector<uint8_t> uploaded(missing.size(), 0);
+        if (prefill) {
+            device_rt & d = p.devices[L.dev];
+            const std::string dev_name = ggml_backend_dev_name(d.dev);
+
+            std::vector<int32_t> count(L.n_expert, 0);
+            for (int64_t t = 0; t < ids->ne[1]; ++t) {
+                for (int64_t k = 0; k < ids->ne[0]; ++k) {
+                    const int32_t e = *(const int32_t *) ((const char *) ids->data + k*ids->nb[0] + t*ids->nb[1]);
+                    if (e >= 0 && e < L.n_expert) {
+                        count[e]++;
+                    }
+                }
+            }
+            std::vector<size_t> order(missing.size());
+            for (size_t i = 0; i < order.size(); ++i) {
+                order[i] = i;
+            }
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return count[missing[a]] > count[missing[b]];
+            });
+
+            int32_t next = 0;
+            bool    any  = false;
+            for (size_t oi = 0; oi < order.size() && next < d.n_scratch; ++oi) {
+                const size_t  i = order[oi];
+                const int32_t e = missing[i];
+                const llama_expert_route r = p.force_prefill >= 0 ? (llama_expert_route) p.force_prefill :
+                    p.cost.decide_in_batch(dev_name, L.type, L.expert_bytes, (uint32_t) count[e], p.n_used_max);
+                if (r != LLAMA_EXPERT_ROUTE_UPLOAD) {
+                    continue;
+                }
+                const int32_t slot = d.n_slots + next++;
+                for (int64_t bi = 0; bi < n_parts; ++bi) {
+                    const part_binding & pb = L.parts[bi];
+                    ggml_backend_tensor_set_async(d.upload_ib.get(), d.pool, refs[i].data(pb.part),
+                            (size_t) slot*d.slot_bytes + pb.slot_off, pb.nbytes);
+                    out[(n_parts + bi)*L.n_expert + e] = p.addr_t0(d, slot, pb);
+                }
+                uploaded[i] = 1;
+                any = true;
+                p.st.inbatch_uploads++;
+                p.st.inbatch_upload_bytes += L.expert_bytes;
+            }
+            // the device branch reads the slots right after this op: the copies must be done
+            if (any) {
+                ggml_backend_synchronize(d.upload_ib.get());
             }
         }
-        p.st.cpu_layers++;
-        p.st.cpu_experts += missing.size();
+
+        size_t n_cpu = 0;
+        for (size_t i = 0; i < refs.size(); ++i) {
+            if (uploaded[i]) {
+                continue;
+            }
+            for (int64_t bi = 0; bi < n_parts; ++bi) {
+                out[bi*L.n_expert + missing[i]] = p.addr_t1(refs[i], L.parts[bi]);
+            }
+            n_cpu++;
+        }
+        if (n_cpu > 0) {
+            p.st.cpu_layers++;
+            p.st.cpu_experts += n_cpu;
+        }
         p.cpu_held = std::move(refs);
     }
 
@@ -756,6 +837,18 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
     }
     if (const char * env = getenv("LLAMA_EXPERT_UPLOAD_PER_LAYER")) {
         p.max_upload_per_layer = (uint32_t) std::max(0, atoi(env));
+    }
+    if (const char * env = getenv("LLAMA_EXPERT_PREFILL_MIN_TOKENS")) {
+        p.prefill_min_tokens = (uint32_t) std::max(1, atoi(env));
+    }
+    if (const char * env = getenv("LLAMA_EXPERT_PREFILL_ROUTE")) {
+        if (strcmp(env, "upload") == 0) {
+            p.force_prefill = LLAMA_EXPERT_ROUTE_UPLOAD;
+        } else if (strcmp(env, "cpu") == 0) {
+            p.force_prefill = LLAMA_EXPERT_ROUTE_CPU;
+        } else if (strcmp(env, "auto") != 0) {
+            LLAMA_LOG_WARN("%s: unknown LLAMA_EXPERT_PREFILL_ROUTE '%s' (auto, upload, cpu)\n", __func__, env);
+        }
     }
     if (const char * env = getenv("LLAMA_EXPERT_ROUTE")) {
         if (strcmp(env, "zero-copy") == 0) {
@@ -953,8 +1046,18 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         d.slot_bytes = slot_bytes;
         d.n_slots    = slot_bytes > 0 ? (int32_t) std::min<uint64_t>(vram_size / slot_bytes, INT32_MAX) : 0;
 
+        // stream mode: a few T0 slots become scratch for the misses that prefill graphs upload in-graph
+        if (p.stream && d.n_slots > 0) {
+            int32_t n_scratch = std::min<int32_t>(2*(int32_t) n_used_max, d.n_slots/4);
+            if (const char * env = getenv("LLAMA_EXPERT_PREFILL_SLOTS")) {
+                n_scratch = std::min<int32_t>(std::max(0, atoi(env)), d.n_slots);
+            }
+            d.n_scratch = n_scratch;
+            d.n_slots  -= n_scratch;
+        }
+
         d.ctx.reset(ggml_init({ (n_tables + 4)*ggml_tensor_overhead(), nullptr, true }));
-        d.pool = ggml_new_tensor_1d(d.ctx.get(), GGML_TYPE_I8, (int64_t) d.n_slots*d.slot_bytes + T0_TAIL_PAD);
+        d.pool = ggml_new_tensor_1d(d.ctx.get(), GGML_TYPE_I8, (int64_t) (d.n_slots + d.n_scratch)*d.slot_bytes + T0_TAIL_PAD);
         ggml_format_name(d.pool, "expert_t0_pool.%s", ggml_backend_dev_name(d.dev));
 
         // stream mode on a GPU: the device branch reads the experts it does not compute from a matrix of zeros (zero
@@ -1015,6 +1118,13 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         if (!d.upload) {
             throw std::runtime_error(std::string("failed to create the expert upload backend on ") + ggml_backend_dev_name(d.dev));
         }
+        if (d.n_scratch > 0) {
+            d.upload_ib.reset(ggml_backend_dev_init(d.dev, nullptr));
+            if (!d.upload_ib) {
+                d.n_slots  += d.n_scratch;
+                d.n_scratch = 0;
+            }
+        }
 
         d.slot_owner.assign(d.n_slots, -1);
         for (int32_t s = d.n_slots - 1; s >= 0; --s) {
@@ -1022,8 +1132,9 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         }
         p.st.slots_total += d.n_slots;
 
-        LLAMA_LOG_INFO("%s: %s: T0 %d slots of %.2f MiB (%.2f MiB)\n", __func__, ggml_backend_dev_name(d.dev),
-                d.n_slots, d.slot_bytes/1024.0/1024.0, (double) d.n_slots*d.slot_bytes/1024.0/1024.0);
+        LLAMA_LOG_INFO("%s: %s: T0 %d slots of %.2f MiB (%.2f MiB), %d prefill scratch slots\n", __func__,
+                ggml_backend_dev_name(d.dev), d.n_slots, d.slot_bytes/1024.0/1024.0,
+                (double) d.n_slots*d.slot_bytes/1024.0/1024.0, d.n_scratch);
     }
 
     // stream mode: the CPU branch placeholders sit in a small CPU buffer (never read, the table always is)
@@ -1128,6 +1239,9 @@ llama_expert_runtime::~llama_expert_runtime() {
                 "%llu upload\n", __func__,
                 (unsigned long long) s.cpu_layers, (unsigned long long) s.cpu_experts, (unsigned long long) s.cpu_loads,
                 (unsigned long long) s.route_zero_copy, (unsigned long long) s.route_cpu, (unsigned long long) s.route_upload);
+        LLAMA_LOG_INFO("%s: prefill: %llu in-graph uploads (%.2f MiB), waves: %llu layer computes, %llu waves\n", __func__,
+                (unsigned long long) s.inbatch_uploads, s.inbatch_upload_bytes/1024.0/1024.0,
+                (unsigned long long) s.wave_layers, (unsigned long long) s.waves);
     }
 }
 
@@ -1185,13 +1299,20 @@ bool llama_expert_runtime::bind(ggml_context * ctx, const ggml_tensor * w, llama
     }
 
     if (L.fetch == nullptr) {
+        // prefill graph: the fetch op may upload busy misses into scratch slots, so it also writes the device tables
+        // and the device branch waits for it; decode graphs keep the device branch independent of the CPU
+        L.prefill = p.force_prefill != LLAMA_EXPERT_ROUTE_CPU && p.devices[L.dev].n_scratch > 0 &&
+            L.ids_src->ne[1] >= (int64_t) p.prefill_min_tokens;
+        const int64_t n_cols = (int64_t) L.parts.size()*(L.prefill ? 2 : 1);
         ggml_tensor * args[] = { L.ids_src };
-        L.fetch = ggml_custom_4d(ctx, GGML_TYPE_I64, L.n_expert, (int64_t) L.parts.size(), 1, 1, args, 1,
-                impl::fetch_op, 1, &L);
+        L.fetch = ggml_custom_4d(ctx, GGML_TYPE_I64, L.n_expert, n_cols, 1, 1, args, 1, impl::fetch_op, 1, &L);
         ggml_format_name(L.fetch, "expert_fetch.%d", L.il);
     }
     b.cpu_experts = pb.cpu_experts;
     b.cpu_table   = ggml_view_1d(ctx, L.fetch, L.n_expert, (size_t) it->second.second*L.fetch->nb[1]);
+    if (L.prefill) {
+        b.table = ggml_view_1d(ctx, L.fetch, L.n_expert, (size_t) (L.parts.size() + it->second.second)*L.fetch->nb[1]);
+    }
     return true;
 }
 

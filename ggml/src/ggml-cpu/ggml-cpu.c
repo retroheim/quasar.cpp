@@ -1874,9 +1874,10 @@ static void ggml_compute_forward_mul_mat_id_impl(
                 }
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                assert(i02 < n_as);
 
-                if (i02 == -1) {
+                // a negative id selects no expert: its row is zero (upstream convention, e.g. CPU share of MoE misses)
+                if (i02 < 0) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
                     continue;
                 }

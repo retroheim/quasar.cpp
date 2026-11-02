@@ -1035,7 +1035,8 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         bool         blob;
         size_t       vram;
         uint32_t     n_ubatch;
-        const char * route = nullptr; // LLAMA_EXPERT_ROUTE for this run
+        const char * route   = nullptr; // LLAMA_EXPERT_ROUTE for this run
+        const char * prefill = nullptr; // LLAMA_EXPERT_PREFILL_ROUTE for this run
     };
 
     const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
@@ -1113,6 +1114,13 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             setenv("LLAMA_EXPERT_ROUTE", rc.route, 1);
         } else {
             unsetenv("LLAMA_EXPERT_ROUTE");
+        }
+        if (rc.prefill) {
+            setenv("LLAMA_EXPERT_PREFILL_ROUTE", rc.prefill, 1);
+            setenv("LLAMA_EXPERT_PREFILL_MIN_TOKENS", "8", 1);
+        } else {
+            unsetenv("LLAMA_EXPERT_PREFILL_ROUTE");
+            unsetenv("LLAMA_EXPERT_PREFILL_MIN_TOKENS");
         }
 
         llama_model_ptr model(llama_model_load_from_file(path.c_str(), mparams));
@@ -1222,6 +1230,11 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             configs.push_back({ "stream big zc + T0 ub4", ram_big, true,  vram, 4, "zero-copy" });
             configs.push_back({ "stream big cpu + T0 ub8",ram_big, true,  vram, 8, "cpu"       });
         }
+        if (ram_tiny < total_aligned) {
+            // prefill graphs upload the busy misses into T0 scratch slots inside the graph
+            configs.push_back({ "stream prefill upload ub16", ram_tiny, true, vram, 16, nullptr, "upload" });
+            configs.push_back({ "stream prefill upload ub32", ram_tiny, true, vram, 32, nullptr, "upload" });
+        }
         if (configs.size() == 2) {
             LOG_INF("%s: %s: the experts are too small to exercise the stream mode\n", __func__, llm_arch_name(arch));
         }
@@ -1242,23 +1255,27 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             }
             // the stream configs must actually use the CPU miss branch (and the wave configs the waves)
             const bool is_stream = strncmp(rc.label, "stream", 6) == 0;
-            const bool used_cpu  = !is_stream || rs.cpu_experts > 0;
+            const bool used_cpu  = !is_stream || rs.cpu_experts > 0 || rs.inbatch_uploads > 0;
             const bool used_zc   = !(rc.route && strcmp(rc.route, "zero-copy") == 0) || rs.hits_zc > 0;
             const bool used_wave = strstr(rc.label, "waves") == nullptr || rs.wave_layers > 0;
+            const bool used_up   = strstr(rc.label, "prefill upload") == nullptr || rs.inbatch_uploads > 0;
             n_tests++;
-            n_failed += !(ok && used_cpu && used_zc && used_wave);
-            LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu, waves %llu)\n",
+            n_failed += !(ok && used_cpu && used_zc && used_wave && used_up);
+            LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu, waves %llu, in-graph uploads %llu)\n",
                     llm_arch_name(arch), rc.label,
                     !ok ? "\033[1;31mFAIL\033[0m (logits differ)" : !used_cpu ? "\033[1;31mFAIL\033[0m (CPU branch unused)" :
                     !used_zc ? "\033[1;31mFAIL\033[0m (zero-copy unused)" : !used_wave ? "\033[1;31mFAIL\033[0m (waves unused)" :
-                    "\033[1;32mOK\033[0m  ",
+                    !used_up ? "\033[1;31mFAIL\033[0m (prefill upload unused)" : "\033[1;32mOK\033[0m  ",
                     (unsigned long long) rs.cpu_experts, (unsigned long long) rs.cpu_loads, (unsigned long long) rs.hits_t0,
-                    (unsigned long long) rs.hits_zc, (unsigned long long) rs.promotions, (unsigned long long) rs.waves);
+                    (unsigned long long) rs.hits_zc, (unsigned long long) rs.promotions, (unsigned long long) rs.waves,
+                    (unsigned long long) rs.inbatch_uploads);
         }
 
         std::remove(path.c_str());
     }
     unsetenv("LLAMA_EXPERT_ROUTE");
+    unsetenv("LLAMA_EXPERT_PREFILL_ROUTE");
+    unsetenv("LLAMA_EXPERT_PREFILL_MIN_TOKENS");
 
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
 

@@ -104,6 +104,15 @@ llama_expert_route llama_expert_cost_model::decide(const std::string & dev, ggml
     return best;
 }
 
+llama_expert_route llama_expert_cost_model::decide_in_batch(const std::string & dev, ggml_type t, uint64_t nbytes,
+        uint32_t n_tokens, uint32_t n_used) const {
+    // one blocking copy per expert part, a few microseconds each on top of the transfer
+    constexpr double copy_overhead_s = 10e-6;
+    const double up  = cost_upload(dev, nbytes, 1.0) + copy_overhead_s;
+    const double cpu = cost_cpu(t, nbytes, n_tokens, n_used);
+    return up < cpu ? LLAMA_EXPERT_ROUTE_UPLOAD : LLAMA_EXPERT_ROUTE_CPU;
+}
+
 //
 // cache file
 //
