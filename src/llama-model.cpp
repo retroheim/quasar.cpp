@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-expert-residency.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1372,6 +1373,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    expert_residency.reset();
     for (auto * lora : loras) {
         delete lora;
     }
@@ -3429,6 +3431,9 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.expert_ram_size             =*/ 0,
+        /*.expert_blob_dir             =*/ nullptr,
+        /*.expert_blob_size            =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

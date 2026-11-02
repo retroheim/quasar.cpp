@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+class  llama_expert_residency;
 
 // available models
 enum llm_type {
@@ -901,6 +902,9 @@ struct llama_model {
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
+
+    // tiered expert residency for the routed experts [EXPERIMENTAL], nullptr when disabled
+    std::unique_ptr<llama_expert_residency> expert_residency;
 
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();

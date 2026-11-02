@@ -5,6 +5,7 @@
 
 #include "llama-chat.h"
 #include "llama-context.h"
+#include "llama-expert-residency.h"
 #include "llama-mmap.h"
 #include "llama-vocab.h"
 #include "llama-model-loader.h"
@@ -368,6 +369,23 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
 
         if (!model->load_tensors(ml)) {
             return {-2, nullptr};
+        }
+
+        if (params.expert_ram_size > 0 && !params.no_alloc) {
+            if (fname.empty()) {
+                LLAMA_LOG_WARN("%s: expert residency needs a model path, disabled\n", __func__);
+            } else {
+                llama_expert_residency_params rparams;
+                rparams.ram_size  = params.expert_ram_size;
+                rparams.blob_dir  = params.expert_blob_dir ? params.expert_blob_dir : "";
+                rparams.blob_size = params.expert_blob_size;
+
+                const std::vector<std::string> paths = splits.empty() ? std::vector<std::string>{ fname } : splits;
+                model->expert_residency = llama_expert_residency_init(paths, rparams);
+                if (!model->expert_residency) {
+                    LLAMA_LOG_WARN("%s: expert residency requested but the model has no routed experts\n", __func__);
+                }
+            }
         }
 
         return {0, model_ptr.release()};
