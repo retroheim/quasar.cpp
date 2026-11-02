@@ -173,11 +173,23 @@ struct llama_expert_runtime::impl {
 
         std::vector<uint8_t> seen; // fetch op scratch
 
+        // waves
+        uint64_t      t1_bytes     = 0;       // T1 bytes of one expert as the RAM tier accounts it
+        ggml_tensor * last_wave_mm = nullptr; // graph build: the last CPU wave matmul of the previous expert tensor
+
         bool dirty = false;
 
         bool on_device(int32_t e) const {
             return slot_of[e] >= 0 || pins[e].valid();
         }
+    };
+
+    // one wave of one expert tensor of a layer (userdata of a wave fetch op); stable address
+    struct wave_ctx {
+        layer_rt * L   = nullptr;
+        int32_t    bi  = 0; // part binding
+        int32_t    k   = 0; // wave
+        int32_t    cap = 1; // experts per wave
     };
 
     struct pending_upload {
@@ -257,6 +269,35 @@ struct llama_expert_runtime::impl {
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, int32_t>> bindings; // model expert tensor -> (layer, part binding)
 
     std::vector<llama_expert_ref> cpu_held; // stream mode: T1 refs of the CPU miss branch of the layer computing
+
+    uint64_t miss_room = 0; // stream mode: T1 bytes left for the experts of the CPU miss branch of one layer
+    std::map<int64_t, std::unique_ptr<wave_ctx>> wave_ctxs; // (layer, part, wave) -> ctx; graphs keep pointers to them
+
+    // experts per wave: what fits in the miss room, with slack for allocator fragmentation
+    int32_t wave_cap(const layer_rt & L) const {
+        if (L.t1_bytes == 0) {
+            return INT32_MAX;
+        }
+        return (int32_t) std::max<uint64_t>(1, std::min<uint64_t>(INT32_MAX, (miss_room - miss_room/10) / L.t1_bytes));
+    }
+
+    // the selected experts of a ubatch that the device branch does not compute, in first-seen order
+    static void collect_missing(layer_rt & L, const ggml_tensor * ids, std::vector<int32_t> & missing) {
+        missing.clear();
+        L.seen.assign(L.n_expert, 0);
+        for (int64_t t = 0; t < ids->ne[1]; ++t) {
+            for (int64_t k = 0; k < ids->ne[0]; ++k) {
+                const int32_t e = *(const int32_t *) ((const char *) ids->data + k*ids->nb[0] + t*ids->nb[1]);
+                if (e < 0 || e >= L.n_expert || L.seen[e]) {
+                    continue;
+                }
+                L.seen[e] = 1;
+                if (!L.on_device(e)) {
+                    missing.push_back(e);
+                }
+            }
+        }
+    }
 
     llama_expert_runtime_stats st;
 
@@ -620,20 +661,8 @@ struct llama_expert_runtime::impl {
         // every earlier CPU branch has finished (the CPU backend computes in graph order): its experts can go
         p.cpu_held.clear();
 
-        L.seen.assign(L.n_expert, 0);
         std::vector<int32_t> missing;
-        for (int64_t t = 0; t < ids->ne[1]; ++t) {
-            for (int64_t k = 0; k < ids->ne[0]; ++k) {
-                const int32_t e = *(const int32_t *) ((const char *) ids->data + k*ids->nb[0] + t*ids->nb[1]);
-                if (e < 0 || e >= L.n_expert || L.seen[e]) {
-                    continue;
-                }
-                L.seen[e] = 1;
-                if (!L.on_device(e)) {
-                    missing.push_back(e);
-                }
-            }
-        }
+        collect_missing(L, ids, missing);
         if (missing.empty()) {
             return;
         }
@@ -657,6 +686,58 @@ struct llama_expert_runtime::impl {
         }
         p.st.cpu_layers++;
         p.st.cpu_experts += missing.size();
+        p.cpu_held = std::move(refs);
+    }
+
+    // wave k of the CPU miss branch of one expert tensor: load the k-th group of the missing experts into T1 and point
+    // the table of this tensor at them; everything else stays NULL. src[1], if any, is the matmul that must be done
+    // before the previous group's experts can be released.
+    static void wave_fetch_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+        GGML_UNUSED(nth);
+        if (ith != 0) {
+            return;
+        }
+        const wave_ctx & wc = *(const wave_ctx *) userdata;
+        layer_rt &       L  = *wc.L;
+        impl &           p  = *L.owner;
+
+        int64_t * out = (int64_t *) dst->data;
+        memset(out, 0, ggml_nbytes(dst));
+
+        // the previous wave (of this or the previous expert tensor) has been computed: it is an input of this op
+        p.cpu_held.clear();
+
+        std::vector<int32_t> missing;
+        collect_missing(L, dst->src[0], missing);
+
+        const size_t beg = (size_t) wc.k*wc.cap;
+        if (beg >= missing.size()) {
+            return;
+        }
+        const size_t end = std::min(missing.size(), beg + wc.cap);
+
+        std::vector<llama_expert_ref> refs = p.mgr.request(L.il, missing.data() + beg, end - beg);
+        for (size_t i = 0; i < refs.size(); ++i) {
+            if (refs[i].valid() && !refs[i].ready()) {
+                p.st.cpu_loads++;
+            }
+        }
+        for (size_t i = 0; i < refs.size(); ++i) {
+            if (!refs[i].valid() || !refs[i].wait()) {
+                LLAMA_LOG_ERROR("%s: layer %d: expert %d could not be loaded into the T1 tier (wave %d of %d experts)\n",
+                        __func__, L.il, missing[beg + i], wc.k, wc.cap);
+                GGML_ABORT("expert residency: T1 too small for one expert wave");
+            }
+            out[missing[beg + i]] = p.addr_t1(refs[i], L.parts[wc.bi]);
+        }
+        p.st.waves++;
+        if (wc.bi == 0 && wc.k == 0) {
+            p.st.cpu_layers++;
+            p.st.cpu_experts += missing.size();
+            if (missing.size() > (size_t) wc.cap) {
+                p.st.wave_layers++;
+            }
+        }
         p.cpu_held = std::move(refs);
     }
 };
@@ -791,12 +872,13 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
     {
         uint64_t need      = 0;
         uint64_t layer_max = 0;
-        for (const auto & L : p.layers) {
+        for (auto & L : p.layers) {
             const llama_expert_layer * cl = cat.layer(L.il);
             uint64_t per_expert = 0;
             for (const auto & part : cl->parts) {
                 per_expert += llama_expert_io_align_up(part.expert_nbytes) + LLAMA_EXPERT_IO_ALIGN;
             }
+            L.t1_bytes = per_expert;
             need     += per_expert*L.n_expert;
             layer_max = std::max(layer_max, per_expert*L.n_expert);
         }
@@ -808,6 +890,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         const uint64_t spare   = budget > reserve ? budget - reserve : 0;
         p.staging_limit = std::min<uint64_t>(budget/8, spare/4);
         p.zc_budget     = spare > p.staging_limit ? spare - p.staging_limit : 0;
+        p.miss_room     = budget > p.staging_limit + p.zc_budget ? budget - p.staging_limit - p.zc_budget : 0;
 
         LLAMA_LOG_INFO("%s: %zu expert layers bound on %zu device(s), %.2f MiB of experts, T1 %.2f MiB -> %s mode\n",
                 __func__, p.layers.size(), p.devices.size(), need/1024.0/1024.0, budget/1024.0/1024.0,
@@ -1088,6 +1171,19 @@ bool llama_expert_runtime::bind(ggml_context * ctx, const ggml_tensor * w, llama
     if (L.ids_src == nullptr) {
         return false;
     }
+
+    // the experts one layer may select in this graph do not fit in T1 next to the zero-copy set: waves
+    {
+        const int64_t n_sel = std::min<int64_t>(L.n_expert, L.ids_src->ne[0]*L.ids_src->ne[1]);
+        const int32_t cap   = p.wave_cap(L);
+        const int64_t n_waves = (n_sel + cap - 1)/cap;
+        if (n_waves > 1) {
+            b.cpu_experts = pb.cpu_experts;
+            b.n_waves     = (int) n_waves;
+            return true;
+        }
+    }
+
     if (L.fetch == nullptr) {
         ggml_tensor * args[] = { L.ids_src };
         L.fetch = ggml_custom_4d(ctx, GGML_TYPE_I64, L.n_expert, (int64_t) L.parts.size(), 1, 1, args, 1,
@@ -1099,7 +1195,11 @@ bool llama_expert_runtime::bind(ggml_context * ctx, const ggml_tensor * w, llama
     return true;
 }
 
-ggml_tensor * llama_expert_runtime::observe_ids(ggml_context * ctx, int il, ggml_tensor * ids) {
+ggml_tensor * llama_expert_runtime::observe_ids(ggml_context * ctx, int il, ggml_tensor * ids,
+        ggml_tensor * weights, ggml_tensor * x, int gating_op) {
+    GGML_UNUSED(weights);
+    GGML_UNUSED(x);
+    GGML_UNUSED(gating_op);
     auto & p = *pimpl;
     if (il < 0 || il >= (int) p.layer_of_il.size() || p.layer_of_il[il] < 0) {
         return nullptr;
@@ -1109,6 +1209,7 @@ ggml_tensor * llama_expert_runtime::observe_ids(ggml_context * ctx, int il, ggml
     // a new graph: the CPU branch reads this selection
     L.ids_src = ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1 ? ids : nullptr;
     L.fetch   = nullptr;
+    L.last_wave_mm = nullptr;
 
     if (ids->type != GGML_TYPE_I32 || ids->ne[0] > L.ids_buf->ne[0] || ids->ne[1] > L.ids_buf->ne[1] ||
             ids->ne[2] != 1 || ids->ne[3] != 1) {
@@ -1120,6 +1221,40 @@ ggml_tensor * llama_expert_runtime::observe_ids(ggml_context * ctx, int il, ggml
     L.ids_node = ggml_cpy(ctx, ids, dst);
     L.ids_n    = ggml_nelements(ids);
     return L.ids_node;
+}
+
+ggml_tensor * llama_expert_runtime::cpu_wave_table(ggml_context * ctx, const ggml_tensor * w, int k, ggml_tensor * after) {
+    auto & p = *pimpl;
+    auto it = p.bindings.find(w);
+    GGML_ASSERT(it != p.bindings.end());
+    auto & L = p.layers[it->second.first];
+    GGML_ASSERT(L.ids_src != nullptr);
+
+    const int64_t key = ((int64_t) it->second.first << 40) | ((int64_t) it->second.second << 20) | k;
+    auto & slot = p.wave_ctxs[key];
+    if (!slot) {
+        slot = std::make_unique<impl::wave_ctx>();
+        slot->L   = &L;
+        slot->bi  = it->second.second;
+        slot->k   = k;
+        slot->cap = p.wave_cap(L);
+    }
+    impl::wave_ctx * wc = slot.get();
+
+    ggml_tensor * dep = after != nullptr ? after : L.last_wave_mm;
+    ggml_tensor * args[] = { L.ids_src, dep };
+    ggml_tensor * t = ggml_custom_4d(ctx, GGML_TYPE_I64, L.n_expert, 1, 1, 1, args, dep ? 2 : 1,
+            impl::wave_fetch_op, 1, wc);
+    ggml_format_name(t, "expert_wave.%d.%d.%d", L.il, wc->bi, k);
+    return t;
+}
+
+void llama_expert_runtime::cpu_wave_done(const ggml_tensor * w, ggml_tensor * last) {
+    auto & p = *pimpl;
+    auto it = p.bindings.find(w);
+    if (it != p.bindings.end()) {
+        p.layers[it->second.first].last_wave_mm = last;
+    }
 }
 
 void llama_expert_runtime::end_ubatch(ggml_backend_sched_t sched) {

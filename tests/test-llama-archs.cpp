@@ -1210,6 +1210,13 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             configs.push_back({ "stream small ub1",      ram_ub1,  true, 0,    1  });
             configs.push_back({ "stream small + T0 ub1", ram_ub1,  true, vram, 1  });
         }
+        {
+            // T1 holds about one expert: the selection of a ubatch never fits, the CPU branch runs in waves of one
+            // expert (the test models route every token to the same few experts, so it has to be this small)
+            const size_t ram_wave = expert_al_max + expert_al_max/5;
+            configs.push_back({ "stream waves ub16",      ram_wave, true, 0,    16 });
+            configs.push_back({ "stream waves + T0 ub32", ram_wave, true, vram, 32 });
+        }
         if (cat.layers.size() >= 2) {
             configs.push_back({ "stream big zc ub4",      ram_big, false, 0,    4, "zero-copy" });
             configs.push_back({ "stream big zc + T0 ub4", ram_big, true,  vram, 4, "zero-copy" });
@@ -1233,18 +1240,20 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
                 ok = got[i].size() == ref[i].size() &&
                      memcmp(got[i].data(), ref[i].data(), got[i].size()*sizeof(float)) == 0;
             }
-            // the stream configs must actually use the CPU miss branch
+            // the stream configs must actually use the CPU miss branch (and the wave configs the waves)
             const bool is_stream = strncmp(rc.label, "stream", 6) == 0;
             const bool used_cpu  = !is_stream || rs.cpu_experts > 0;
             const bool used_zc   = !(rc.route && strcmp(rc.route, "zero-copy") == 0) || rs.hits_zc > 0;
+            const bool used_wave = strstr(rc.label, "waves") == nullptr || rs.wave_layers > 0;
             n_tests++;
-            n_failed += !(ok && used_cpu && used_zc);
-            LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu)\n",
+            n_failed += !(ok && used_cpu && used_zc && used_wave);
+            LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu, waves %llu)\n",
                     llm_arch_name(arch), rc.label,
                     !ok ? "\033[1;31mFAIL\033[0m (logits differ)" : !used_cpu ? "\033[1;31mFAIL\033[0m (CPU branch unused)" :
-                    !used_zc ? "\033[1;31mFAIL\033[0m (zero-copy unused)" : "\033[1;32mOK\033[0m  ",
+                    !used_zc ? "\033[1;31mFAIL\033[0m (zero-copy unused)" : !used_wave ? "\033[1;31mFAIL\033[0m (waves unused)" :
+                    "\033[1;32mOK\033[0m  ",
                     (unsigned long long) rs.cpu_experts, (unsigned long long) rs.cpu_loads, (unsigned long long) rs.hits_t0,
-                    (unsigned long long) rs.hits_zc, (unsigned long long) rs.promotions);
+                    (unsigned long long) rs.hits_zc, (unsigned long long) rs.promotions, (unsigned long long) rs.waves);
         }
 
         std::remove(path.c_str());

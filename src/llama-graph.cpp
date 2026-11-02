@@ -1842,6 +1842,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * res     = nullptr;
     ggml_tensor * res_cpu = nullptr;
     llama_expert_binding rt;
+    auto set_prec = [&](ggml_tensor * mm) {
+        if (prec_policy) {
+            prec_policy->apply(mm);
+        }
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(mm, GGML_PREC_BF16);
+        }
+    };
     if (slots != nullptr) {
         res = ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
     } else if (expert_rt != nullptr && expert_rt->bind(ctx0, w, rt)) {
@@ -1853,22 +1861,24 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
             // non-zero in exactly one of the two branches
             res_cpu = ggml_mul_mat_id(ctx0, rt.cpu_experts, cur_mm, ids);
             ggml_mul_mat_id_set_expert_table(res_cpu, rt.cpu_table);
+            set_prec(res_cpu);
+        } else if (rt.n_waves > 1) {
+            // the missing experts do not fit in T1 at once: the CPU branch runs in waves of disjoint experts
+            ggml_tensor * prev = nullptr;
+            for (int k = 0; k < rt.n_waves; ++k) {
+                ggml_tensor * mm = ggml_mul_mat_id(ctx0, rt.cpu_experts, cur_mm, ids);
+                ggml_mul_mat_id_set_expert_table(mm, expert_rt->cpu_wave_table(ctx0, w, k, prev));
+                set_prec(mm);
+                res_cpu = res_cpu ? ggml_add(ctx0, res_cpu, mm) : mm;
+                prev = mm;
+            }
+            expert_rt->cpu_wave_done(w, prev);
         }
     } else {
         res = ggml_mul_mat_id(ctx0, w, cur_mm, ids);
     }
 
-    for (ggml_tensor * mm : { res, res_cpu }) {
-        if (mm == nullptr) {
-            continue;
-        }
-        if (prec_policy) {
-            prec_policy->apply(mm);
-        }
-        if (w->type == GGML_TYPE_NVFP4) {
-            ggml_prec_set_acc(mm, GGML_PREC_BF16);
-        }
-    }
+    set_prec(res);
     if (res_cpu != nullptr) {
         res = ggml_add(ctx0, res, res_cpu);
     }

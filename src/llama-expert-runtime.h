@@ -33,6 +33,22 @@ struct llama_context;
 //              and pipeline parallelism stays on. Which T1 experts the device reads zero-copy and which ones stay on
 //              the CPU path is decided per batch by the cost model (llama-expert-cost.h).
 //
+// Stream mode extras (P4):
+//   waves         - when the experts one layer may select in a ubatch do not fit in the T1 room left for misses, the
+//                   CPU branch of each matmul runs in W waves: wave k loads and computes only the k-th group of the
+//                   missing experts, the wave outputs sum (disjoint experts, so the sum is exact). Slow path: each wave
+//                   pins whole experts, so with W > 1 an expert is read once per matmul instead of once per ubatch.
+//   prefill route - in graphs of at least `prefill_min_tokens` tokens the fetch op may also upload busy missing
+//                   experts into scratch slots of the layer's T0 pool and point the device table at them (the device
+//                   branch of such a graph reads its table from the fetch op, so it waits for it); the cost model
+//                   picks upload or CPU per expert from its token count. Decode graphs keep the sync-free layout.
+//   prefetch      - router lookahead (the router of layer il+d applied to layer il's FFN input) plus a temporal
+//                   score per layer predicts the experts of the next layers; the fetch op of layer il starts T2/T3
+//                   -> T1 loads for them (probation segment of the SLRU, never pinned), cancels queued predictions the
+//                   real router did not pick, and keeps precision/recall/timely/late statistics. Off during prefill.
+//   eviction      - T0 heat and the T1 eviction score add the router weight to the selection count (recency decayed),
+//                   so low-weight one-off selections are evicted first.
+//
 // Layers on a device without table support (or a GPU that cannot read the T1 arena) are left unbound and use the
 // model's expert tensors as before.
 
@@ -65,6 +81,27 @@ struct llama_expert_runtime_stats {
     uint64_t route_upload    = 0;
 
     uint64_t id_readbacks    = 0; // device -> host copies of the ids (one per device and ubatch)
+
+    // waves (stream mode, T1 too small for the misses of one layer)
+    uint64_t wave_layers     = 0; // layer computes whose CPU branch ran in more than one wave
+    uint64_t waves           = 0; // waves run (every part)
+
+    // prefill route: busy missing experts uploaded into T0 scratch slots inside a graph
+    uint64_t inbatch_uploads      = 0;
+    uint64_t inbatch_upload_bytes = 0;
+
+    // misses skipped because their router weight was below LLAMA_EXPERT_SKIP_MISS_WEIGHT (approximation, off by default)
+    uint64_t skipped_misses  = 0;
+
+    // prefetch (llama-expert-prefetch.h)
+    uint64_t pf_predicted    = 0; // experts predicted for a layer (unique per layer step)
+    uint64_t pf_issued       = 0; // of which a T1 load was queued (not in T1 yet)
+    uint64_t pf_useful       = 0; // predicted and then selected
+    uint64_t pf_selected     = 0; // unique selections of the layers that had a prediction
+    uint64_t pf_cancelled    = 0; // queued prefetches dropped because the router did not pick them
+    uint64_t pf_timely       = 0; // CPU misses that were predicted and READY when fetched
+    uint64_t pf_late         = 0; // CPU misses that were predicted but still loading when fetched
+    double   pf_late_wait_us = 0; // total wait for the late ones
 };
 
 // the branches of one routed-expert matmul of a bound layer
@@ -73,6 +110,7 @@ struct llama_expert_binding {
     ggml_tensor * table       = nullptr; // device branch: pointer table
     ggml_tensor * cpu_experts = nullptr; // stream mode: CPU miss branch placeholder, nullptr otherwise
     ggml_tensor * cpu_table   = nullptr; // stream mode: CPU miss branch table (output of the layer's fetch op)
+    int           n_waves     = 1;       // stream mode: > 1 = build the CPU branch with cpu_wave_table(), cpu_table is nullptr
 };
 
 class llama_expert_runtime {
@@ -100,7 +138,18 @@ public:
 
     // record the expert ids of layer il: returns a node that copies ids [n_used, n_tokens] into the runtime's
     // persistent buffer (add it to the graph), or nullptr if the layer is not bound or the shape does not fit
-    ggml_tensor * observe_ids(ggml_context * ctx, int il, ggml_tensor * ids);
+    //   weights   - the router weights of the selection [1, n_used, n_tokens] (optional): heat, eviction score and the
+    //               low-weight miss skip
+    //   x         - the FFN input of the layer [n_embd, n_tokens] (optional): router lookahead of the next layers
+    //   gating_op - llama_expert_gating_func_type of the model, for the lookahead scores
+    ggml_tensor * observe_ids(ggml_context * ctx, int il, ggml_tensor * ids,
+            ggml_tensor * weights = nullptr, ggml_tensor * x = nullptr, int gating_op = 0);
+
+    // waves (llama_expert_binding::n_waves > 1): the CPU table of wave k of expert tensor w; `after` is the CPU matmul of
+    // the previous wave of w (nullptr for wave 0). The fetch of a wave runs after `after`, and after the last wave of the
+    // previous expert tensor of the layer (recorded with cpu_wave_done), so the waves never hold more than one group.
+    ggml_tensor * cpu_wave_table(ggml_context * ctx, const ggml_tensor * w, int k, ggml_tensor * after);
+    void          cpu_wave_done (const ggml_tensor * w, ggml_tensor * last);
 
     //
     // compute
