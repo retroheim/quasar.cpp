@@ -36,6 +36,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/quants.c
         ggml-cpu/quants.h
         ggml-cpu/iqk-quants.cpp
+        ggml-cpu/iqk-quants-avx2.cpp
         ggml-cpu/iqk-quants.h
         ggml-cpu/traits.cpp
         ggml-cpu/traits.h

@@ -1422,6 +1422,46 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 
+#if defined(GGML_IQK_AVX2)
+    // ik_llama.cpp tile kernels: decode each src0 super-block once and dot it with up to blck_1 columns
+    if (!params->use_ref && num_rows_per_vec_dot == 1 && iqk_mul_mat_supported(type, (int) MIN(ir1_end - ir1_start, blck_1))) {
+        const void * ys[16];
+        float      * ds[16];
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+                const int nrows = (int) (MIN(iir0 + blck_0, ir0_end) - iir0);
+                const char * cur_src0 = NULL;
+                int nc = 0;
+                for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
+                    const int64_t i13 = (ir1 / (ne12 * ne1));
+                    const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+                    const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
+
+                    const char * src0_row = (const char *) src0->data + (i12/r2)*nb02 + (i13/r3)*nb03;
+                    const char * src1_col = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                            ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                            : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                    float * dst_col = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+
+                    if (nc > 0 && src0_row != cur_src0) {
+                        iqk_mul_mat_tile(type, (int) ne00, cur_src0 + iir0*nb01, nb01, nrows, nc, ys, ds);
+                        nc = 0;
+                    }
+                    cur_src0 = src0_row;
+                    ys[nc] = src1_col;
+                    ds[nc] = dst_col + iir0;
+                    ++nc;
+                }
+                if (nc > 0) {
+                    iqk_mul_mat_tile(type, (int) ne00, cur_src0 + iir0*nb01, nb01, nrows, nc, ys, ds);
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     // attempt to reduce false-sharing (does not seem to make a difference)
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
@@ -1712,7 +1752,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    const bool use_iqk) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1721,6 +1762,37 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
+
+#if defined(GGML_IQK_AVX2)
+    // ik_llama.cpp tile kernels: the rows routed to this expert share src0_cur, so each expert row tile is
+    // decoded once and dotted with up to blck_1 token columns
+    if (use_iqk && iqk_mul_mat_supported(src0->type, (int) MIN(ir1_end - ir1_start, blck_1))) {
+        const void * ys[16];
+        float      * ds[16];
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+                const int nrows = (int) (MIN(iir0 + blck_0, ir0_end) - iir0);
+                int nc = 0;
+                for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
+                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+                    const int     id  = row_mapping.i1;
+                    const int64_t i11 = id % ne11;
+                    const int64_t i12 = row_mapping.i2;
+                    ys[nc] = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                        ? (i11      + i12*ne11)*row_size
+                        : (i11*nb11 + i12*nb12));
+                    ds[nc] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2)) + iir0;
+                    ++nc;
+                }
+                iqk_mul_mat_tile(src0->type, (int) ne00, src0_cur + iir0*nb01, nb01, nrows, nc, ys, ds);
+            }
+        }
+        return;
+    }
+#else
+    GGML_UNUSED(use_iqk);
+#endif
 
     float tmp[16];
 
@@ -2032,7 +2104,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata, !params->use_ref
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -2057,7 +2129,7 @@ static void ggml_compute_forward_mul_mat_id_impl(
                     dst, src0, src1, ids, expert,
                     0, ne01, row, row + 1,
                     (const char *) src0->data + expert * nb02,
-                    matrix_rows, row_size, src1_cont, wdata);
+                    matrix_rows, row_size, src1_cont, wdata, !params->use_ref);
             }
         }
         moe_cache.end(moe_cache_node);
