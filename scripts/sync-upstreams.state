@@ -1,0 +1,9 @@
+# quasar.cpp upstream sync state - last synced / last reviewed commit per source.
+# Updated by scripts/sync-upstreams.sh after a successful merge (merge sources)
+# or with `scripts/sync-upstreams.sh ack <name>` (watch-only sources).
+# format: name sha date
+prismml    5628c7338963b00a598f2a588fd09a79af6d70db 2026-11-02
+turboquant 643956891dfdf51aecdbd05ca508dd21e21e8195 2026-11-02
+ggml       d854d98bae598388ecea1ed84396587e5edc326d 2026-11-02
+ik_llama   35e0be560a755221b8789f667b8aab134a36bc0c 2026-11-02
+inferssd   6912c4fbdea2dbf9fcc4c08f72628c47f38b8159 2026-11-02
