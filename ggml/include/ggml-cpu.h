@@ -147,6 +147,18 @@ extern "C" {
     GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
     GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
 
+    // MoE expert matmul over per-expert weight pointers (ik_llama.cpp iqk_mul_mat_moe, AVX2 builds only).
+    // For every token t and slot k with expert e = ids[t*ids_stride + k] (e < 0 or as[e] == NULL: skipped) computes
+    //   dst[t*dst_stride_t + k*dst_stride_k + r] = dot(row r of expert e, activation row t),  r in [ir0, ir1)
+    // as[e]: first row of expert e (rows of nb1 bytes, type `type`); y: activations already in the type's vec_dot
+    // type (Q8_K / Q8_0), y_stride bytes per token; strides in bytes. Each expert row tile is decoded once per group
+    // of up to 16 tokens. Returns false when the type or the build has no such kernel (the caller falls back).
+    GGML_BACKEND_API bool ggml_cpu_iqk_mul_mat_moe(enum ggml_type type, int n, size_t nb1, int ir0, int ir1,
+            const void * const * as, int n_expert,
+            const int32_t * ids, int n_tokens, int top_k, size_t ids_stride,
+            const void * y, size_t y_stride,
+            float * dst, size_t dst_stride_t, size_t dst_stride_k);
+
 #ifdef __cplusplus
 }
 #endif

@@ -10,6 +10,7 @@
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
 #include "iqk-quants.h"
+#include "ggml-cpu.h"
 
 #include <cstdint>
 #include <cstring>
@@ -142,3 +143,20 @@ IQK_VEC_DOT(iq2_kl)
 #undef IQK_VEC_DOT_AVX2
 
 } // extern "C"
+
+extern "C" bool ggml_cpu_iqk_mul_mat_moe(enum ggml_type type, int n, size_t nb1, int ir0, int ir1,
+        const void * const * as, int n_expert,
+        const int32_t * ids, int n_tokens, int top_k, size_t ids_stride,
+        const void * y, size_t y_stride,
+        float * dst, size_t dst_stride_t, size_t dst_stride_k) {
+#if defined(GGML_IQK_AVX2)
+    return iqk_mul_mat_moe(type, n, nb1, ir0, ir1, as, n_expert, ids, n_tokens, top_k, ids_stride,
+            y, y_stride, dst, dst_stride_t, dst_stride_k);
+#else
+    GGML_UNUSED(type); GGML_UNUSED(n); GGML_UNUSED(nb1); GGML_UNUSED(ir0); GGML_UNUSED(ir1);
+    GGML_UNUSED(as); GGML_UNUSED(n_expert); GGML_UNUSED(ids); GGML_UNUSED(n_tokens); GGML_UNUSED(top_k);
+    GGML_UNUSED(ids_stride); GGML_UNUSED(y); GGML_UNUSED(y_stride); GGML_UNUSED(dst);
+    GGML_UNUSED(dst_stride_t); GGML_UNUSED(dst_stride_k);
+    return false;
+#endif
+}
