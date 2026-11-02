@@ -16130,6 +16130,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 ggml_type src0_type = op->src[0]->type;
                 ggml_type src1_type = op->src[1] != nullptr ? op->src[1]->type : src0_type;
 
+                // row-scaled types (ik_llama.cpp _KS/_KSS/_KL) store a scale in front of each row that the copy
+                // shaders do not account for
+                if (ggml_row_meta_size(src0_type) != 0 || ggml_row_meta_size(src1_type) != 0) {
+                    return false;
+                }
+
                 if (src0_type == GGML_TYPE_F32) {
                     switch (src1_type) {
                     case GGML_TYPE_F32:

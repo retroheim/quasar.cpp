@@ -1173,13 +1173,35 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             continue;
         }
 
-        const std::string path = dir + "/" + llm_arch_name(arch) + "-moe-residency.gguf";
+      // variant 1: the routed experts quantized to an ik_llama.cpp type (IQ4_KS where the row length allows), so the
+      // CPU miss branch runs the AVX2 iqk expert kernel (on AVX2 builds)
+      for (int variant = 0; variant < 2; ++variant) {
+        if (variant == 1 && arch != LLM_ARCH_DEEPSEEK41) {
+            continue;
+        }
+        const std::string arch_label = std::string(llm_arch_name(arch)) + (variant ? "/iq4_ks" : "");
+        const std::string path = dir + "/" + llm_arch_name(arch) + (variant ? "-moe-residency-iq4ks.gguf" : "-moe-residency.gguf");
         {
+            const std::string path_f = variant ? path + ".f.gguf" : path;
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
             // sparse routing (2 of 16 experts), so the tiers hold a real subset of the experts
             gguf_set_val_u32(gguf_ctx.get(), (std::string(llm_arch_name(arch)) + ".expert_count").c_str(), 16);
             auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
-            llama_model_save_to_file(model_and_ctx.first.get(), path.c_str());
+            llama_model_save_to_file(model_and_ctx.first.get(), path_f.c_str());
+            if (variant) {
+                const llama_model_tensor_override tt[] = { { "ffn_.*_exps", GGML_TYPE_IQ4_KS }, { nullptr, GGML_TYPE_COUNT } };
+                llama_model_quantize_params qp = llama_model_quantize_default_params();
+                qp.ftype        = LLAMA_FTYPE_MOSTLY_Q8_0;
+                qp.tt_overrides = tt;
+                const uint32_t rc = llama_model_quantize(path_f.c_str(), path.c_str(), &qp);
+                std::remove(path_f.c_str());
+                if (rc != 0) {
+                    LOG_ERR("%s: quantizing %s failed\n", __func__, path.c_str());
+                    n_tests++;
+                    n_failed++;
+                    continue;
+                }
+            }
         }
 
         // tier sizes from the expert catalog of the saved file
@@ -1255,7 +1277,7 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             configs.push_back({ "stream skip-weight (approx)", ram_tiny, true, 0, 4, nullptr, nullptr, nullptr, "0.5" });
         }
         if (configs.size() == 2) {
-            LOG_INF("%s: %s: the experts are too small to exercise the stream mode\n", __func__, llm_arch_name(arch));
+            LOG_INF("%s: %s: the experts are too small to exercise the stream mode\n", __func__, arch_label.c_str());
         }
 
         std::map<uint32_t, std::vector<std::vector<float>>> refs; // per ubatch size
@@ -1286,7 +1308,7 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             n_tests++;
             n_failed += !(ok && used_cpu && used_zc && used_wave && used_up && used_pf && used_skip);
             LOG("%-12s %-24s %s  (cpu experts %llu, loads %llu, T0 hits %llu, zero-copy hits %llu, promotions %llu, waves %llu, in-graph uploads %llu, predicted %llu, useful %llu)\n",
-                    llm_arch_name(arch), rc.label,
+                    arch_label.c_str(), rc.label,
                     !ok ? "\033[1;31mFAIL\033[0m (logits differ)" : !used_cpu ? "\033[1;31mFAIL\033[0m (CPU branch unused)" :
                     !used_zc ? "\033[1;31mFAIL\033[0m (zero-copy unused)" : !used_wave ? "\033[1;31mFAIL\033[0m (waves unused)" :
                     !used_up ? "\033[1;31mFAIL\033[0m (prefill upload unused)" :
@@ -1299,6 +1321,7 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
         }
 
         std::remove(path.c_str());
+      }
     }
     unsetenv("LLAMA_EXPERT_ROUTE");
     unsetenv("LLAMA_EXPERT_PREFILL_ROUTE");
