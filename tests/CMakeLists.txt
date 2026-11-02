@@ -464,4 +464,5 @@ endif()
 
 # tiered expert residency (host tiers)
 llama_build_and_test(test-expert-residency.cpp)
+llama_build_and_test(test-mul-mat-id-table.cpp LINK ggml)
 target_include_directories(test-expert-residency PRIVATE ${PROJECT_SOURCE_DIR}/src)

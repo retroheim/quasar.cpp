@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -7359,6 +7360,96 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID reading its experts through a per-expert pointer table (ggml_mul_mat_id_set_expert_table):
+// the experts live at shuffled positions in a pool of 2*n_mats slices, `as` is a placeholder view of the first n_mats
+// slices, so a backend that reads as->data + e*nb02 instead of the table gets the wrong expert (or one never written)
+struct test_mul_mat_id_table : public test_case {
+    const ggml_type type_a;
+    const ggml_type type_b;
+    const int n_mats;
+    const int n_used;
+    const bool b; // broadcast b matrix
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    ggml_tensor * pool  = nullptr;
+    ggml_tensor * table = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, b, m, n, k) + ",table=1";
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * k * n * n_used;
+    }
+
+    test_mul_mat_id_table(ggml_type type_a = GGML_TYPE_Q4_0, ggml_type type_b = GGML_TYPE_F32,
+            int n_mats = 16, int n_used = 4, bool b = false,
+            int64_t m = 128, int64_t n = 4, int64_t k = 256)
+        : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), b(b), m(m), n(n), k(k) {
+        GGML_ASSERT(n_used <= n_mats);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        pool = ggml_new_tensor_3d(ctx, type_a, k, m, 2*n_mats);
+        ggml_set_name(pool, "pool");
+
+        ggml_tensor * as = ggml_view_3d(ctx, pool, k, m, n_mats, pool->nb[1], pool->nb[2], 0);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
+
+        table = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_mats);
+        ggml_set_name(table, "expert_table");
+        ggml_mul_mat_id_set_expert_table(out, table);
+
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 && t->type != GGML_TYPE_I64) {
+                init_tensor_uniform(t);
+            }
+        }
+        init_mul_mat_id_ids(ctx, n_mats);
+
+        // expert e -> a distinct shuffled pool slice, half of them outside the range `as` covers
+        std::vector<int64_t> slices(2*n_mats);
+        std::iota(slices.begin(), slices.end(), 0);
+        std::default_random_engine rng(4321);
+        std::shuffle(slices.begin(), slices.end(), rng);
+
+        std::vector<int64_t> entries(n_mats);
+        for (int e = 0; e < n_mats; e++) {
+            entries[e] = (int64_t) ((uintptr_t) pool->data + slices[e]*pool->nb[2]);
+        }
+        ggml_backend_tensor_set(table, entries.data(), 0, n_mats*sizeof(int64_t));
+    }
+
+    void reinit_perf_iter(ggml_context * ctx) override {
+        init_mul_mat_id_ids(ctx, n_mats);
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -13935,6 +14026,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 2050, 10, true, 64, 33, 256));
     }
 #endif
+
+    // per-expert pointer table (tiered expert residency): small batches hit MMVQ, large ones MMQ / the sorted fallback
+    for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
+                         GGML_TYPE_PQ2_0, GGML_TYPE_TQ4_1S}) {
+        for (int n : {1, 4, 32, 128}) {
+            test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, true, 128, 32, 256));
+    }
 
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
