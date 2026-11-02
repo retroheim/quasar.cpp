@@ -1251,7 +1251,8 @@ static int test_expert_residency(const std::string & arch_filter, const size_t s
             configs.push_back({ "stream prefetch + T0 ub4", ram_tiny, true, vram, 4, nullptr, nullptr, "router+temporal" });
             configs.push_back({ "stream prefetch temporal ub1", ram_tiny, true, 0, 1, nullptr, nullptr, "temporal" });
             // low-weight misses left out: runs and skips, not bit-exact by design
-            configs.push_back({ "stream skip-weight (approx)", ram_tiny, true, 0, 4, nullptr, nullptr, nullptr, "0.6" });
+            // top-2 routing on the random test models gives weights close to 0.5, so 0.5 skips about half the misses
+            configs.push_back({ "stream skip-weight (approx)", ram_tiny, true, 0, 4, nullptr, nullptr, nullptr, "0.5" });
         }
         if (configs.size() == 2) {
             LOG_INF("%s: %s: the experts are too small to exercise the stream mode\n", __func__, llm_arch_name(arch));
