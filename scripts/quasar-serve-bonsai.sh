@@ -12,6 +12,10 @@
 #   PORT         listen port                     (default: 8091 for 9b, 8092 for 27b)
 #   NP           parallel slots                  (default: 4 for 9b, 2 for 27b)
 #   CTX          total context, shared by slots  (default: 65536 for 9b, 32768 for 27b)
+#   REASONING    on / off: hidden thinking before the answer (default: off for 9b, on for 27b).
+#                With it on, short codegen requests can spend their whole max_tokens on
+#                reasoning and return empty content; clients can still override per request
+#                with chat_template_kwargs.enable_thinking.
 #
 # "both" runs the two servers side by side on one GPU (9B: 4 slots / 32k context, 27B: 2 slots /
 # 32k context; ~12.2 GiB VRAM together, override with CTX9 / CTX27); Ctrl-C stops both.
@@ -53,6 +57,7 @@ case "$variant" in
         # built-in MTP head + ngram-mod drafting, 2 tokens per step;
         # drafting turns itself off while more than 2 slots are generating
         spec=(--spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-max-slots 2)
+        reasoning="${REASONING:-off}"
         ;;
     27b)
         model="$dir/Ternary-Bonsai-2-27B-PTQ1_0.gguf"
@@ -60,6 +65,7 @@ case "$variant" in
         # no MTP head in this GGUF; 2B/4B/9B draft models and ngram-mod all measured slower on
         # Vulkan (each draft token costs 20-45% of a 27B step), so plain decoding
         spec=()
+        reasoning="${REASONING:-on}"
         ;;
     *)
         echo "unknown variant '$variant' (use 9b, 27b or both)" >&2
@@ -73,4 +79,4 @@ if [[ ! -f "$model" ]]; then
 fi
 
 exec "$bin/llama-server" -m "$model" --host 127.0.0.1 --port "$port" -ngl 99 -fa on \
-    -c "$ctx" -np "$np" --kv-unified --jinja "${spec[@]}" "$@"
+    -c "$ctx" -np "$np" --kv-unified --jinja --reasoning "$reasoning" "${spec[@]}" "$@"
