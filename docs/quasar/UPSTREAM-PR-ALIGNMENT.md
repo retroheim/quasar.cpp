@@ -153,7 +153,8 @@ Ordered by how much future conflict they remove.
 
 ## Integration recipe
 
-Branch: `quasar-pr/integration`, recreated from `prism` on each sync.
+Branch: `quasar-pr/integration`, recreated from `main` on each sync (it was `prism` until
+2026-11-03, when `main` became the integration line). Steps 1 and 4 below are historical: done once.
 
 1. Remove TheTom's dead MoE-cache registry (refactor 3), on `prism` itself. Verify the gate.
 2. Cherry-pick the PRs' own commits, not their heads. A PR head drags in whatever upstream it was

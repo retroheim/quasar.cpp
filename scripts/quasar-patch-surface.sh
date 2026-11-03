@@ -4,7 +4,7 @@
 # change comes from.
 #
 # Usage:
-#   scripts/quasar-patch-surface.sh [ref] [--branch <b>]...   (default ref: prism)
+#   scripts/quasar-patch-surface.sh [ref] [--branch <b>]...   (default ref: main)
 #
 # Output is a markdown table, used to regenerate the appendix of
 # docs/quasar/PATCH-SURFACE.md. Extra --branch arguments add a section listing the
@@ -23,7 +23,7 @@ cd "$REPO_ROOT"
 PRISMML="${QUASAR_PRISMML_REF:-prismml/prism}"
 TURBO="${QUASAR_TURBO_REF:-turboquant/feature/turboquant-kv-cache}"
 
-ref="prism"
+ref="main"
 branches=()
 while [ $# -gt 0 ]; do
     case "$1" in
