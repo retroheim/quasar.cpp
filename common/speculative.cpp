@@ -4267,6 +4267,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
+    // a separate draft model gets no expert residency of its own: the tiers (pinned T1, blob cache) are sized for the
+    // target model, a MoE draft inheriting them would pin a second full-size T1
+    result.expert_ram_size  = 0;
+    result.expert_blob_dir.clear();
+    result.expert_blob_size = 0;
+    result.expert_vram_size = 0;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
