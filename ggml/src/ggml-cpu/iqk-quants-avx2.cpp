@@ -18,6 +18,7 @@
 
 #include <immintrin.h>
 
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -673,6 +674,14 @@ bool vec_dot_1(enum ggml_type type, int n, float * s, const void * vx, const voi
 extern "C" {
 
 bool iqk_mul_mat_supported(enum ggml_type type, int ncols) {
+    // GGML_CPU_IQK=0 turns the tile kernels off (A/B against the upstream vec_dot paths)
+    static const bool disabled = [] {
+        const char * env = getenv("GGML_CPU_IQK");
+        return env != nullptr && env[0] == '0';
+    }();
+    if (disabled) {
+        return false;
+    }
     const tile_entry t = get_tile(type);
     return t.fn != nullptr && ncols >= t.min_cols;
 }
