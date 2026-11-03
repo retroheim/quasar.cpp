@@ -306,6 +306,8 @@ struct vk_command_buffer {
 };
 
 struct vk_queue;
+struct vk_graph_capture_log;
+struct vk_replay_state;
 
 struct vk_command_pool {
     void init(vk_device& device, vk_queue *q_);
@@ -317,6 +319,10 @@ struct vk_command_pool {
     std::deque<vk_command_buffer> cmd_buffers;
 
     vk_queue *q;
+
+    // set while this pool records a graph for replay (see ggml-vulkan-replay.h):
+    // buffers are begun without ONE_TIME_SUBMIT and every submit is logged
+    vk_graph_capture_log * capture = nullptr;
 
     size_t buffers_in_use() const {
         return std::count_if(cmd_buffers.begin(), cmd_buffers.end(),
@@ -1287,6 +1293,9 @@ struct ggml_backend_vk_context {
 
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
+
+    // command-buffer replay of repeated graphs (ggml-vulkan-replay.cpp)
+    vk_replay_state * replay = nullptr;
 
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed

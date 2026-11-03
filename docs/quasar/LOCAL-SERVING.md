@@ -162,6 +162,37 @@ curl -s http://127.0.0.1:8091/v1/chat/completions -H 'Content-Type: application/
 }'
 ```
 
+## Where the per-token time goes (Vulkan, RX 9070 XT)
+
+Measured with `GGML_VK_HOST_PROFILE=1` (host record+submit vs. sync wait, plus the GPU span from the
+first to the last command of each decode graph), tg256, `-fa 1`:
+
+| model | tok/s | host record+submit | GPU span | wall/token |
+|---|---|---|---|---|
+| 27B PTQ1_0 | 52.4 | 4.2 ms | 18.2 ms | 19.1 ms |
+| 9B PQ2_0-MTP | 115.6 | 1.8 ms | 8.1 ms | 8.6 ms |
+| 4B PTQ1_0 | 189.4 | 1.6 ms | 4.8 ms | 5.3 ms |
+| 2B PTQ1_0 | 300.5 | 1.1 ms | 2.8 ms | 3.3 ms |
+
+Recording overlaps GPU execution (submits are batched), so the GPU span is ~95% of wall time for
+every model: decode is GPU-bound. The large fixed cost per forward pass that makes 2B/4B draft
+models lose against the 27B is GPU-side (≈1,500 small dispatches and barriers per token), not host
+recording.
+
+**Command-buffer replay** (`GGML_VK_GRAPH_REPLAY=1`, opt-in, `ggml/src/ggml-vulkan/ggml-vulkan-replay.cpp`)
+records a repeated graph once into persistent command buffers with their own descriptor sets and
+re-submits them while every node and source keeps its op, params, shapes, strides and buffer
+addresses. It cuts host CPU per decode token about 5x (27B: 4.2 → 0.85 ms) with identical output
+(KLD vs stock 0, temp-0 text identical, spec-decoding acceptance unchanged), but tokens/s does not
+move (27B 51.4 → 51.7, 2B 300 → 308, 4B 189 → 185, 9B 115.6 → 115.4). Turn it on when the CPU is
+needed for something else (MoE CPU miss path, other services); `GGML_VK_REPLAY_STATS=1` logs
+replay/capture counts at exit. Small drafts still lose for the 27B: the 2B costs ~17% of a 27B step
+either way.
+
+What is left for decode on this card is GPU-side dispatch count: a fused rms_norm+mul+sign+FWHT
+kernel (129 rms_norm and 193 FWHT dispatches per 27B token) and a Vulkan rows path for the GDN
+state (removes a 0.7 ms state gather when `n_rs_seq > 0`) are each worth roughly 3%.
+
 ## Reproducing
 
 ```bash
