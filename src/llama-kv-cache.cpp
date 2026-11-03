@@ -109,8 +109,8 @@ TURBO_IQ_IMPORT void turbo_innerq_mark_tensor_updated(void);
 
 ggml_type llama_kv_cache_resolve_stream_type_k(
         const llama_model & model, const llama_hparams & hparams,
-        ggml_type type_k, ggml_type type_v) {
-    const bool k_is_turbo = (ggml_is_turbo_type(type_k));
+        ggml_type type_k, ggml_type type_v, const llama_kv_policy & policy) {
+    const bool k_is_turbo = ggml_is_turbo_type(type_k);
     if (!k_is_turbo || hparams.is_mla()) {
         return type_k;
     }
@@ -118,21 +118,17 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
     const uint32_t n_head_kv = hparams.n_head_kv(0);
     const uint32_t gqa_ratio = (n_head_kv > 0) ? n_head / n_head_kv : 1;
 
-    const char * env = getenv("TURBO_AUTO_ASYMMETRIC");
-    const bool disabled = (env && env[0] == '0');
-
     const bool is_mla = hparams.is_mla() || model.arch == LLM_ARCH_DEEPSEEK4;
 
-    if (!disabled && !is_mla && gqa_ratio >= 6 && type_k == type_v) {
+    if (policy.auto_asym && !is_mla && gqa_ratio >= 6 && type_k == type_v) {
         return GGML_TYPE_Q8_0;
     }
     return type_k;
 }
 
-int llama_kv_cache_turbo_layer_adaptive_mode(ggml_type type_v, uint32_t n_layer) {
-    const char * env = getenv("TURBO_LAYER_ADAPTIVE");
-    if (env) {
-        return atoi(env);
+int llama_kv_cache_turbo_layer_adaptive_mode(ggml_type type_v, uint32_t n_layer, const llama_kv_policy & policy) {
+    if (policy.layer_adaptive_explicit()) {
+        return policy.layer_adaptive;
     }
     if (type_v == GGML_TYPE_TURBO2_0 && n_layer >= 8) {
         return 7;
@@ -230,7 +226,7 @@ llama_kv_cache::llama_kv_cache(
     // MLA models (DeepSeek-V4) have no separate V cache (V = view of K),
     // so K and V types must be identical — skip auto-asymmetric for MLA.
     {
-        const ggml_type resolved_type_k = llama_kv_cache_resolve_stream_type_k(model, hparams, type_k, type_v);
+        const ggml_type resolved_type_k = llama_kv_cache_resolve_stream_type_k(model, hparams, type_k, type_v, policy);
         if (resolved_type_k != type_k) {
             const uint32_t n_head    = hparams.n_head(0);
             const uint32_t n_head_kv = hparams.n_head_kv(0);
@@ -282,11 +278,11 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                // +3 for turbo rotation matrices (turbo_rotation + turbo_rotation_inv + turbo_innerq_scale_inv)
+                // +4 for the TurboQuant WHT constants (H64, H128, signs, InnerQ scale_inv)
                 // Size this for the actual layer loop below. Some models expose extra
                 // KV-bearing layers through n_layer_all, and under-reserving tensor
                 // metadata corrupts later KV/checkpoint operations.
-                /*.mem_size   =*/ size_t((3u*(1 + n_stream)*n_layer + 3)*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((3u*(1 + n_stream)*n_layer + 4)*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -347,14 +343,14 @@ llama_kv_cache::llama_kv_cache(
     // a process that constructs caches for more than one type_v in turn (e.g.
     // llama-bench sweeping --cache-type-v) must not have the first
     // construction's mode silently pin the strategy for every later one.
-    const int kv_adaptive_mode = llama_kv_cache_turbo_layer_adaptive_mode(type_v, hparams.n_layer());
+    const int kv_adaptive_mode = llama_kv_cache_turbo_layer_adaptive_mode(type_v, hparams.n_layer(), policy);
     if (kv_adaptive_mode != 0 && kv_stream_stage_bytes != 0 && !hparams.no_alloc) {
         throw std::runtime_error("block KV streaming (--kv-stream-arena-mib) requires uniform KV types across all layers; TURBO_LAYER_ADAPTIVE is not supported");
     }
 
     if (kv_adaptive_mode > 0) {
-        if (getenv("TURBO_LAYER_ADAPTIVE")) {
-            LLAMA_LOG_INFO("llama_kv_cache: layer-adaptive mode %d enabled (env)\n", kv_adaptive_mode);
+        if (policy.layer_adaptive_explicit()) {
+            LLAMA_LOG_INFO("llama_kv_cache: layer-adaptive mode %d enabled\n", kv_adaptive_mode);
         } else {
             LLAMA_LOG_INFO("llama_kv_cache: Boundary V auto-enabled for turbo2-V (opt-out: TURBO_LAYER_ADAPTIVE=0)\n");
         }
@@ -663,10 +659,11 @@ llama_kv_cache::llama_kv_cache(
 
         layers.push_back({ il, k, v, k_stream, v_stream });
 
-        // TurboQuant: create rotation matrix tensors (once, shared across layers)
-        if (turbo_rotation == nullptr &&
-            (ggml_is_turbo_type(type_k))) {
-            // The KV-stream buffer is host-backed: WHT ops reading these tensors from it get
+        // TurboQuant: WHT rotation constants (once, shared across layers). The rotation
+        // s2 * (H/sqrt(g)) * s1 is built in the graph from these with upstream's Hadamard
+        // mul_mat hint, so every backend's FWHT path (and PrismML's signed-FWHT fusions) runs it.
+        if (turbo_wht_signs == nullptr && (ggml_is_turbo_type(layer_type_k) || ggml_is_turbo_type(layer_type_v))) {
+            // The KV-stream buffer is host-backed: ops reading these tensors from it get
             // scheduled on the CPU, round-tripping Q and the FA output over PCIe every layer.
             ggml_context * turbo_ctx = ctx;
             if (kv_stream_buft != nullptr && buft == kv_stream_buft) {
@@ -675,10 +672,12 @@ llama_kv_cache::llama_kv_cache(
                     throw std::runtime_error("failed to create ggml context for turbo rotation tensors");
                 }
             }
-            turbo_rotation = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 128);
-            ggml_format_name(turbo_rotation, "turbo_rotation");  // R^T
-            turbo_rotation_inv = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 128);
-            ggml_format_name(turbo_rotation_inv, "turbo_rotation_inv");  // R
+            turbo_wht_h64 = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 64, 64);
+            ggml_format_name(turbo_wht_h64, "turbo_wht_h64");
+            turbo_wht_h128 = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 128);
+            ggml_format_name(turbo_wht_h128, "turbo_wht_h128");
+            turbo_wht_signs = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 2);  // row 0: s1, row 1: s2
+            ggml_format_name(turbo_wht_signs, "turbo_wht_signs");
 
             // InnerQ: per-channel scale_inv tensor (128 floats, initialized to all 1.0)
             turbo_innerq_scale_inv = ggml_new_tensor_1d(turbo_ctx, GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
@@ -729,26 +728,10 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_clear(buf, 0);
 
-        // Fill turbo rotation matrices AFTER buffer clear (clear zeroes everything)
-        if (turbo_rotation != nullptr && turbo_rotation->buffer != nullptr && !model.hparams.no_alloc) {
-            #include "turbo-rotation-data.h"
-            // ggml is column-major; C arrays are row-major. Storing a row-major matrix
-            // into ggml implicitly transposes it. ggml_mul_mat(A, x) computes A^T @ x.
-            // To get R @ q: store R^T → ggml sees (R^T)^T_col = R → mul_mat gives R @ q. Wait no —
-            // store R so ggml col-major reads it as R^T, then mul_mat gives (R^T)^T = R. ✓
-            // Store R for Q forward rotation, R^T for V inverse rotation
-            // ggml_mul_mat(A,x) computes A@x for row-major stored A (verified by test)
-            ggml_backend_tensor_set(turbo_rotation, TURBO_ROTATION_R, 0, 128 * 128 * sizeof(float));
-            ggml_backend_tensor_set(turbo_rotation_inv, TURBO_ROTATION_RT, 0, 128 * 128 * sizeof(float));
-
-            // Initialize InnerQ scale_inv to all 1.0 (identity scaling)
-            if (turbo_innerq_scale_inv != nullptr && turbo_innerq_scale_inv->buffer != nullptr) {
-                float ones[INNERQ_MAX_CHANNELS];
-                for (int i = 0; i < INNERQ_MAX_CHANNELS; i++) ones[i] = 1.0f;
-                ggml_backend_tensor_set(turbo_innerq_scale_inv, ones, 0, INNERQ_MAX_CHANNELS * sizeof(float));
-            }
-
-            LLAMA_LOG_INFO("%s: TurboQuant rotation matrices initialized (128x128)\n", __func__);
+        // Fill the TurboQuant WHT constants AFTER buffer clear (clear zeroes everything)
+        if (turbo_wht_signs != nullptr && turbo_wht_signs->buffer == buf && !model.hparams.no_alloc) {
+            init_turbo_wht();
+            LLAMA_LOG_INFO("%s: TurboQuant WHT constants initialized (H64, H128, signs)\n", __func__);
         }
         ctxs_bufs.emplace_back(std::move(ctx), buf);
     }
@@ -777,28 +760,20 @@ llama_kv_cache::llama_kv_cache(
         // skipped per side for TurboQuant types, which already apply their own WHT rotation.
         // The optimal rotation is model-and-quant specific (TheTom/turboquant_plus#88: gemma-4 31B q8 V-only
         // -43% PPL, gemma-4 E2B +6.7%, phi-4 V-rotation crashes, Qwen/Mistral within noise), so each side can be
-        // forced with LLAMA_ATTN_ROT_K_OVERRIDE / LLAMA_ATTN_ROT_V_OVERRIDE (=1 on, =0 off).
+        // forced with --kv-rot-k / --kv-rot-v (env LLAMA_ATTN_ROT_K_OVERRIDE / LLAMA_ATTN_ROT_V_OVERRIDE, =1 on, =0 off).
         // LLAMA_ATTN_ROT_DISABLE=1 (or llama_model_set_attn_rot) is a hard lock-out for both sides and the overrides.
-        const char * env_rot_disable = getenv("LLAMA_ATTN_ROT_DISABLE");
-
-        const bool attn_rot_disable = !model.attn_rot || (env_rot_disable != nullptr && atoi(env_rot_disable) != 0);
+        const bool attn_rot_disable = !model.attn_rot || policy.rot_disable;
         if (attn_rot_disable) {
             LLAMA_LOG_WARN("%s: attention rotation force disabled (%s)\n", __func__,
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
-        const char * env_rot_k_ov = getenv("LLAMA_ATTN_ROT_K_OVERRIDE");
-        const char * env_rot_v_ov = getenv("LLAMA_ATTN_ROT_V_OVERRIDE");
-
-        auto is_turbo_type = [](ggml_type t) {
-            return ggml_is_turbo_type(t);
-        };
-        const bool rot_k_default = !is_turbo_type(type_k);
-        const bool rot_v_default = !is_turbo_type(type_v);
+        const bool rot_k_default = !ggml_is_turbo_type(type_k);
+        const bool rot_v_default = !ggml_is_turbo_type(type_v);
 
         bool attn_rot_k =
             !attn_rot_disable &&
-            (env_rot_k_ov != nullptr ? atoi(env_rot_k_ov) != 0 : rot_k_default) &&
+            (policy.rot_k >= 0 ? policy.rot_k != 0 : rot_k_default) &&
             n_embd_head_k_all > 0 &&
             ggml_is_quantized(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
@@ -814,17 +789,16 @@ llama_kv_cache::llama_kv_cache(
 
         const bool attn_rot_v =
             !attn_rot_disable &&
-            (env_rot_v_ov != nullptr ? atoi(env_rot_v_ov) != 0 : rot_v_default) &&
+            (policy.rot_v >= 0 ? policy.rot_v != 0 : rot_v_default) &&
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;
 
         if (attn_rot_k) {
-            // default: upstream's largest power-of-2 rotation dividing head_dim. LLAMA_ATTN_ROT_K_NROT=<n> forces
-            // that size (TurboQuant experiment: 64 mirrors V); 0 keeps the upstream default.
+            // default: upstream's largest power-of-2 rotation dividing head_dim. --kv-rot-k-nrot <n>
+            // (env LLAMA_ATTN_ROT_K_NROT) forces that size (TurboQuant experiment: 64 mirrors V); 0 keeps the default.
             // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
-            const char * env_k_nrot = getenv("LLAMA_ATTN_ROT_K_NROT");
-            const int k_nrot = env_k_nrot ? atoi(env_k_nrot) : 0;
+            const int k_nrot = policy.rot_k_nrot;
 
             n_rot_k = 64;
             if (k_nrot == 0) {
@@ -911,20 +885,49 @@ void llama_kv_cache::clear(bool data) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
 
-        // Re-initialize turbo rotation matrices after buffer clear (clear zeroes everything)
-        if (turbo_rotation != nullptr && turbo_rotation->buffer != nullptr && !model.hparams.no_alloc) {
-            #include "turbo-rotation-data.h"
-            ggml_backend_tensor_set(turbo_rotation, TURBO_ROTATION_R, 0, 128 * 128 * sizeof(float));
-            ggml_backend_tensor_set(turbo_rotation_inv, TURBO_ROTATION_RT, 0, 128 * 128 * sizeof(float));
-
-            // Re-initialize InnerQ scale_inv to all 1.0
-            if (turbo_innerq_scale_inv != nullptr && turbo_innerq_scale_inv->buffer != nullptr) {
-                float ones[INNERQ_MAX_CHANNELS];
-                for (int i = 0; i < INNERQ_MAX_CHANNELS; i++) ones[i] = 1.0f;
-                ggml_backend_tensor_set(turbo_innerq_scale_inv, ones, 0, INNERQ_MAX_CHANNELS * sizeof(float));
-            }
+        // Re-initialize the TurboQuant WHT constants after buffer clear (clear zeroes everything)
+        if (turbo_wht_signs != nullptr && turbo_wht_signs->buffer != nullptr && !model.hparams.no_alloc) {
+            init_turbo_wht();
         }
     }
+}
+
+void llama_kv_cache::init_turbo_wht() {
+    for (ggml_tensor * h : { turbo_wht_h64, turbo_wht_h128 }) {
+        const int64_t n = h->ne[0];
+        std::vector<float> data(n*n);
+
+        ggml_init_params params = {
+            /* .mem_size   = */ 1*ggml_tensor_overhead(),
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        ggml_context_ptr tmp_ctx { ggml_init(params) };
+        ggml_tensor * tmp = ggml_new_tensor_2d(tmp_ctx.get(), GGML_TYPE_F32, n, n);
+        tmp->data = data.data();
+        ggml_gen_hadamard(tmp);
+
+        ggml_backend_tensor_set(h, data.data(), 0, ggml_nbytes(h));
+    }
+
+    ggml_backend_tensor_set(turbo_wht_signs, ggml_turbo_wht_signs(0), 0,                 128*sizeof(float));
+    ggml_backend_tensor_set(turbo_wht_signs, ggml_turbo_wht_signs(1), 128*sizeof(float), 128*sizeof(float));
+
+    // InnerQ scale_inv starts as identity; the CUDA calibration overwrites it once finalized
+    if (turbo_innerq_scale_inv != nullptr && turbo_innerq_scale_inv->buffer != nullptr) {
+        float ones[INNERQ_MAX_CHANNELS];
+        for (int i = 0; i < INNERQ_MAX_CHANNELS; i++) ones[i] = 1.0f;
+        ggml_backend_tensor_set(turbo_innerq_scale_inv, ones, 0, INNERQ_MAX_CHANNELS * sizeof(float));
+    }
+}
+
+llm_turbo_wht llama_kv_cache::get_turbo_wht() const {
+    llm_turbo_wht res;
+    res.h64    = turbo_wht_h64;
+    res.h128   = turbo_wht_h128;
+    res.signs  = turbo_wht_signs;
+    res.innerq = policy.innerq ? turbo_innerq_scale_inv : nullptr;
+    return res;
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -3968,20 +3971,8 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
 }
 
-ggml_tensor * llama_kv_cache_context::get_turbo_rotation() const {
-    return kv->get_turbo_rotation();
-}
-
-ggml_tensor * llama_kv_cache_context::get_turbo_rotation_inv() const {
-    return kv->get_turbo_rotation_inv();
-}
-
-ggml_tensor * llama_kv_cache_context::get_turbo_rot_forward() const {
-    return kv->get_turbo_rotation();
-}
-
-ggml_tensor * llama_kv_cache_context::get_turbo_rot_inverse() const {
-    return kv->get_turbo_rotation_inv();
+llm_turbo_wht llama_kv_cache_context::get_turbo_wht() const {
+    return kv->get_turbo_wht();
 }
 
 ggml_tensor * llama_kv_cache_context::get_turbo_innerq_scale_inv() const {

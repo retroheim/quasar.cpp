@@ -293,18 +293,6 @@ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
     return static_cast<const llama_kv_cache_context *>(ctx_attn.get());
 }
 
-ggml_tensor * llama_memory_hybrid_context::get_turbo_rot_forward() const {
-    return ctx_attn ? ctx_attn->get_turbo_rot_forward() : nullptr;
-}
-
-ggml_tensor * llama_memory_hybrid_context::get_turbo_rot_inverse() const {
-    return ctx_attn ? ctx_attn->get_turbo_rot_inverse() : nullptr;
-}
-
-ggml_tensor * llama_memory_hybrid_context::get_turbo_innerq_scale_inv() const {
-    return ctx_attn ? ctx_attn->get_turbo_innerq_scale_inv() : nullptr;
-}
-
 bool llama_memory_hybrid_context::has_kv_stream_targets() const {
     return ctx_attn ? ctx_attn->has_kv_stream_targets() : false;
 }

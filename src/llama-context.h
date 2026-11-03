@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "llama-ext.h"
 #include "llama-cparams.h"
+#include "llama-kv-policy.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -336,6 +337,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    llama_kv_policy kv_policy;  // TurboQuant / attention-rotation policy, resolved once
 
     struct kv_stream_phase_arena_owner {
         struct layout {

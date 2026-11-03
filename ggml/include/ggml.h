@@ -819,6 +819,8 @@ extern "C" {
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
     // TurboQuant KV cache types (TURBO2_0 .. TURBO6_0): runtime-only, WHT-rotated
     GGML_API bool    ggml_is_turbo_type(enum ggml_type type);
+    // TurboQuant WHT sign vectors (128 entries; which = 0: s1, 1: s2)
+    GGML_API const float * ggml_turbo_wht_signs(int which);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);

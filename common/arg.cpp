@@ -2469,6 +2469,50 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_STREAM_ARENA_MIB"));
     add_opt(common_arg(
+        {"--kv-layer-adaptive"}, "N",
+        "layer-adaptive KV precision mode for TurboQuant caches (0 = off; default: env TURBO_LAYER_ADAPTIVE, else mode 7 for turbo2 V on >= 8 layers)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-layer-adaptive must be >= 0");
+            }
+            params.kv_layer_adaptive = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--kv-auto-asym"}, "on|off",
+        "store a turbo K cache as q8_0 on high-GQA models (default: on; env TURBO_AUTO_ASYMMETRIC=0 turns it off)",
+        [](common_params & params, const std::string & value) {
+            params.kv_auto_asym = common_arg_utils::is_truthy(value) ? 1 : common_arg_utils::is_falsey(value) ? 0 :
+                throw std::invalid_argument("--kv-auto-asym expects on or off");
+        }
+    ));
+    add_opt(common_arg(
+        {"--kv-rot-k"}, "on|off|auto",
+        "attention rotation of the K cache (default: auto = on for quantized non-turbo K; env LLAMA_ATTN_ROT_K_OVERRIDE)",
+        [](common_params & params, const std::string & value) {
+            params.kv_rot_k = value == "auto" ? -1 : common_arg_utils::is_truthy(value) ? 1 : common_arg_utils::is_falsey(value) ? 0 :
+                throw std::invalid_argument("--kv-rot-k expects on, off or auto");
+        }
+    ));
+    add_opt(common_arg(
+        {"--kv-rot-v"}, "on|off|auto",
+        "attention rotation of the V cache (default: auto = on for quantized non-turbo V; env LLAMA_ATTN_ROT_V_OVERRIDE)",
+        [](common_params & params, const std::string & value) {
+            params.kv_rot_v = value == "auto" ? -1 : common_arg_utils::is_truthy(value) ? 1 : common_arg_utils::is_falsey(value) ? 0 :
+                throw std::invalid_argument("--kv-rot-v expects on, off or auto");
+        }
+    ));
+    add_opt(common_arg(
+        {"--kv-rot-k-nrot"}, "N",
+        "K attention-rotation size, a power of 2 dividing head_dim (default: 0 = largest; env LLAMA_ATTN_ROT_K_NROT)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-rot-k-nrot must be >= 0");
+            }
+            params.kv_rot_k_nrot = value;
+        }
+    ));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),

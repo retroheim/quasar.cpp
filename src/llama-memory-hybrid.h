@@ -127,9 +127,6 @@ public:
     const llama_ubatch & get_ubatch() const override;
 
     // TurboQuant: delegate to the KV cache context
-    ggml_tensor * get_turbo_rot_forward() const override;
-    ggml_tensor * get_turbo_rot_inverse() const override;
-    ggml_tensor * get_turbo_innerq_scale_inv() const override;
 
     bool has_kv_stream_targets() const override;
     std::vector<llama_kv_stream_active_target> get_kv_stream_active_targets() const override;

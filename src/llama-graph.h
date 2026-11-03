@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-moe-offload.h"
+#include "llama-kv-policy.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-hparams.h"
@@ -1374,7 +1375,19 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+    const llm_turbo_wht * turbo_wht = nullptr) const; // TurboQuant WHT constants when V may be turbo
+
+    // TurboQuant: rotate x by s2 * (H/sqrt(group)) * s1 (inverse: s1 * (H/sqrt(group)) * s2) per group of
+    // ne[0], with InnerQ applied before the forward / after the inverse rotation when enabled
+    ggml_tensor * build_turbo_wht(ggml_tensor * x, int group, bool inverse, const llm_turbo_wht & wht) const;
+
+    // TurboQuant: rotate Q into the basis of a turbo K cache (pads head_dim to a multiple of 128)
+    ggml_tensor * build_turbo_rotate_q(ggml_tensor * q, const ggml_tensor * k, const llm_turbo_wht & wht) const;
+
+    // TurboQuant: rotate the attention output back when the V cache is turbo
+    ggml_tensor * build_turbo_unrotate_out(
+            ggml_tensor * cur, const ggml_tensor * k, const ggml_tensor * v, const llm_turbo_wht * wht) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
