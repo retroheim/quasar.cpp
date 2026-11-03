@@ -3,6 +3,10 @@
 #include "llama-impl.h"
 
 #include <algorithm>
+#if !defined(_WIN32)
+#   include <sys/mman.h>
+#   include <unistd.h>
+#endif
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -52,8 +56,10 @@ struct llama_expert_residency::impl {
                 continue;
             }
             e->prefetched = true;
-            e->pf_loading = true;
-            pf_inflight++;
+            if (e->state == llama_expert_ram_cache::LOADING) {
+                e->pf_loading = true;
+                pf_inflight++;
+            }
             st.prefetches++;
         }
     }
@@ -171,6 +177,85 @@ struct llama_expert_residency::impl {
         }
     }
 
+    // referenced mode: host address of expert 0 of each part, per catalog layer (empty if the layer is not referenced)
+    std::vector<std::vector<const uint8_t *>> ref_parts;
+
+    void init_referenced() {
+        if (!params.host_tensor_data) {
+            return;
+        }
+        ref_parts.resize(catalog.layers.size());
+        size_t n_ref = 0;
+        bool   file_backed = true;
+        for (size_t li = 0; li < catalog.layers.size(); ++li) {
+            std::vector<const uint8_t *> addrs;
+            for (const auto & part : catalog.layers[li].parts) {
+                const uint8_t * a = params.host_tensor_data(part.name);
+                if (a == nullptr) {
+                    addrs.clear();
+                    break;
+                }
+                addrs.push_back(a);
+                const uint8_t * end = a + (uint64_t) catalog.layers[li].n_expert * part.expert_stride;
+                file_backed = file_backed && std::any_of(params.file_mappings.begin(), params.file_mappings.end(),
+                        [&](const std::pair<const uint8_t *, size_t> & m) { return a >= m.first && end <= m.first + m.second; });
+            }
+            n_ref += addrs.empty() ? 0 : 1;
+            ref_parts[li] = std::move(addrs);
+        }
+        t1->set_mapped_file_backed(n_ref > 0 && file_backed);
+        if (n_ref > 0) {
+            LLAMA_LOG_INFO("%s: T1 references the model's experts of %zu layers (%s), no copy\n", __func__, n_ref,
+                    file_backed ? "mmap'd" : "in RAM");
+        }
+    }
+
+    const std::vector<const uint8_t *> * referenced(const llama_expert_layer & layer) const {
+        if (ref_parts.empty()) {
+            return nullptr;
+        }
+        const size_t li = (size_t) (&layer - catalog.layers.data());
+        return li < ref_parts.size() && !ref_parts[li].empty() ? &ref_parts[li] : nullptr;
+    }
+
+    // referenced mode: the entry points at the expert's bytes in the model, READY at once; mmap'd pages are read ahead
+    // by the kernel (a CPU touching a page that has not arrived yet waits for it, like any mmap'd weight); mtx held
+    llama_expert_ram_cache::entry * start_referenced(llama_expert_key key, const llama_expert_layer & layer, int32_t expert,
+            const std::vector<const uint8_t *> & addrs) {
+        std::vector<const uint8_t *> a(addrs.size());
+        const uint8_t * base = nullptr;
+        for (size_t k = 0; k < addrs.size(); ++k) {
+            a[k] = addrs[k] + (uint64_t) expert * layer.parts[k].expert_stride;
+            base = base == nullptr || a[k] < base ? a[k] : base;
+        }
+        llama_expert_layout layout;
+        for (size_t k = 0; k < a.size(); ++k) {
+            layout.data_off.push_back((uint64_t) (a[k] - base));
+            layout.nbytes.push_back(layer.parts[k].expert_nbytes);
+            layout.total += layer.parts[k].expert_nbytes;
+        }
+        llama_expert_ram_cache::entry * e = t1->insert(key, layout,
+                [this](const llama_expert_ram_cache::entry & v) { on_evict(v); }, const_cast<uint8_t *>(base));
+        if (e == nullptr) {
+            return nullptr;
+        }
+#if defined(__linux__)
+        if (t1->mapped_file_backed()) {
+            const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+            for (size_t k = 0; k < a.size(); ++k) {
+                const uintptr_t b = (uintptr_t) a[k] & ~(pg - 1);
+                const uintptr_t x = (uintptr_t) a[k] + layout.nbytes[k];
+                madvise((void *) b, x - b, MADV_WILLNEED);
+            }
+        }
+#endif
+        e->source = LLAMA_EXPERT_TIER_GGUF;
+        e->state  = llama_expert_ram_cache::READY;
+        st.loads_gguf++;
+        st.bytes_gguf += layout.total;
+        return e;
+    }
+
     // start loading key into T1; mtx held; returns nullptr if T1 has no room
     llama_expert_ram_cache::entry * start_load(llama_expert_key key) {
         const int32_t il     = llama_expert_key_il(key);
@@ -193,6 +278,8 @@ struct llama_expert_residency::impl {
             rd.nbytes = layout.total;
             rd.dst    = nullptr;
             reads.push_back(rd);
+        } else if (const auto * addrs = referenced(*layer)) {
+            return start_referenced(key, *layer, expert, *addrs);
         } else {
             gguf_layout(*layer, expert, layout, reads);
         }
@@ -386,6 +473,7 @@ llama_expert_residency::llama_expert_residency(llama_expert_catalog catalog, con
     }
 
     p.t1 = std::make_unique<llama_expert_ram_cache>(params.ram_size, params.allocator);
+    p.init_referenced();
     {
         // hybrid recency + router-score eviction (idea from kmbandy/llama.cpp, MIT); window 1 = plain SLRU
         int   window = 8;

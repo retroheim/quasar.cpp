@@ -1,5 +1,7 @@
 #pragma once
 
+#include "llama-expert-opts.h"
+
 #include <cstdint>
 #include <vector>
 
@@ -39,6 +41,7 @@ struct llama_expert_prefetch_params {
     // LLAMA_EXPERT_PREFETCH=off|temporal|router|router+temporal, LLAMA_EXPERT_PREFETCH_{ALPHA,TAU,DEPTH,TEMPORAL_DEPTH,
     // DECAY,MAX}
     static llama_expert_prefetch_params from_env();
+    static llama_expert_prefetch_params from_opts(const llama_expert_opts & opts); // opts first, then the environment
 
     bool router()   const { return mode == LLAMA_EXPERT_PREFETCH_ROUTER   || mode == LLAMA_EXPERT_PREFETCH_ROUTER_TEMPORAL; }
     bool temporal() const { return mode == LLAMA_EXPERT_PREFETCH_TEMPORAL || mode == LLAMA_EXPERT_PREFETCH_ROUTER_TEMPORAL; }

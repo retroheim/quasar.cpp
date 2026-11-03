@@ -889,22 +889,52 @@ llama_context::llama_context(
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
 
         // tiered expert residency: bind the routed experts of this context to pointer tables
-        // both are MoE offloads of the same experts: with expert residency on, the MoE cache budget (moe_cache_size,
-        // --moe-cache-mib) is the residency's per-device T0 budget, unless the model sets one (--expert-vram-mib wins)
+        // both are MoE offloads of the same experts, so they share one VRAM budget:
+        //   --expert-vram-mib (model.expert_vram_size) is the T0 budget of each device that holds MoE layers
+        //   otherwise --moe-cache-mib (moe_cache_size) is the total, split over those devices like the upstream MoE cache
         if (model.expert_residency) {
-            const uint64_t t0_size = model.expert_vram_size > 0 ? model.expert_vram_size : (uint64_t) cparams.moe_cache_size;
-            if (model.expert_vram_size > 0 && cparams.moe_cache_size > 0 && model.expert_vram_size != cparams.moe_cache_size) {
-                LLAMA_LOG_WARN("%s: expert residency: T0 budget from expert_vram_size (%.2f MiB), moe_cache_size (%.2f MiB) is not used\n",
+            size_t n_moe_dev = 0;
+            {
+                std::vector<ggml_backend_dev_t> moe_devs;
+                for (int il = 0; il < (int) model.hparams.n_layer(); ++il) {
+                    ggml_backend_dev_t dev = model.dev_layer(il);
+                    if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                            std::find(moe_devs.begin(), moe_devs.end(), dev) == moe_devs.end()) {
+                        moe_devs.push_back(dev);
+                    }
+                }
+                n_moe_dev = std::max<size_t>(1, moe_devs.size());
+            }
+            const uint64_t vram_total = model.expert_vram_size > 0 ? model.expert_vram_size*n_moe_dev : (uint64_t) cparams.moe_cache_size;
+            uint64_t t0_size = model.expert_vram_size > 0 ? model.expert_vram_size : (uint64_t) cparams.moe_cache_size / n_moe_dev;
+            if (model.expert_vram_size > 0 && cparams.moe_cache_size > 0 && vram_total != cparams.moe_cache_size) {
+                LLAMA_LOG_WARN("%s: expert residency: --expert-vram-mib (%.2f MiB per device) overrides --moe-cache-mib (%.2f MiB in total)\n",
                         __func__, model.expert_vram_size/1024.0/1024.0, cparams.moe_cache_size/1024.0/1024.0);
             }
+            if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && t0_size > 0) {
+                // the MTP head of the same model would build a second T0 pool, ids ring and upload backends: it reads its
+                // experts from T1 (zero-copy or CPU) instead, so the VRAM stays with the target context
+                LLAMA_LOG_INFO("%s: expert residency: MTP context, no T0 pool of its own\n", __func__);
+                t0_size = 0;
+            }
             expert_rt = std::make_unique<llama_expert_runtime>(model, *model.expert_residency,
-                    t0_size, model.expert_t1_alloc.get(), cparams.n_ubatch, cparams.n_threads_batch);
+                    t0_size, model.expert_t1_alloc.get(), cparams.n_ubatch, cparams.n_threads_batch,
+                    llama_expert_opts::parse(params.expert_opts));
             if (expert_rt->empty()) {
-                LLAMA_LOG_WARN("%s: expert residency: no layer could be bound (device without pointer-table support?)\n", __func__);
                 expert_rt.reset();
+                // no device here reads expert pointer tables (Vulkan): keep the experts in host memory behind the upstream
+                // MoE cache, with the same VRAM budget, which is the fastest offload such a device has
+                if (vram_total > 0 && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+                    cparams.moe_cache_size = vram_total;
+                    LLAMA_LOG_WARN("%s: expert residency: no device can read expert pointer tables, using the MoE cache "
+                            "(%.2f MiB) for the host experts instead\n", __func__, vram_total/1024.0/1024.0);
+                } else {
+                    LLAMA_LOG_WARN("%s: expert residency: no layer could be bound (device without pointer-table support?), "
+                            "the experts are computed on the CPU; set --moe-cache-mib to cache them on the GPU\n", __func__);
+                }
             } else {
                 // the residency T0 takes the place of the MoE cache
-                cparams.moe_cache_size = t0_size;
+                cparams.moe_cache_size = 0;
                 moe_offload = llama_moe_offload_from_runtime(*expert_rt);
             }
         }
@@ -5474,6 +5504,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.path_kv_mean_center         =*/ nullptr,
         /*.moe_cache_size              =*/ 0,
+        /*.expert_opts                 =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

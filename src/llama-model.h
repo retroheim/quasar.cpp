@@ -924,6 +924,9 @@ struct llama_model {
     size_t n_devices() const;
     const float * tensor_split() const;
 
+    // the model's file mappings [address, size) (index = file index, {nullptr, 0} if the file is not mapped)
+    std::vector<std::pair<const uint8_t *, size_t>> mmap_ranges() const;
+
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
 

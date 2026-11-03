@@ -384,6 +384,57 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
     buf_offset = (const uint8_t *) ptr - (const uint8_t *) entry.base;
 }
 
+// import an existing host range (e.g. mmap'd model weights) on every device that can, so that uploads from it are
+// direct DMA instead of a staging memcpy plus a synchronize per upload; the range is rounded out to the import alignment
+bool ggml_vk_host_register(void * ptr, size_t size) {
+    if (ptr == nullptr || size == 0) {
+        return false;
+    }
+    ggml_vk_instance_init();
+
+    const size_t    align = std::max<size_t>(vk_instance.host_import_alignment, 4096);
+    const uintptr_t beg   = (uintptr_t) ptr & ~(uintptr_t) (align - 1);
+    const uintptr_t end   = ((uintptr_t) ptr + size + align - 1) & ~(uintptr_t) (align - 1);
+
+    vk_host_allocation entry;
+    entry.base = (void *) beg;
+    entry.size = end - beg;
+
+    bool any = false;
+    for (size_t i = 0; i < vk_instance.device_indices.size(); i++) {
+        vk_device dev = ggml_vk_get_device(i);
+        if (!dev->external_memory_host || dev->idx >= vk_instance.device_host_buffer_import.size() ||
+                !vk_instance.device_host_buffer_import[dev->idx]) {
+            continue;
+        }
+        entry.views[dev->idx] = ggml_vk_buffer_from_host_ptr(dev, entry.base, entry.size);
+        any = any || entry.views[dev->idx] != nullptr;
+    }
+    if (!any) {
+        return false;
+    }
+
+    std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+    vk_instance.host_allocations.push_back(std::move(entry));
+    return true;
+}
+
+void ggml_vk_host_unregister(void * ptr) {
+    vk_host_allocation entry;
+    {
+        std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+        const size_t index = ggml_vk_host_allocation_find(ptr);
+        if (index == SIZE_MAX) {
+            return;
+        }
+        entry = std::move(vk_instance.host_allocations[index]);
+        vk_instance.host_allocations.erase(vk_instance.host_allocations.begin() + index);
+    }
+    for (auto & view : entry.views) {
+        ggml_vk_destroy_buffer(view);
+    }
+}
+
 void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size) {
     if (device->sync_staging == nullptr || device->sync_staging->size < size) {
         VK_LOG_MEMORY("ggml_vk_ensure_sync_staging_buffer(" << size << ")");
