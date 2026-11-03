@@ -759,6 +759,43 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+// Barrier waits spin for a bounded budget, then yield the core. A pure spin collapses when the team is
+// oversubscribed (more threads than free hardware threads, e.g. -t 32 on 16 cores / 32 SMT next to a GPU
+// host thread): a preempted thread holds everyone else at the barrier for a scheduler quantum, and decode
+// of a CPU-offloaded MoE dropped from ~20 to ~1 tok/s. Yielding after the budget lets it run.
+//   GGML_CPU_BARRIER_SPIN=<n>  spin iterations before yielding (default 4096, ~50 us on Zen 3)
+//   GGML_CPU_OMP_BARRIER=1     OpenMP builds: use the plain `omp barrier` (spin policy from OMP_WAIT_POLICY)
+static int ggml_barrier_spin_budget(void) {
+    static int budget = -1;
+    if (budget < 0) {
+        const char * env = getenv("GGML_CPU_BARRIER_SPIN");
+        budget = env ? atoi(env) : 4096;
+        if (budget < 0) {
+            budget = 0;
+        }
+    }
+    return budget;
+}
+
+static inline void ggml_thread_yield(void) {
+#if defined(_WIN32)
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+#ifdef GGML_USE_OPENMP
+static bool ggml_barrier_use_omp(void) {
+    static int use = -1;
+    if (use < 0) {
+        const char * env = getenv("GGML_CPU_OMP_BARRIER");
+        use = env && atoi(env) != 0;
+    }
+    return use;
+}
+#endif
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
@@ -766,8 +803,12 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     }
 
 #ifdef GGML_USE_OPENMP
-    #pragma omp barrier
-#else
+    if (ggml_barrier_use_omp()) {
+        #pragma omp barrier
+        return;
+    }
+#endif
+    {
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
     // enter barrier (full seq-cst fence)
@@ -782,9 +823,16 @@ void ggml_barrier(struct ggml_threadpool * tp) {
         return;
     }
 
-    // wait for other threads
+    // wait for other threads: spin up to the budget, then yield so a preempted team member can finish
+    const int budget = ggml_barrier_spin_budget();
+    int spins = 0;
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
-        ggml_thread_cpu_relax();
+        if (spins < budget) {
+            ggml_thread_cpu_relax();
+            spins++;
+        } else {
+            ggml_thread_yield();
+        }
     }
 
     // exit barrier (full seq-cst fence)
@@ -794,7 +842,7 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     #else
     atomic_thread_fence(memory_order_seq_cst);
     #endif
-#endif
+    }
 }
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
@@ -3503,6 +3551,31 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// GGML_CPU_PROFILE=2: per-op wall time on thread 0, including the barrier that ends the op, printed at exit
+static int64_t ggml_cpu_prof_us[GGML_OP_COUNT];
+static int64_t ggml_cpu_prof_n[GGML_OP_COUNT];
+
+static void ggml_cpu_prof_print(void) {
+    for (int op = 0; op < GGML_OP_COUNT; ++op) {
+        if (ggml_cpu_prof_n[op] > 0) {
+            fprintf(stderr, "ggml_cpu_prof: %-16s %8" PRId64 " calls %10.1f ms %8.1f us/call\n", ggml_op_name((enum ggml_op) op),
+                ggml_cpu_prof_n[op], ggml_cpu_prof_us[op] / 1000.0, (double) ggml_cpu_prof_us[op] / ggml_cpu_prof_n[op]);
+        }
+    }
+}
+
+static int ggml_cpu_prof_level(void) {
+    static int level = -1;
+    if (level < 0) {
+        const char * env = getenv("GGML_CPU_PROFILE");
+        level = env ? atoi(env) : 0;
+        if (level >= 2) {
+            atexit(ggml_cpu_prof_print);
+        }
+    }
+    return level;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3543,6 +3616,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+        const bool    prof    = state->ith == 0 && ggml_cpu_prof_level() >= 2;
+        const int64_t prof_t0 = prof ? ggml_time_us() : 0;
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3560,6 +3636,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+        }
+
+        if (prof) {
+            ggml_cpu_prof_us[node->op] += ggml_time_us() - prof_t0;
+            ggml_cpu_prof_n[node->op]  += 1;
         }
     }
 

@@ -6,9 +6,15 @@
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#    include <sched.h>
+#endif
 
 #ifdef GGML_USE_CPU_HBM
 #    include "hbm.h"
@@ -107,6 +113,11 @@ struct ggml_backend_cpu_context {
     void *              abort_callback_data;
 
     bool                use_ref;  // use reference implementation
+
+    // GGML_CPU_PROFILE accounting
+    int64_t             prof_us    = 0;
+    int64_t             prof_calls = 0;
+    int64_t             prof_nodes = 0;
 };
 
 static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
@@ -115,8 +126,23 @@ static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
     GGML_UNUSED(backend);
 }
 
+// GGML_CPU_PROFILE=1: report the wall time spent inside CPU graph compute, to tell CPU work apart from time
+// the CPU backend spends waiting on other backends (split round trips) in hybrid graphs
+static bool ggml_backend_cpu_profile_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CPU_PROFILE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 static void ggml_backend_cpu_free(ggml_backend_t backend) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+    if (ggml_backend_cpu_profile_enabled() && cpu_ctx->prof_calls > 0) {
+        fprintf(stderr, "%s: CPU graph compute: %lld calls, %.1f ms total, %.1f us/call, %lld nodes\n", __func__,
+            (long long) cpu_ctx->prof_calls, cpu_ctx->prof_us / 1000.0, (double) cpu_ctx->prof_us / cpu_ctx->prof_calls,
+            (long long) cpu_ctx->prof_nodes);
+    }
     delete[] cpu_ctx->work_data;
     delete cpu_ctx;
     delete backend;
@@ -167,10 +193,99 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
     GGML_UNUSED(backend);
 }
 
+// physical cores available to this process (SMT siblings counted once), 0 if unknown
+static int ggml_backend_cpu_n_physical_cores() {
+    static const int n = [] {
+#if defined(__linux__)
+        cpu_set_t mask;
+        if (sched_getaffinity(0, sizeof(mask), &mask) != 0) {
+            return 0;
+        }
+        std::vector<std::string> cores;
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (!CPU_ISSET(cpu, &mask)) {
+                continue;
+            }
+            char path[128];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_cpus_list", cpu);
+            FILE * f = fopen(path, "r");
+            if (!f) {
+                snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+                f = fopen(path, "r");
+            }
+            if (!f) {
+                return 0;
+            }
+            char buf[256] = {0};
+            const bool ok = fgets(buf, sizeof(buf), f) != nullptr;
+            fclose(f);
+            if (!ok) {
+                return 0;
+            }
+            std::string s(buf);
+            if (std::find(cores.begin(), cores.end(), s) == cores.end()) {
+                cores.push_back(s);
+            }
+        }
+        return (int) cores.size();
+#else
+        return 0;
+#endif
+    }();
+    return n;
+}
+
+// Decode-sized graphs (every matmul has at most a few src1 columns) are memory-bandwidth bound: SMT siblings
+// add no bandwidth, and a team larger than the physical cores spins and gets preempted at every barrier.
+// With experts offloaded to the CPU this took decode from ~20 to ~1 tok/s at -t 32 on a 16-core/32-thread
+// Ryzen while a GPU backend shared the machine. Cap such graphs at the physical core count; larger graphs
+// (prefill) keep the requested team. GGML_CPU_DECODE_THREADS=<n> sets the cap (0 = no cap).
+static int ggml_backend_cpu_graph_n_threads(const struct ggml_cgraph * cgraph, int n_threads) {
+    static const int cap_env = [] {
+        const char * env = getenv("GGML_CPU_DECODE_THREADS");
+        return env ? atoi(env) : -1;
+    }();
+    if (cap_env == 0 || n_threads <= 1) {
+        return n_threads;
+    }
+    const int cap = cap_env > 0 ? cap_env : ggml_backend_cpu_n_physical_cores();
+    if (cap <= 0 || n_threads <= cap) {
+        return n_threads;
+    }
+
+    int64_t max_cols = 0;
+    bool has_matmul = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT) {
+            has_matmul = true;
+            max_cols = std::max<int64_t>(max_cols, node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
+        } else if (node->op == GGML_OP_MUL_MAT_ID) {
+            has_matmul = true;
+            max_cols = std::max<int64_t>(max_cols, node->src[1]->ne[2]*node->src[1]->ne[3]);
+        }
+        if (max_cols > 4) {
+            return n_threads;
+        }
+    }
+    if (!has_matmul) {
+        return n_threads;
+    }
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: decode-sized graphs use %d threads (physical cores) instead of %d; "
+            "set GGML_CPU_DECODE_THREADS=0 to disable\n", __func__, cap, n_threads);
+    }
+    return cap;
+}
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+    const int n_threads = ggml_backend_cpu_graph_n_threads(cgraph, cpu_ctx->n_threads);
+    struct ggml_cplan cplan = ggml_graph_plan(cgraph, n_threads, cpu_ctx->threadpool);
 
     if (cpu_ctx->work_size < cplan.work_size) {
         delete[] cpu_ctx->work_data;
@@ -187,7 +302,15 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
 
-    return ggml_graph_compute(cgraph, &cplan);
+    if (!ggml_backend_cpu_profile_enabled()) {
+        return ggml_graph_compute(cgraph, &cplan);
+    }
+    const int64_t t0 = ggml_time_us();
+    const enum ggml_status status = ggml_graph_compute(cgraph, &cplan);
+    cpu_ctx->prof_us    += ggml_time_us() - t0;
+    cpu_ctx->prof_calls += 1;
+    cpu_ctx->prof_nodes += cgraph->n_nodes;
+    return status;
 }
 
 static const struct ggml_backend_i ggml_backend_cpu_i = {
