@@ -492,12 +492,20 @@ void llm_graph_input_rs::set_input_rs(const llama_memory_recurrent_context * mct
     }
 
     if (s_rpl_ctrl) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(s_rpl_rows->buffer));
-        GGML_ASSERT(ggml_backend_buffer_is_host(s_rpl_ctrl->buffer));
-        GGML_ASSERT(ggml_backend_buffer_is_host(s_rpl_wrow->buffer));
-        int32_t * rows = (int32_t *) s_rpl_rows->data;
-        int32_t * ctrl = (int32_t *) s_rpl_ctrl->data;
-        int64_t * wrow = (int64_t *) s_rpl_wrow->data;
+        // the inputs live in the buffer of the backend that consumes them: write directly when it is host
+        // memory (CPU, SYCL), stage and upload otherwise (CUDA, Vulkan)
+        std::vector<int32_t> rows_stage;
+        std::vector<int32_t> ctrl_stage;
+        std::vector<int64_t> wrow_stage;
+        const bool rows_host = ggml_backend_buffer_is_host(s_rpl_rows->buffer);
+        const bool ctrl_host = ggml_backend_buffer_is_host(s_rpl_ctrl->buffer);
+        const bool wrow_host = ggml_backend_buffer_is_host(s_rpl_wrow->buffer);
+        if (!rows_host) { rows_stage.resize(s_rpl_rows->ne[0]); }
+        if (!ctrl_host) { ctrl_stage.resize(s_rpl_ctrl->ne[0]); }
+        if (!wrow_host) { wrow_stage.resize(s_rpl_wrow->ne[0]); }
+        int32_t * rows = rows_host ? (int32_t *) s_rpl_rows->data : rows_stage.data();
+        int32_t * ctrl = ctrl_host ? (int32_t *) s_rpl_ctrl->data : ctrl_stage.data();
+        int64_t * wrow = wrow_host ? (int64_t *) s_rpl_wrow->data : wrow_stage.data();
 
         for (uint32_t i = 0; i < n_rs; ++i) {
             rows[i] = mctx_cur->rpl_row(i);
@@ -510,6 +518,10 @@ void llm_graph_input_rs::set_input_rs(const llama_memory_recurrent_context * mct
             ctrl[2*i + 1] = bank;
             wrow[i]       = bank ^ 1;
         }
+
+        if (!rows_host) { ggml_backend_tensor_set(s_rpl_rows, rows_stage.data(), 0, ggml_nbytes(s_rpl_rows)); }
+        if (!ctrl_host) { ggml_backend_tensor_set(s_rpl_ctrl, ctrl_stage.data(), 0, ggml_nbytes(s_rpl_ctrl)); }
+        if (!wrow_host) { ggml_backend_tensor_set(s_rpl_wrow, wrow_stage.data(), 0, ggml_nbytes(s_rpl_wrow)); }
     }
 
     if (s_write_rows) {

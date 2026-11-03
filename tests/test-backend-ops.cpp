@@ -5777,12 +5777,17 @@ struct test_gdn_replay_chain : public test_case {
     const int64_t K;          // snapshot slots = 1 + records per bank
     const std::vector<std::pair<int64_t, int64_t>> steps; // (n_tokens, rollback after the step)
     const bool    exact;
+    const int64_t n_seqs;     // sequences per launch (consecutive cache rows); odd sequences roll back one token less
 
     static constexpr int64_t S = 128;
 
     test_gdn_replay_chain(int64_t head_count, int64_t v_repeat, int64_t K,
-                          std::vector<std::pair<int64_t, int64_t>> steps, bool exact)
-        : head_count(head_count), v_repeat(v_repeat), K(K), steps(std::move(steps)), exact(exact) {}
+                          std::vector<std::pair<int64_t, int64_t>> steps, bool exact, int64_t n_seqs = 1)
+        : head_count(head_count), v_repeat(v_repeat), K(K), steps(std::move(steps)), exact(exact), n_seqs(n_seqs) {}
+
+    // rollback of sequence i when the step's rollback is r: odd sequences keep one more record (so the sequences
+    // carry different {n_rec} controls and the per-sequence indexing of the kernels is exercised)
+    static int64_t seq_rollback(int64_t r, int64_t i) { return (r > 0 && (i & 1)) ? r - 1 : r; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5794,7 +5799,7 @@ struct test_gdn_replay_chain : public test_case {
         for (const auto & p : steps) {
             st += (st.empty() ? "" : " ") + std::to_string(p.first) + "-" + std::to_string(p.second);
         }
-        return VARS_TO_STR4(head_count, v_repeat, K, exact) + ",steps=[" + st + "]";
+        return VARS_TO_STR5(head_count, v_repeat, K, exact, n_seqs) + ",steps=[" + st + "]";
     }
 
     bool   run_whole_graph() override { return true; }
@@ -5825,16 +5830,19 @@ struct test_gdn_replay_chain : public test_case {
         GGML_ASSERT(!steps.empty() && steps.back().first == 1 && steps.back().second == 0);
         GGML_ASSERT(2 * RK <= D);
 
-        ggml_tensor * snap_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, K);
-        ggml_tensor * rpl_cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 2);
+        // cache rows: snapshot plane p of sequence i = p*n_seqs + i; replay base of sequence i = row i, its two record
+        // banks = row n_seqs + i (bank b at b*RK floats)
+        ggml_tensor * snap_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, K * n_seqs);
+        ggml_tensor * rpl_cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 2 * n_seqs);
         ggml_set_name(snap_cache, "snap_cache");
         ggml_set_name(rpl_cache,  "rpl_cache");
 
         ggml_tensor * snap_src = snap_cache; // [D, rows]: the rows the next snapshot launch can read
-        ggml_tensor * base_src = rpl_cache;  // [D, rows]: row 0 = base state
-        ggml_tensor * rec_src  = ggml_view_3d(ctx, rpl_cache, RK, 2, 1, RK * sizeof(float), rpl_cache->nb[1], rpl_cache->nb[1]);
+        ggml_tensor * base_src = rpl_cache;  // [D, rows]: rows 0..n_seqs-1 = base states
+        ggml_tensor * rec_src  = ggml_view_3d(ctx, rpl_cache, RK, 2, n_seqs, RK * sizeof(float), rpl_cache->nb[1],
+                                              n_seqs * rpl_cache->nb[1]);
 
-        ggml_tensor * zero_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * zero_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
         ggml_set_name(zero_idx, "idx_0");
 
         ggml_tensor * out_snap = nullptr;
@@ -5844,19 +5852,19 @@ struct test_gdn_replay_chain : public test_case {
             return acc ? ggml_concat(ctx, acc, t, 0) : t;
         };
 
-        int64_t snap_plane = 0; // rollback plane the next snapshot launch reads
-        int64_t n_rec = 0, bank = 0;
+        int64_t snap_plane = 0; // rollback plane the next snapshot launch reads (before the per-sequence adjustment)
+        int64_t prev_m = 0, prev_r = 0, bank = 0;
         for (size_t i = 0; i < steps.size(); ++i) {
             const int64_t n = steps[i].first;
             const int64_t r = steps[i].second;
             const int64_t m = std::min(n - 1, K - 1);
             GGML_ASSERT(r <= m);
 
-            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n, 1);
-            ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n, 1);
-            ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n, 1);
-            ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, 1);
-            ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, 1);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n, n_seqs);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n, n_seqs);
+            ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n, n_seqs);
+            ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, n_seqs);
+            ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, n_seqs);
             ggml_set_name(v, "v");
             ggml_set_name(g, "g");
             ggml_set_name(b, "beta");
@@ -5864,47 +5872,59 @@ struct test_gdn_replay_chain : public test_case {
             k = ggml_l2_norm(ctx, k, 1e-6f);
 
             // snapshot path
-            ggml_tensor * sidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_tensor * sidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
             ggml_set_name(sidx, ("idx_" + std::to_string(snap_plane)).c_str());
-            ggml_tensor * st = ggml_reshape_4d(ctx, ggml_get_rows(ctx, snap_src, sidx), S, S, H, 1);
+            ggml_tensor * st = ggml_reshape_4d(ctx, ggml_get_rows(ctx, snap_src, sidx), S, S, H, n_seqs);
             ggml_tensor * o  = ggml_gated_delta_net(ctx, q, k, v, g, b, st, K);
             const int64_t n_written = std::min(n, K);
             ggml_tensor * cs = ggml_cpy(ctx,
-                ggml_view_3d(ctx, o, D, 1, n_written, D * sizeof(float), D * sizeof(float), S * H * n * sizeof(float)),
-                ggml_view_3d(ctx, snap_cache, D, 1, n_written, snap_cache->nb[1], snap_cache->nb[1], 0));
+                ggml_view_3d(ctx, o, D, n_seqs, n_written, D * sizeof(float), D * n_seqs * sizeof(float),
+                             S * H * n * n_seqs * sizeof(float)),
+                ggml_view_3d(ctx, snap_cache, D, n_seqs, n_written, snap_cache->nb[1], snap_cache->nb[1] * n_seqs, 0));
             if (gf) {
                 ggml_build_forward_expand(gf, cs);
             }
-            snap_src   = ggml_reshape_2d(ctx, cs, D, n_written);
+            snap_src   = ggml_reshape_2d(ctx, cs, D, n_written * n_seqs);
             snap_plane = r;
-            out_snap   = append(out_snap, ggml_view_1d(ctx, o, S * H * n, 0));
+            out_snap   = append(out_snap, ggml_view_1d(ctx, o, S * H * n * n_seqs, 0));
 
-            // replay path
-            ggml_tensor * ctrl = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
-            ggml_set_name(ctrl, ("ctrl_" + std::to_string(n_rec) + "_" + std::to_string(bank)).c_str());
-            ggml_tensor * wrow = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+            // replay path: the control carries (records of the previous launch, its rollback, bank to read)
+            ggml_tensor * ctrl = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2 * n_seqs);
+            ggml_set_name(ctrl, ("ctrl_" + std::to_string(prev_m) + "_" + std::to_string(prev_r) + "_" + std::to_string(bank)).c_str());
+            ggml_tensor * wrow = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_seqs);
             ggml_set_name(wrow, ("wrow_" + std::to_string(bank ^ 1)).c_str());
-            ggml_tensor * bs = ggml_reshape_4d(ctx, ggml_get_rows(ctx, base_src, zero_idx), S, S, H, 1);
+            ggml_tensor * bs = ggml_reshape_4d(ctx, ggml_get_rows(ctx, base_src, zero_idx), S, S, H, n_seqs);
             ggml_tensor * o2 = ggml_gated_delta_net_replay(ctx, q, k, v, g, b, bs, rec_src, ctrl, (int) K);
-            const size_t base_off = S * H * n * sizeof(float);
-            ggml_tensor * cb = ggml_cpy(ctx, ggml_view_2d(ctx, o2, D, 1, D * sizeof(float), base_off),
-                                             ggml_view_2d(ctx, rpl_cache, D, 1, rpl_cache->nb[1], 0));
-            ggml_tensor * sr = ggml_set_rows(ctx,
-                ggml_view_2d(ctx, rpl_cache, RK, 2, RK * sizeof(float), rpl_cache->nb[1]),
-                ggml_view_2d(ctx, o2, RK, 1, RK * sizeof(float), base_off + D * sizeof(float)), wrow);
+            const size_t base_off = S * H * n * n_seqs * sizeof(float);
+            ggml_tensor * cb = ggml_cpy(ctx, ggml_view_2d(ctx, o2, D, n_seqs, D * sizeof(float), base_off),
+                                             ggml_view_2d(ctx, rpl_cache, D, n_seqs, rpl_cache->nb[1], 0));
+            ggml_tensor * sr;
+            if (n_seqs == 1) {
+                sr = ggml_set_rows(ctx,
+                    ggml_view_2d(ctx, rpl_cache, RK, 2, RK * sizeof(float), rpl_cache->nb[1]),
+                    ggml_view_2d(ctx, o2, RK, 1, RK * sizeof(float), base_off + D * sizeof(float)), wrow);
+            } else {
+                // the cells are consecutive cache rows with two banks each: one batched SET_ROWS, one bank per sequence
+                sr = ggml_set_rows(ctx,
+                    ggml_view_3d(ctx, rpl_cache, RK, 2, n_seqs, RK * sizeof(float), rpl_cache->nb[1], n_seqs * rpl_cache->nb[1]),
+                    ggml_view_3d(ctx, o2, RK, 1, n_seqs, RK * sizeof(float), RK * sizeof(float),
+                                 base_off + D * n_seqs * sizeof(float)),
+                    ggml_reshape_2d(ctx, wrow, 1, n_seqs));
+            }
             if (gf) {
                 ggml_build_forward_expand(gf, cb);
                 ggml_build_forward_expand(gf, sr);
             }
-            base_src = ggml_reshape_2d(ctx, cb, D, 1);
-            rec_src  = ggml_reshape_3d(ctx, sr, RK, 2, 1);
-            n_rec    = m - r;
+            base_src = ggml_reshape_2d(ctx, cb, D, n_seqs);
+            rec_src  = n_seqs == 1 ? ggml_reshape_3d(ctx, sr, RK, 2, 1) : sr;
+            prev_m   = m;
+            prev_r   = r;
             bank    ^= 1;
-            out_rpl  = append(out_rpl, ggml_view_1d(ctx, o2, S * H * n, 0));
+            out_rpl  = append(out_rpl, ggml_view_1d(ctx, o2, S * H * n * n_seqs, 0));
 
             if (i + 1 == steps.size()) {
-                out_snap = append(out_snap, ggml_view_1d(ctx, cs, D, 0));
-                out_rpl  = append(out_rpl,  ggml_view_1d(ctx, cb, D, 0));
+                out_snap = append(out_snap, ggml_view_1d(ctx, cs, D * n_seqs, 0));
+                out_rpl  = append(out_rpl,  ggml_view_1d(ctx, cb, D * n_seqs, 0));
             }
         }
 
@@ -5916,7 +5936,7 @@ struct test_gdn_replay_chain : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 rng(1234);
         std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-        std::vector<float> s0(S * S * head_count * v_repeat);
+        std::vector<float> s0(S * S * head_count * v_repeat * n_seqs);
         for (auto & x : s0) {
             x = u(rng);
         }
@@ -5924,20 +5944,35 @@ struct test_gdn_replay_chain : public test_case {
             if (ggml_is_view_op(t->op) || t->op != GGML_OP_NONE) { continue; }
             const std::string name = t->name;
             if (name == "snap_cache" || name == "rpl_cache") {
-                // the same initial state in row 0 of both caches, zeros elsewhere (no records to replay yet)
+                // the same initial states in the first n_seqs rows of both caches, zeros elsewhere (no records yet)
                 std::vector<float> z(ggml_nelements(t), 0.0f);
                 std::copy(s0.begin(), s0.end(), z.begin());
                 ggml_backend_tensor_set(t, z.data(), 0, ggml_nbytes(t));
             } else if (name.rfind("idx_", 0) == 0) {
-                const int32_t x = std::stoi(name.substr(4));
-                ggml_backend_tensor_set(t, &x, 0, sizeof(x));
+                // row of the snapshot plane the sequence reads: plane * n_seqs + i
+                const int64_t r = std::stoll(name.substr(4));
+                std::vector<int32_t> x(n_seqs);
+                for (int64_t i = 0; i < n_seqs; i++) {
+                    x[i] = (int32_t) (seq_rollback(r, i) * n_seqs + i);
+                }
+                ggml_backend_tensor_set(t, x.data(), 0, x.size() * sizeof(int32_t));
             } else if (name.rfind("ctrl_", 0) == 0) {
-                const size_t  us = name.find('_', 5);
-                const int32_t x[2] = { std::stoi(name.substr(5, us - 5)), std::stoi(name.substr(us + 1)) };
-                ggml_backend_tensor_set(t, x, 0, sizeof(x));
+                // ctrl_<m>_<r>_<bank>: records left by the previous launch = m - rollback of the sequence
+                const size_t  u1 = name.find('_', 5);
+                const size_t  u2 = name.find('_', u1 + 1);
+                const int64_t m  = std::stoll(name.substr(5, u1 - 5));
+                const int64_t r  = std::stoll(name.substr(u1 + 1, u2 - u1 - 1));
+                const int32_t bk = std::stoi(name.substr(u2 + 1));
+                std::vector<int32_t> x(2 * n_seqs);
+                for (int64_t i = 0; i < n_seqs; i++) {
+                    x[2 * i + 0] = (int32_t) (m - seq_rollback(r, i));
+                    x[2 * i + 1] = bk;
+                }
+                ggml_backend_tensor_set(t, x.data(), 0, x.size() * sizeof(int32_t));
             } else if (name.rfind("wrow_", 0) == 0) {
-                const int64_t x = std::stoll(name.substr(5));
-                ggml_backend_tensor_set(t, &x, 0, sizeof(x));
+                const int64_t bk = std::stoll(name.substr(5));
+                std::vector<int64_t> x(n_seqs, bk);
+                ggml_backend_tensor_set(t, x.data(), 0, x.size() * sizeof(int64_t));
             } else if (name == "g") {
                 init_tensor_uniform(t, -3.0f, -1e-4f); // keep some of the state alive across the chain
             } else if (name == "beta") {
@@ -15498,6 +15533,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_replay_chain(2, 3, 5, chain_b, exact));
         test_cases.emplace_back(new test_gdn_replay_chain(16, 3, 5, chain_a, exact)); // Bonsai: 16 q/k, 48 v heads
         test_cases.emplace_back(new test_gdn_replay_chain(2, 2, 3, { {7, 1}, {3, 2}, {3, 0}, {1, 0} }, exact));
+        // several sequences per launch (continuous batching): per-sequence controls, consecutive cache rows
+        test_cases.emplace_back(new test_gdn_replay_chain(2, 3, 5, chain_a, exact, 3));
+        test_cases.emplace_back(new test_gdn_replay_chain(4, 1, 5, chain_b, exact, 4));
+        test_cases.emplace_back(new test_gdn_replay_chain(16, 3, 5, chain_a, exact, 2)); // Bonsai head counts
     }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));

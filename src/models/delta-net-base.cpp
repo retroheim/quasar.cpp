@@ -574,7 +574,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         // ARC-LAB: rollback by replay (independent implementation of the technique described by llamADALL). One
         // base state in plane 0 plus the update records of the last K-1 tokens in plane 1 (two banks: this pass
         // reads one, its records go to the other) instead of K snapshot planes; see ggml_gated_delta_net_replay.
-        GGML_ASSERT(state_rows == nullptr && n_seqs == 1 && g->ne[0] == 1);
+        GGML_ASSERT(state_rows == nullptr && g->ne[0] == 1);
         // the memory allocates S with planes 0 and 1 only in replay mode (llama_memory_recurrent::rpl)
         GGML_ASSERT(ssm_states_all->ne[1] == 2 * (int64_t) mem_size);
         const int64_t R        = H_v * (2 * S_v + 1);
@@ -604,10 +604,19 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
             ggml_view_2d(ctx0, gdn_out, D, n_seqs, ggml_row_size(gdn_out->type, D), base_off),
             ggml_view_2d(ctx0, ssm_states_all, D, n_seqs, row_size, (size_t) kv_head * row_size)));
 
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx0,
-            ggml_view_2d(ctx0, ssm_states_all, R * (K - 1), 2, rec_size, (size_t) (mem_size + kv_head) * row_size),
-            ggml_view_2d(ctx0, gdn_out, R * (K - 1), n_seqs, rec_size, rec_off),
-            inp->s_rpl_wrow));
+        if (n_seqs == 1) {
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0,
+                ggml_view_2d(ctx0, ssm_states_all, R * (K - 1), 2, rec_size, (size_t) (mem_size + kv_head) * row_size),
+                ggml_view_2d(ctx0, gdn_out, R * (K - 1), n_seqs, rec_size, rec_off),
+                inp->s_rpl_wrow));
+        } else {
+            // several sequences: the cells are consecutive S rows, each with its own two banks, so one batched
+            // SET_ROWS over a [records, 2 banks, n_seqs] destination with one bank index per sequence
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0,
+                rec,
+                ggml_view_3d(ctx0, gdn_out, R * (K - 1), 1, n_seqs, rec_size, rec_size, rec_off),
+                ggml_reshape_2d(ctx0, inp->s_rpl_wrow, 1, n_seqs)));
+        }
 
         return output;
     }

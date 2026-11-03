@@ -36,6 +36,9 @@ layout(push_constant) uniform Parameters {
     uint raw_gates;   // 1: beta = sigmoid(beta), g = a * softplus(g + dt_bias) (bindings 8, 9)
     uint state_rows;  // 1: rows mode, seq s reads its state at cache row data_rows[s] (binding 10)
     uint state_row_stride; // rows mode: floats per cache row
+    uint replay;           // 1: GGML_OP_GATED_DELTA_NET_REPLAY (rollback by replay): K is the record count + 1
+    uint rec_nb_bank;      // replay: floats between the two record banks of a cell
+    uint rec_nb_seq;       // replay: floats between the cells (cache rows) of consecutive sequences
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -49,6 +52,10 @@ layout(binding = 7) writeonly buffer SDstBuf  { FLOAT_TYPE data_state_dst[]; };
 layout(binding = 8) readonly  buffer DtBuf    { FLOAT_TYPE data_dt_bias[]; };
 layout(binding = 9) readonly  buffer ABuf     { FLOAT_TYPE data_a[];       };
 layout(binding = 10) readonly buffer RowsBuf  { int data_rows[];           };
+// replay mode (GGML_OP_GATED_DELTA_NET_REPLAY) never uses the raw-gate and rows bindings, so the update records
+// reuse binding 8 and the control reuses binding 10 (the pipeline is at MAX_PARAMETER_COUNT bindings already)
+#define data_rec  data_dt_bias
+#define data_ctrl data_rows
 
 FLOAT_TYPE gdn_softplus(FLOAT_TYPE x) {
     return x > FLOAT_TYPE(20.0f) ? x : log(FLOAT_TYPE(1.0f) + exp(x));
@@ -128,6 +135,26 @@ void main() {
         s_shard[r] = FLOAT_TYPE(data_state[state_in_base + col * S_V + r * LANES_PER_COLUMN + lane]);
     }
 
+    // replay (ARC-LAB rollback by replay): re-apply the update records kept since the base state,
+    // S <- g * S + k (x) delta, one record per token; record = [delta S_V*H | k S_V*H | g H]
+    const uint rec_R = H * (2u * S_V + 1u);
+    if (replay != 0u) {
+        const int n_rec = data_ctrl[2u * seq_id];
+        const uint rec_in = seq_id * rec_nb_seq + uint(data_ctrl[2u * seq_id + 1u]) * rec_nb_bank;
+        for (int j = 0; j < n_rec; j++) {
+            const uint r_off = rec_in + uint(j) * rec_R;
+            const FLOAT_TYPE g_j = data_rec[r_off + 2u * H * S_V + head_id];
+            const FLOAT_TYPE d_col = data_rec[r_off + head_id * S_V + col];
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                const uint i = r * LANES_PER_COLUMN + lane;
+                s_shard[r] = g_j * s_shard[r] + data_rec[r_off + H * S_V + head_id * S_V + i] * d_col;
+            }
+        }
+    }
+    // the base state is the state after token t_base; the tokens after it leave a record
+    const uint rep_m = min(n_tokens - 1u, K - 1u);
+    const uint rep_t_base = n_tokens - 1u - rep_m;
+
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K, only slots 0..n_tokens-1 are written; older slots are caller-owned.
 
@@ -192,7 +219,26 @@ void main() {
 
         attn_off += S_V * H;
 
-        if (K > 1u) {
+        if (replay != 0u) {
+            if (t == rep_t_base) {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_dst[s_off + state_out_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
+                }
+            } else if (t > rep_t_base) {
+                const uint rec_out = s_off + state_size_per_snap + seq_id * (K - 1u) * rec_R + (t - rep_t_base - 1u) * rec_R;
+                if (lane == 0) {
+                    data_dst[rec_out + head_id * S_V + col] = delta_col;
+                }
+                if (col == 0) {
+                    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                        data_dst[rec_out + H * S_V + head_id * S_V + r * LANES_PER_COLUMN + lane] = k_reg[r];
+                    }
+                    if (lane == 0) {
+                        data_dst[rec_out + 2u * H * S_V + head_id] = g_exp[0];
+                    }
+                }
+            }
+        } else if (K > 1u) {
             const int target_slot = int(n_tokens) - 1 - int(t);
             if (target_slot >= 0 && target_slot < int(K)) {
                 const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
@@ -203,7 +249,7 @@ void main() {
         }
     }
 
-    if (K == 1u) {
+    if (K == 1u && replay == 0u) {
         if (state_ext != 0u) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 data_state_dst[state_out_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[r];
