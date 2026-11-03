@@ -13473,6 +13473,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 512, 1, 512));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 32, 128));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 4, 128, {2, 3}));
+    // attention rotation shape: one [n, n] matrix against [n, groups, heads, tokens] (broadcast over dim 3)
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 8, 128, {1, 1}, {4, 16}));
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 128, 8, 128, {1, 1}, {4, 16}));
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 16, 64, {1, 1}, {8, 32}));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 256, 512, 256)); // many rows
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 64, 1, 64));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 128, 1, 128));
@@ -15020,6 +15024,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {1, 1}, 512, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO2_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {1, 1}, 512, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO5_0));
 
+    // mixed K/V pairs of the turbo2-4 family and q8_0: q8_0 K + turbo V is the auto-asymmetric default
+    // for high-GQA models (llama_kv_policy.auto_asym), the others are explicit -ctk/-ctv choices
+    for (auto kv_pair : std::initializer_list<std::pair<ggml_type, ggml_type>> {
+            { GGML_TYPE_Q8_0,   GGML_TYPE_TURBO2_0 }, { GGML_TYPE_Q8_0,   GGML_TYPE_TURBO3_0 }, { GGML_TYPE_Q8_0,   GGML_TYPE_TURBO4_0 },
+            { GGML_TYPE_TURBO2_0, GGML_TYPE_Q8_0   }, { GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0   }, { GGML_TYPE_TURBO4_0, GGML_TYPE_Q8_0   },
+            { GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0 }, { GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_0 }, { GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0 },
+            { GGML_TYPE_F16,    GGML_TYPE_TURBO3_0 }, { GGML_TYPE_TURBO3_0, GGML_TYPE_F16 },
+        }) {
+        for (int kv : { 512, 1024 }) {
+            for (int nb : { 1, 2, 8 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_pair.first, kv_pair.second));
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_pair.first, kv_pair.second));
+            }
+        }
+    }
     // mixed quant and Q1_0 test cases
     // ARC-LAB: q4_0-cache decode kernel (SYCL fattn-dec): Bonsai 27B shape (D 256, 4 KV heads x GQA 6), 1-4 query tokens
     for (int64_t kv : {256, 512, 4096, 16384}) {
