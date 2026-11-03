@@ -327,6 +327,16 @@ struct common_speculative_impl {
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 };
 
+// shared by the model-based drafters: the p_min early stop on the top candidate, and the KV
+// rollback that drops a sequence's cells from position p0 on
+static bool spec_below_p_min(const llama_token_data_array * cur_p, float p_min) {
+    return cur_p->data[0].p < p_min;
+}
+
+static bool spec_seq_truncate(llama_memory_t mem, llama_seq_id seq_id, llama_pos p0) {
+    return llama_memory_seq_rm(mem, seq_id, p0, -1);
+}
+
 // the DSpark drafter keeps a raw llama_batch: its context features are staged out of band
 static void spec_llama_batch_clear(llama_batch & batch) {
     batch.n_tokens = 0;
@@ -639,7 +649,7 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
         ctx_pos[seq_id].clear();
         rows_since_accept[seq_id] = 0;
 
-        llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, 0, -1);
+        spec_seq_truncate(llama_get_memory(params.ctx_dft), seq_id, 0);
     }
 
     bool process(const common_batch & batch_in) override {
@@ -802,7 +812,7 @@ struct common_speculative_impl_draft_dspark : public common_speculative_impl {
                 if (rc != 0) {
                     throw std::runtime_error("dspark: chunk decode failed");
                 }
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, (llama_pos) chunk_end, -1)) {
+                if (!spec_seq_truncate(llama_get_memory(ctx_dft), seq_id, (llama_pos) chunk_end)) {
                     throw std::runtime_error("dspark: draft tail removal failed");
                 }
                 offset += count;
@@ -1265,7 +1275,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (spec_below_p_min(cur_p, params.p_min)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -1668,7 +1678,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             drafting[seq_id] = true;
             common_sampler_reset(smpls[seq_id].get());
 
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id], -1);
+            spec_seq_truncate(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id]);
 
             const int32_t idx = batch.add(dp.id_last, pending_pos_last[seq_id], seq_id, true);
             batch.set_embd(idx, { pending_g_last[seq_id].data(), 1, (size_t) n_embd_dec });
@@ -1715,7 +1725,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens
                 // (configurable via --spec-draft-p-min, set to 0.0 to disable early-stop)
-                if (cur_p->data[0].p < params.p_min) {
+                if (spec_below_p_min(cur_p, params.p_min)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2460,7 +2470,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     const llama_token id = cur_p->data[0].id;
 
-                    if (cur_p->data[0].p < params.p_min) {
+                    if (spec_below_p_min(cur_p, params.p_min)) {
                         break;
                     }
 
@@ -2541,15 +2551,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // between. Same greedy drafts and the same draft K/V as the loop below. Set in the ctor.
     bool chain_mode = false;
 
-    // Adaptive draft depth (draft-mtp-adaptive, ported from TheTom/llama-cpp-turboquant), see common_speculative_adaptive
+    // Adaptive draft depth (draft-mtp-adaptive, ported from TheTom/llama-cpp-turboquant), see common_spec_controller
     bool adaptive = false;
     std::vector<int> n_last;  // [n_seq] drafts attempted in the most recent draft() call
-    std::vector<common_speculative_adaptive> adaptive_ctrl; // [n_seq] per-seq adaptive depth controller
+    std::vector<common_spec_controller> adaptive_ctrl; // [n_seq] per-seq adaptive depth controller (HYSTERESIS)
 
     // effective draft cap for seq: adaptive depth, or min(n_max, LAB_SPEC_DRAFT_N_MAX)
     int draft_cap(llama_seq_id seq_id) const {
         const int n_max_eff = std::min((int) params.n_max, common_lab_knob("LAB_SPEC_DRAFT_N_MAX", params.n_max));
-        return adaptive ? std::min(adaptive_ctrl[seq_id].n_cur, n_max_eff) : n_max_eff;
+        return adaptive ? std::min(adaptive_ctrl[seq_id].limit(), n_max_eff) : n_max_eff;
     }
 
     bool can_defer() const {
@@ -2593,10 +2603,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 GGML_ABORT("%s: invalid adaptive draft range: n_min_adaptive=%d, n_max=%d (n_min_adaptive must be in [1, n_max])",
                         __func__, this->params.n_min_adaptive, this->params.n_max);
             }
-            adaptive_ctrl.assign(n_seq, common_speculative_adaptive());
+            adaptive_ctrl.assign(n_seq, common_spec_controller());
             for (uint32_t s = 0; s < n_seq; ++s) {
                 // start at the floor max(1, n_min_adaptive), bounded by n_max
-                adaptive_ctrl[s].reset(this->params.n_max, this->params.n_min_adaptive);
+                adaptive_ctrl[s].reset_hysteresis(this->params.n_max, this->params.n_min_adaptive);
             }
             SPC_TRC("%s", "adaptive draft depth enabled (draft-mtp-adaptive)\n");
         }
@@ -2963,7 +2973,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         if (i_batch_beg[seq_id] < 0) {
                             continue;
                         }
-                        llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
+                        spec_seq_truncate(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0]);
                     }
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
@@ -3146,7 +3156,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * mem_dft = llama_get_memory(ctx_dft);
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (drafting[seq_id]) {
-                        llama_memory_seq_rm(mem_dft, seq_id, dparams[seq_id].pos0, -1);
+                        spec_seq_truncate(mem_dft, seq_id, dparams[seq_id].pos0);
                     }
                 }
                 llama_set_nextn_layer_offset(ctx_dft, i);
@@ -3205,7 +3215,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                         fprintf(lf, "%s[%d, %.4f]", k ? ", " : "", cur_p->data[k].id, cur_p->data[k].p);
                     }
-                    fprintf(lf, "], \"stop\": %d}\n", cur_p->data[0].p < params.p_min ? 1 : 0);
+                    fprintf(lf, "], \"stop\": %d}\n", spec_below_p_min(cur_p, params.p_min) ? 1 : 0);
                 }
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
@@ -3219,7 +3229,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (spec_below_p_min(cur_p, params.p_min)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -3300,11 +3310,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // update the adaptive controller only when this implementation produced the
         // accepted draft; on is_other the stats belong to a different speculator
         if (adaptive && !is_other) {
-            const int depth_before = adaptive_ctrl[seq_id].n_cur;
-            adaptive_ctrl[seq_id].update(n_last[seq_id], n_accepted, params.n_max, params.n_min_adaptive);
-            if (adaptive_ctrl[seq_id].n_cur != depth_before) {
+            const int depth_before = adaptive_ctrl[seq_id].limit();
+            adaptive_ctrl[seq_id].update(n_last[seq_id], n_accepted);
+            if (adaptive_ctrl[seq_id].limit() != depth_before) {
                 SPC_DBG("adaptive draft depth seq %d: %d -> %d (n_draft=%d, n_accepted=%d)\n",
-                        (int) seq_id, depth_before, adaptive_ctrl[seq_id].n_cur, n_last[seq_id], n_accepted);
+                        (int) seq_id, depth_before, adaptive_ctrl[seq_id].limit(), n_last[seq_id], n_accepted);
             }
         }
 
@@ -3444,11 +3454,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         // consecutive accept rounds with low acceptance fraction (< 0.5)
         int n_low = 0;
 
-        // ARC-LAB adaptive draft length: drafts are cut to n_cur tokens; n_cur doubles after a fully accepted draft
-        // (up to n_max) and halves after a rejected one (down to n_start). A copy ends where the model stops, but the
-        // context continues, so a fixed n_max of 256 threw away ~200 drafted tokens per short copy - at 48K context
-        // verifying those costs ~0.3 s each.
-        int n_cur = 0;
+        // ARC-LAB adaptive draft length (common_spec_controller GEOMETRIC): drafts are cut to its limit, which doubles
+        // after a fully accepted draft (up to n_max) and halves after a rejected one (down to n_start). At 48K context
+        // verifying each needlessly drafted token costs ~0.3 s.
+        common_spec_controller len;
     };
 
     std::vector<seq_info> sinfos;
@@ -3491,7 +3500,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
         n_start = common_lab_knob("LAB_SPEC_NGRAM_START", n_start_env);
-        sinfo.n_cur = n_start > 0 ? std::min(n_start, params.n_max) : params.n_max;
+        sinfo.len.reset_geometric(n_start, params.n_max);
 
         const size_t n = mod.get_n();
         if (prompt.size() < n) {
@@ -3568,8 +3577,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         result.resize(result.size() - n);
 
         // adaptive length: the n_min check above still sees the whole chain; only the returned draft is cut
-        if (sinfo.n_cur > 0 && result.size() > (size_t) sinfo.n_cur) {
-            result.resize(sinfo.n_cur);
+        if (sinfo.len.limit() > 0 && result.size() > (size_t) sinfo.len.limit()) {
+            result.resize(sinfo.len.limit());
         }
 
         // store length of drafted n-gram for later acceptance analysis
@@ -3601,10 +3610,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         auto & sinfo = sinfos[seq_id];
 
-        if (n_start > 0 && sinfo.n_draft_last > 0) {
-            sinfo.n_cur = n_accepted >= sinfo.n_draft_last ? std::min(2 * sinfo.n_cur, (int) params.n_max)
-                                                            : std::max(std::min(n_start, (int) params.n_max), sinfo.n_cur / 2);
-        }
+        sinfo.len.update((int) sinfo.n_draft_last, n_accepted);
 
         // compute acceptance fraction if we have a recorded draft length
         if (sinfo.n_draft_last > 0) {
@@ -3790,11 +3796,9 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
         std::unique_ptr<common_suffix_tree> tree;
         size_t cache_size = 0;
 
-        // adaptive p_min: tighten when we keep generating low-acceptance drafts
+        // adaptive p_min (common_spec_controller P_MIN): tighten when we keep generating low-acceptance drafts
         size_t n_draft_last = 0;
-        bool   had_accept   = false;
-        int    n_low        = 0;
-        float  eff_p_min    = 0.1f;
+        common_spec_controller pmin;
 
         explicit seq_info(int max_depth) : tree(std::make_unique<common_suffix_tree>(max_depth)) {}
     };
@@ -3828,7 +3832,7 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
         sinfos.reserve(n_seq);
         for (uint32_t i = 0; i < n_seq; ++i) {
             sinfos.emplace_back(depth);
-            sinfos.back().eff_p_min = this->params.p_min;
+            sinfos.back().pmin.reset_p_min(this->params.p_min);
         }
     }
 
@@ -3838,9 +3842,7 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
         sinfo.tree->clear();
         sinfo.cache_size   = 0;
         sinfo.n_draft_last = 0;
-        sinfo.had_accept   = false;
-        sinfo.n_low        = 0;
-        sinfo.eff_p_min    = params.p_min;
+        sinfo.pmin.reset_p_min(params.p_min);
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -3853,13 +3855,7 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
 
         const auto & prompt_tgt = *dp.prompt;
 
-        if (sinfo.n_draft_last > 0 && !sinfo.had_accept) {
-            if (++sinfo.n_low >= 3) {
-                sinfo.eff_p_min = std::min(sinfo.eff_p_min + 0.1f, 0.5f);
-                sinfo.n_low     = 0;
-            }
-        }
-        sinfo.had_accept = false;
+        sinfo.pmin.on_draft((int) sinfo.n_draft_last);
 
         // the prompt can shrink (e.g. context shift / rollback): rebuild the history from scratch
         if (sinfo.cache_size > prompt_tgt.size() + 1) {
@@ -3894,10 +3890,10 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
             n_spec = std::min(n_spec, dp.n_max);
         }
 
-        result = sinfo.tree->speculate(context.data(), (int) context.size(), n_spec, sinfo.eff_p_min, 1, min_match_len);
+        result = sinfo.tree->speculate(context.data(), (int) context.size(), n_spec, sinfo.pmin.p_min(), 1, min_match_len);
 
         if (has_corpus) {
-            auto corpus_result = corpus_tree.speculate(context.data(), (int) context.size(), n_spec, sinfo.eff_p_min, 1, min_match_len);
+            auto corpus_result = corpus_tree.speculate(context.data(), (int) context.size(), n_spec, sinfo.pmin.p_min(), 1, min_match_len);
             if (corpus_result.size() > result.size()) {
                 result = std::move(corpus_result);
             }
@@ -3926,23 +3922,7 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
 
         auto & sinfo = sinfos[seq_id];
 
-        if (sinfo.n_draft_last == 0) {
-            return;
-        }
-        sinfo.had_accept = true;
-
-        const double f_acc = (double) n_accepted / (double) sinfo.n_draft_last;
-        if (f_acc < 0.5) {
-            if (++sinfo.n_low >= 3) {
-                sinfo.eff_p_min = std::min(sinfo.eff_p_min + 0.1f, 0.5f);
-                sinfo.n_low     = 0;
-            }
-        } else {
-            sinfo.n_low = 0;
-            if (sinfo.eff_p_min > params.p_min) {
-                sinfo.eff_p_min = std::max(sinfo.eff_p_min - 0.05f, params.p_min);
-            }
-        }
+        sinfo.pmin.update((int) sinfo.n_draft_last, n_accepted);
     }
 };
 
@@ -4449,7 +4429,6 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SUFFIX);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, params.draft.ctx_dft != nullptr);
@@ -4457,6 +4436,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
+
+        // suffix tree last: opt-in only and lowest priority. Measured slower than no drafting on code
+        // generation (0.86x alone, 1.13x stacked ahead of MTP vs 1.59x for MTP alone; RX 9070 XT,
+        // Bonsai 2 9B, docs/quasar/LOCAL-SERVING.md), so it must never pre-empt a model drafter.
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_SUFFIX);
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};

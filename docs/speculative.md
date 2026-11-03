@@ -139,6 +139,10 @@ llama-server -m Qwen3-4B.gguf --spec-type draft-mtp-adaptive \
 
 `--spec-draft-n-min-adaptive` must be in `[1, --spec-draft-n-max]`.
 
+The controller is `common_spec_controller` in `common/speculative-adaptive.h`. It is shared with
+`ngram-mod`'s adaptive draft length and the suffix tree's adaptive `p_min`; each drafter picks a
+policy (hysteresis, geometric, p_min) instead of carrying its own copy.
+
 
 ### DSpark (`draft-dspark`)
 
@@ -258,6 +262,15 @@ Example Video:
 
 - See #19164
 
+### Suffix Tree (`suffix`)
+
+Self-speculative decoding from a suffix tree of the context (Saxena et al. 2024, ported from
+ik_llama.cpp), optionally prewarmed with `--spec-suffix-corpus`. Opt-in only, and stacked with the
+lowest priority so it never pre-empts a model drafter. On code generation with Ternary Bonsai 2 9B
+on an RX 9070 XT it measured slower than no drafting (0.86x alone; 1.13x stacked with MTP vs 1.59x
+for MTP alone, see `docs/quasar/LOCAL-SERVING.md`), so prefer `draft-mtp,ngram-mod` there. Its
+`p_min` adapts per sequence through the shared `common_spec_controller` (`p_min` policy).
+
 ### Differences between ngram-simple, ngram-map and ngram-mod
 
 - ngram-simple looks for a previous matching n-gram and inserts the following m-gram.
@@ -286,7 +299,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dspark|draft-mtp|draft-mtp-adaptive|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dspark|draft-mtp|draft-mtp-adaptive|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|suffix]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
