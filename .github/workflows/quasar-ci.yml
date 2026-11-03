@@ -1,0 +1,386 @@
+name: quasar-ci
+
+# Build and test matrix for quasar.cpp (see docs/quasar/CI.md).
+#
+# GitHub-hosted runners have no GPUs, so this proves two things: the CPU-side logic is correct
+# (expert residency, quant kernels, repacks, speculative controller) and every backend still
+# COMPILES (CUDA, HIP, Vulkan, SYCL, Metal, Windows). GPU runtime checks stay on real hardware
+# (scripts/quasar-gate.sh).
+
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'ci/**', 'chore/**']
+    paths-ignore: ['**/*.md', 'docs/**', 'bench/**', 'LICENSE']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**', 'bench/**', 'LICENSE']
+  schedule:
+    - cron: '17 3 * * *'   # nightly: every backend, wider GPU architecture lists
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 'Run every backend with the nightly architecture lists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# a push to a branch and the pull request for it share one group, so the newer run wins
+concurrency:
+  group: quasar-ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  GGML_NLOOP: 3
+  GGML_N_THREADS: 1
+  # architectures: a push builds one per backend, the nightly / full run builds the whole list
+  FULL: ${{ github.event_name == 'schedule' || inputs.full == true }}
+
+jobs:
+  changes:
+    name: what changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      cuda: ${{ steps.pick.outputs.cuda }}
+      vulkan: ${{ steps.pick.outputs.vulkan }}
+      metal: ${{ steps.pick.outputs.metal }}
+      sycl: ${{ steps.pick.outputs.sycl }}
+      windows: ${{ steps.pick.outputs.windows }}
+      full: ${{ steps.pick.outputs.full }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dorny/paths-filter@v3
+        id: f
+        with:
+          filters: |
+            core:
+              - 'ggml/include/**'
+              - 'ggml/src/*.c'
+              - 'ggml/src/*.cpp'
+              - 'ggml/src/*.h'
+              - 'ggml/src/CMakeLists.txt'
+              - 'CMakeLists.txt'
+              - 'cmake/**'
+              - '.github/workflows/quasar-ci.yml'
+            cuda:
+              - 'ggml/src/ggml-cuda/**'
+              - 'ggml/src/ggml-hip/**'
+              - 'ggml/src/ggml-musa/**'
+            vulkan:
+              - 'ggml/src/ggml-vulkan/**'
+            metal:
+              - 'ggml/src/ggml-metal/**'
+            sycl:
+              - 'ggml/src/ggml-sycl/**'
+            sources:
+              - 'src/**'
+              - 'include/**'
+              - 'common/**'
+      - id: pick
+        run: |
+          core=${{ steps.f.outputs.core }}
+          # main, the nightly and manual full runs build everything; branches build what they touch
+          all=false
+          if [[ "${{ github.event_name }}" == schedule || "${{ github.ref }}" == refs/heads/main || "${{ inputs.full }}" == true ]]; then all=true; fi
+          pick() { [[ $all == true || $core == true || $1 == true ]] && echo true || echo false; }
+          {
+            echo "cuda=$(pick ${{ steps.f.outputs.cuda }})"
+            echo "vulkan=$(pick ${{ steps.f.outputs.vulkan }})"
+            echo "metal=$([[ $all == true || ${{ steps.f.outputs.metal }} == true ]] && echo true || echo false)"
+            echo "sycl=$([[ $all == true && ${{ github.event_name }} != push ]] && echo true || echo false)"
+            echo "windows=$([[ $all == true || $core == true || ${{ steps.f.outputs.sources }} == true ]] && echo true || echo false)"
+            echo "full=$all"
+          } >> "$GITHUB_OUTPUT"
+
+  cpu-tests:
+    name: cpu build + tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build ccache libssl-dev liburing-dev pkg-config
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-cpu-${{ github.sha }}
+          restore-keys: ccache-cpu-
+
+      - name: Configure
+        run: |
+          export CCACHE_DIR=$HOME/.ccache CCACHE_MAXSIZE=1G
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+            -DLLAMA_IO_URING=ON \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            2>&1 | tee configure.log
+          # the residency I/O engine silently falls back to pread without liburing; CI must test io_uring
+          if grep -q "liburing not found" configure.log; then echo "::error::liburing was not found, io_uring path not built"; exit 1; fi
+
+      - name: Build
+        run: |
+          export CCACHE_DIR=$HOME/.ccache CCACHE_MAXSIZE=1G
+          cmake --build build --target \
+            test-llama-archs test-expert-residency test-expert-cost test-expert-prefetch \
+            test-mul-mat-id-table test-quantize-fns test-iqk-moe test-arg-parser \
+            test-speculative-adaptive test-repack-lossless test-backend-ops
+          ccache -s
+
+      - name: Test
+        run: |
+          cd build/bin
+          mkdir -p "$RUNNER_TEMP/rt"
+          tests=(
+            "test-llama-archs -r $RUNNER_TEMP/rt"
+            "test-expert-residency"
+            "test-expert-cost"
+            "test-expert-prefetch"
+            "test-mul-mat-id-table"
+            "test-quantize-fns"
+            "test-iqk-moe"
+            "test-arg-parser"
+            "test-speculative-adaptive"
+            "test-repack-lossless"
+            "test-backend-ops -b CPU -o GET_ROWS"
+            "test-backend-ops -b CPU -o MUL_MAT_ID"
+          )
+          failed=0
+          { echo '| test | result | seconds |'; echo '|---|---|---|'; } >> "$GITHUB_STEP_SUMMARY"
+          for t in "${tests[@]}"; do
+            start=$SECONDS
+            read -ra cmd <<< "$t"
+            if timeout 20m "./${cmd[0]}" "${cmd[@]:1}" > "$RUNNER_TEMP/out.txt" 2>&1; then r=pass; else r=FAIL; failed=1; tail -40 "$RUNNER_TEMP/out.txt"; fi
+            echo "| \`${t/$RUNNER_TEMP/\$TMP}\` | $r | $((SECONDS - start)) |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $failed
+
+  cuda-build:
+    name: cuda compile (${{ github.event_name == 'schedule' && 'sm 75;86;89' || 'sm 86' }})
+    needs: changes
+    if: needs.changes.outputs.cuda == 'true'
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.6.2-devel-ubuntu24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y cmake build-essential ninja-build ccache git libssl-dev liburing-dev pkg-config
+
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-cuda-${{ env.FULL }}-${{ github.sha }}
+          restore-keys: ccache-cuda-${{ env.FULL }}-
+
+      - name: Build
+        run: |
+          export CCACHE_DIR=$PWD/.ccache CCACHE_MAXSIZE=2G
+          if [[ "$FULL" == true ]]; then archs='75-real;86-real;89-real'; else archs='86-real'; fi
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$archs" \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          # libllama + the backend + the tests that link every backend op and the expert tables
+          cmake --build build --target llama test-backend-ops test-mul-mat-id-table
+          ccache -s
+
+  hip-build:
+    name: hip compile (${{ github.event_name == 'schedule' && 'gfx1030;1100;1201' || 'gfx1201' }})
+    needs: changes
+    if: needs.changes.outputs.cuda == 'true'
+    runs-on: ubuntu-22.04
+    container: rocm/dev-ubuntu-22.04:7.2.1
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y build-essential git cmake ninja-build ccache rocblas-dev hipblas-dev libssl-dev liburing-dev pkg-config
+
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-hip-${{ env.FULL }}-${{ github.sha }}
+          restore-keys: ccache-hip-${{ env.FULL }}-
+
+      - name: Build
+        run: |
+          export CCACHE_DIR=$PWD/.ccache CCACHE_MAXSIZE=2G
+          if [[ "$FULL" == true ]]; then targets='gfx1030;gfx1100;gfx1201'; else targets='gfx1201'; fi
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_HIP=ON -DGPU_TARGETS="$targets" \
+            -DCMAKE_HIP_COMPILER="$(hipconfig -l)/clang" \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build --target llama test-backend-ops test-mul-mat-id-table
+          ccache -s
+
+  vulkan-build:
+    name: vulkan compile + shaders
+    needs: changes
+    if: needs.changes.outputs.vulkan == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build ccache libssl-dev liburing-dev pkg-config \
+            libvulkan-dev glslc spirv-headers
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-vulkan-${{ github.sha }}
+          restore-keys: ccache-vulkan-
+
+      - name: Build
+        run: |
+          export CCACHE_DIR=$HOME/.ccache CCACHE_MAXSIZE=1G
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+            -DGGML_VULKAN=ON \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build --target llama test-backend-ops test-mul-mat-id-table
+          ccache -s
+
+  windows-cpu:
+    name: windows msvc cpu
+    needs: changes
+    if: needs.changes.outputs.windows == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    # informational until it has been green for a while (the residency I/O code has Windows branches
+    # that no one has built before); not part of quasar-ci-ok
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+
+      - name: Build
+        shell: bash
+        run: |
+          cmake --build build --target \
+            test-llama-archs test-expert-residency test-expert-cost test-expert-prefetch \
+            test-mul-mat-id-table test-quantize-fns test-iqk-moe test-arg-parser \
+            test-speculative-adaptive test-repack-lossless
+
+      - name: Test
+        shell: bash
+        run: |
+          cd build/bin
+          mkdir -p "$RUNNER_TEMP/rt"
+          failed=0
+          for t in "test-llama-archs -r $RUNNER_TEMP/rt" test-expert-residency test-expert-cost test-expert-prefetch \
+                   test-mul-mat-id-table test-quantize-fns test-iqk-moe test-arg-parser \
+                   test-speculative-adaptive test-repack-lossless; do
+            echo "== $t"
+            read -ra cmd <<< "$t"
+            if ! timeout 20m "./${cmd[0]}" "${cmd[@]:1}"; then failed=1; fi
+          done
+          exit $failed
+
+  macos-metal:
+    name: macos metal compile
+    needs: changes
+    # macOS minutes cost 10x: main, nightly, manual runs and Metal changes only
+    if: needs.changes.outputs.metal == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+          cmake --build build --target llama test-backend-ops -j "$(sysctl -n hw.logicalcpu)"
+
+  sycl-build:
+    name: sycl compile (nightly)
+    needs: changes
+    if: needs.changes.outputs.sycl == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # oneAPI install is heavy and fragile; informational
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+
+      - name: Install oneAPI
+        run: |
+          wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+            | gpg --dearmor | sudo tee /usr/share/keyrings/oneapi-archive-keyring.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+            | sudo tee /etc/apt/sources.list.d/oneAPI.list
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build build-essential libssl-dev liburing-dev pkg-config libze-dev \
+            intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel intel-oneapi-dnnl-devel
+
+      - name: Build
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_SYCL=ON -DGGML_SYCL_F16=ON \
+            -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build build --target llama test-backend-ops
+
+  quasar-ci-ok:
+    name: quasar-ci-ok
+    if: always()
+    needs: [changes, cpu-tests, cuda-build, hip-build, vulkan-build]
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      # the single check to require on main: skipped jobs (nothing changed) count as green
+      - name: Summarise
+        run: |
+          echo '${{ toJSON(needs) }}' | tee needs.json
+          if grep -q '"result": "\(failure\|cancelled\)"' needs.json; then echo "::error::a required quasar-ci job failed"; exit 1; fi
