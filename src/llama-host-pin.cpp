@@ -6,10 +6,37 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <set>
+#include <string>
 
 using register_fn_t   = bool (*)(void *, size_t);
 using unregister_fn_t = void (*)(void *);
+
+bool llama_host_pin_prefer_load(size_t model_bytes) {
+    if (const char * env = getenv("LLAMA_LOAD_PINNED")) {
+        return strcmp(env, "0") != 0;
+    }
+    // MemAvailable/MemTotal in KiB; without /proc/meminfo keep the mmap
+    uint64_t avail = 0;
+    uint64_t total = 0;
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t val;
+    std::string unit;
+    while (f >> key >> val >> unit) {
+        if (key == "MemAvailable:") {
+            avail = val << 10;
+        } else if (key == "MemTotal:") {
+            total = val << 10;
+        }
+    }
+    if (avail == 0 || total == 0) {
+        return false;
+    }
+    const uint64_t headroom = std::max<uint64_t>((uint64_t) 4 << 30, total/8);
+    return (uint64_t) model_bytes + headroom <= avail;
+}
 
 llama_host_pin::~llama_host_pin() {
     for (const range & r : ranges) {

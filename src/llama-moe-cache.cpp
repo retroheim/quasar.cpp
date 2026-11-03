@@ -521,14 +521,26 @@ struct llama_moe_cache::impl {
                     devs.push_back(ggml_backend_get_device(d.backend));
                 }
             }
-            host_pin.pin(host_experts, devs);
+            // experts already in the devices' pinned host buffers (loaded without mmap) upload directly
+            bool in_pinned = !host_experts.empty();
+            for (const ggml_tensor * t : host_experts) {
+                const ggml_backend_buffer_type_t buft = t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
+                for (ggml_backend_dev_t dev : devs) {
+                    in_pinned &= buft != nullptr && buft == ggml_backend_dev_host_buffer_type(dev);
+                }
+            }
+            if (in_pinned) {
+                LLAMA_LOG_INFO("%s: host experts are in pinned host buffers, uploads are direct\n", __func__);
+            } else {
+                host_pin.pin(host_experts, devs);
+            }
 
             // without pinned host experts, stage the uploads of a layer in pinned memory (LLAMA_MOE_CACHE_STAGE_MIB, 0 = off)
             size_t stage_cap = (size_t) 512 << 20;
             if (const char * env = getenv("LLAMA_MOE_CACHE_STAGE_MIB")) {
                 stage_cap = (size_t) std::max<long long>(0, atoll(env)) << 20;
             }
-            if (host_pin.pinned_bytes() == 0 && stage_cap > 0) {
+            if (!in_pinned && host_pin.pinned_bytes() == 0 && stage_cap > 0) {
                 for (size_t id = 0; id < devices.size(); ++id) {
                     device & d = devices[id];
                     if (!d.buf) {

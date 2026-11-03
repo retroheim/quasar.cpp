@@ -9,6 +9,12 @@
 // so host -> device uploads from it are direct DMA instead of a pageable staging copy.
 //
 // Pinning locks the pages in RAM for the lifetime of the object. LLAMA_MOE_PIN_HOST=0 disables it.
+// Whether a model of model_bytes should be read into (pinned) host buffers instead of being mmap'd: weights that
+// stay on the host behind a GPU are uploaded for large batches, and pinned memory uploads by DMA while the mmap goes
+// through a staging copy (about 2x prefill with experts on the CPU). True when the model fits in the available RAM
+// with headroom (max(4 GiB, 1/8 of the RAM)); LLAMA_LOAD_PINNED=0/1 forces the choice.
+bool llama_host_pin_prefer_load(size_t model_bytes);
+
 class llama_host_pin {
 public:
     llama_host_pin() = default;

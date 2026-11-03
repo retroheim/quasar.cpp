@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-host-pin.h"
 #include "llama-expert-residency.h"
 
 #include "llama-arch.h"
@@ -1631,6 +1632,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 ml.use_mmap = false;
                 break;
             }
+        }
+    }
+
+    // weights left on the host behind a GPU (partial offload, tensor overrides) upload faster from pinned host buffers
+    // than from the mmap; read them into host buffers when the model fits in RAM
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && !params.no_host) {
+        bool has_gpu = false;
+        for (const auto & dev : devices) {
+            has_gpu |= ggml_backend_dev_type(dev.dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        }
+        const bool host_weights = n_gpu_layers <= n_layer_all || params.expert_ram_size > 0 ||
+            (params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern);
+        if (has_gpu && host_weights && llama_host_pin_prefer_load(ml.n_bytes)) {
+            LLAMA_LOG_INFO("%s: host weights behind a GPU and the model fits in RAM: loading into pinned host buffers "
+                    "instead of mmap (LLAMA_LOAD_PINNED=0 to keep the mmap)\n", __func__);
+            ml.use_mmap = false;
         }
     }
 
