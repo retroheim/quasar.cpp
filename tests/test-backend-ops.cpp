@@ -13899,6 +13899,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // ik_llama.cpp types at MMQ batch sizes (CUDA routes n > MMVQ_MAX_BATCH_SIZE to MMQ); m = 96 exercises the
+    // MMQ out-of-bounds row fallback, k = 1024 several K iterations, bs = {2, 1} the channel stride
+    for (ggml_type type_a : {GGML_TYPE_Q6_0, GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K,
+                             GGML_TYPE_IQ6_K, GGML_TYPE_IQ2_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ4_KSS,
+                             GGML_TYPE_IQ5_KS, GGML_TYPE_IQ2_KL}) {
+        for (int n : {16, 64, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, n, 1024, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  96, 64,  512, {2, 1}, {1, 1}));
+        for (int n : {16, 128, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, false, 128, n, 512));
+        }
+    }
+
     // Test IQP panel path for all grid IQ types
     for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS}) {
@@ -14077,7 +14091,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // large ones MMQ / the sorted fallback
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
                          GGML_TYPE_PQ2_0, GGML_TYPE_TQ4_1S, GGML_TYPE_TQ3_1S,
-                         GGML_TYPE_Q6_0, GGML_TYPE_IQ4_K, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ2_KL}) {
+                         GGML_TYPE_Q6_0, GGML_TYPE_IQ2_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ6_K, GGML_TYPE_IQ4_KS,
+                         GGML_TYPE_IQ4_KSS, GGML_TYPE_IQ2_KL}) {
         for (int n : {1, 4, 32, 128}) {
             test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256));
         }

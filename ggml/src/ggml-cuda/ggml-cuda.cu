@@ -3154,6 +3154,15 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, x_up->ne[1], y->ne[1], y->ne[2]*y->ne[3], device);
 }
 
+// GGML_CUDA_IQK_MMQ=0 sends prefill on the ik_llama.cpp quant types back to dequantize + cuBLAS (A/B knob).
+static bool ggml_cuda_iqk_mmq_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_IQK_MMQ");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return enabled;
+}
+
 // GGML_TQ_MMQ gates the native TQ MMQ prefill path. Read it once: getenv() is short-circuited
 // away on NVIDIA but is a libc call per mul_mat node on the AMD path.
 static bool ggml_cuda_tq_mmq_enabled() {
@@ -3182,10 +3191,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const ggml_tensor * src0 = src0_;
     const ggml_tensor * src1 = src1_;
 
-    // ik_llama.cpp types: mat-vec for small batches, dequantize + cuBLAS otherwise
+    // ik_llama.cpp types: mat-vec for small batches, MMQ for larger ones (Volta+ NVIDIA), dequantize + cuBLAS otherwise
     if (ggml_cuda_is_iqk_type(src0->type)) {
+        const int iqk_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         if (src1->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE) {
             ggml_cuda_iqk_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+        } else if (ggml_cuda_iqk_mmq_enabled() && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                   ggml_cuda_should_use_mmq(src0->type, iqk_cc, src1->ne[1], /*n_experts =*/ 0)) {
+            ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         } else {
             ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         }
@@ -3447,7 +3460,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
-    // ik_llama.cpp types: one device-routed mat-vec block per (token, slot), table read on device, no host sync
+    // ik_llama.cpp types: device-routed mat-vec, or MMQ for prefill batches; both read the table on device, no host sync
     if (ggml_cuda_is_iqk_type(src0->type)) {
         return false;
     }
@@ -3509,8 +3522,19 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    // ik_llama.cpp types: one mat-vec block per (token, expert slot), any batch size
+    // ik_llama.cpp types: MMQ for prefill-sized batches (reads the expert table on device), otherwise one mat-vec
+    // block per (token, expert slot)
     if (ggml_cuda_is_iqk_type(src0->type)) {
+        const int iqk_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (ggml_cuda_iqk_mmq_enabled() && ne2 > MMVQ_MAX_BATCH_SIZE &&
+                ggml_cuda_should_use_mmq(src0->type, iqk_cc, ne12, /*n_experts=*/ne02)) {
+            if (ggml_mul_mat_id_get_expert_table(dst)) {
+                // negative ids select no expert: the kernel skips them, so their dst rows must read as zero
+                CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+            }
+            ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+            return;
+        }
         ggml_cuda_iqk_mul_mat_vec_q(ctx, src0, src1, ids, dst);
         return;
     }
