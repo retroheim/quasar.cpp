@@ -118,3 +118,55 @@ design, P6), and warn when an allocation lands outside device-local memory. Gain
   experts on CPU behind Vulkan the difference is within noise, because finding 3 dominates.
 - **Benchmark tooling:** `llama-bench` should accept `--moe-cache-mib` and the residency flags so these
   sweeps don't need batched-bench, and batched-bench should print the offload stats at teardown.
+
+## W2 offload fixes (branch `fix/w2-offload`)
+
+Same machine and model, `scripts/quasar-bench-moe.sh` (batched-bench, median of 2, `-c 8192 -ntg 128`).
+The bar is the best upstream configuration, `-ngl 99 -ot exps=CPU --moe-cache-mib 8192`.
+
+| Config | pp512 | pp4096 | tg128 | before |
+|---|---:|---:|---:|---|
+| bar (upstream, moe-cache 8192) | 339 | 565 | 40.4 | |
+| moe-cache 8192 (staging, batch limit 16) | 373–385 | 629–632 | 41.8–45.0 | 339 / 565 / 40.4 |
+| moe-cache 8192, `LLAMA_MOE_CACHE_MAX_BATCH=32` | 389 | 640 | 42.7 | |
+| moe-cache 12288 (now clamped to free VRAM) | 363 | 696 | 42.9 | 18.3 tok/s cliff |
+| `--expert-ram-mib 8000 --moe-cache-mib 8192` (Vulkan) | 380–400 | 622–627 | 42.9–44.8 | 16.5–17.4 tok/s |
+| `-ngl 0` plain mmap | 236 | | 13.7 | |
+| `-ngl 0 --expert-ram-mib 8000` | 131 | | 9.7 | 0.86 tok/s, +8 GB RSS |
+
+KLD of the moe-cache and the residency-fallback configurations against `-ot exps=CPU` (10 chunks of 512):
+0.000000, same top token 100%.
+
+What changed:
+- **Upload path (finding 4).** `ggml_backend_vk_set_tensor_async` from pageable memory memcpys into the sync
+  staging buffer and waits on a fence for every call. The moe cache now registers the host experts with
+  the backend (`ggml_backend_register_host_buffer`, newly exposed by Vulkan through
+  `VK_EXT_external_memory_host`; CUDA through `GGML_CUDA_REGISTER_HOST`) so uploads are direct copies. On
+  AMD the Vulkan backend refuses host import (amdgpu re-faults imported pages on every submission), so when
+  nothing could be pinned the cache allocates a pinned staging buffer from the device's host buffer type and
+  gathers each layer's misses into it: one host memcpy, then async copies with no per-call fence
+  (`LLAMA_MOE_CACHE_STAGE_MIB`, default 512). `LLAMA_MOE_PIN_HOST=0` disables pinning.
+- **Prefill batches.** The cache only serves batches of up to 16 tokens (was 32, `LLAMA_MOE_CACHE_MAX_BATCH`);
+  larger batches run the experts on the CPU instead of churning the cache. Short prompts prefill 41% faster
+  (pp24 77 vs 55 tok/s); decode right after them is 5% slower because the prompt no longer warms the cache.
+- **Budget (finding 5, F3, F12).** The moe-cache budget is capped at the device's free memory minus 1536 MiB
+  (`LLAMA_MOE_CACHE_HEADROOM_MIB`), with a warning, e.g. "MoE cache budget 8192 MiB exceeds the free memory
+  (9546 MiB free, 1536 kept), using 8010 MiB". `--moe-cache-mib` is a total over the devices that hold MoE
+  layers; `--expert-vram-mib` is per device. An MTP context gets no T0 of its own and draft models get no
+  host tiers. The residency's buffers appear in the memory breakdown.
+- **Residency on Vulkan (finding 1, partial).** When no device can read expert pointer tables the residency
+  runtime is dropped and its VRAM budget goes to the moe cache instead, so `--expert-*` flags are never slower
+  than the moe cache alone. Pointer-table kernels for Vulkan are still missing.
+- **Host tiers (finding 2).** T1 references the model's own expert bytes (mmap'd or in RAM) instead of
+  copying them: no extra RSS, and eviction of an mmap'd entry is `MADV_DONTNEED`, which leaves the page cache
+  to the kernel. CPU-only decode with residency goes from 0.86 to 9.7 tok/s; it is still below the plain
+  mmap path (13.7), the remaining gap is the residency routing on the CPU.
+- **Options (F9).** The `LLAMA_EXPERT_*` variables are now context options:
+  `llama_context_params::expert_opts` / `--expert-opt key=value[,...]` with the keys `route, prefill_route,
+  prefill_min_tokens, prefill_slots, skip_weight, upload_mib, upload_per_layer, heat_decay, score_gain,
+  prefetch, prefetch_alpha, prefetch_tau, prefetch_depth, prefetch_temporal_depth, prefetch_decay,
+  prefetch_max, prefetch_inflight`. The variables remain as deprecated fallbacks, and the `--moe-stream-*` and
+  `--prefetch-experts` flags set options instead of the environment.
+
+Not changed: the CUDA sorted fallback for table nodes still synchronizes, because it needs the per-expert token
+counts on the host anyway; the table readback rides the same synchronize.
