@@ -94,7 +94,7 @@ def tiers(t):
          f'aria-label="Expert tiers on aurora: VRAM 64 GB at about 936 GB per second, pinned RAM about 100 GB at 50, Optane about 110 GB at 2, NVMe 4 TB at 5">',
          f'<rect width="{W}" height="{H}" rx="12" fill="{c["bg"]}"/>',
          f'<g font-family="{FONT}">',
-         f'<text x="40" y="46" font-size="20" font-weight="700" fill="{c["text"]}">Where an expert lives on aurora</text>',
+         f'<text x="40" y="46" font-size="20" font-weight="700" fill="{c["text"]}">Example rig: where an expert lives on a 3-GPU server</text>',
          f'<text x="40" y="72" font-size="13" fill="{c["muted"]}">read bandwidth per tier, log scale · nominal figures, measured at startup by the cost model</text>']
     bx, bw = 560, 520
     for k in (1, 10, 100, 1000):
