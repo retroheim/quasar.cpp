@@ -116,7 +116,6 @@ public:
     uint64_t used()   const { return used_;   }
     size_t   size()   const { return map_.size(); }
 
-    const char * allocator_name() const { return alloc_->name(); }
 
 private:
     void unlink(entry & e);

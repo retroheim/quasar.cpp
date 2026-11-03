@@ -169,8 +169,6 @@ public:
 
     llama_expert_runtime_stats stats() const;
 
-    const llama_expert_cost_model & cost_model() const;
-
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

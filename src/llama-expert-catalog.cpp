@@ -189,14 +189,6 @@ uint64_t llama_expert_catalog::total_bytes() const {
     return n;
 }
 
-uint64_t llama_expert_catalog::max_expert_nbytes() const {
-    uint64_t n = 0;
-    for (const auto & l : layers) {
-        n = std::max(n, l.expert_nbytes());
-    }
-    return n;
-}
-
 size_t llama_expert_catalog::n_experts_total() const {
     size_t n = 0;
     for (const auto & l : layers) {

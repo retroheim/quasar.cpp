@@ -1790,6 +1790,3 @@ llama_expert_runtime_stats llama_expert_runtime::stats() const {
     return s;
 }
 
-const llama_expert_cost_model & llama_expert_runtime::cost_model() const {
-    return pimpl->cost;
-}

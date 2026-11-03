@@ -50,6 +50,5 @@ struct llama_expert_catalog {
 
     bool     empty()             const { return layers.empty(); }
     uint64_t total_bytes()       const; // bytes of all experts of all layers
-    uint64_t max_expert_nbytes() const;
     size_t   n_experts_total()   const;
 };
