@@ -2509,9 +2509,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  matmul_nvfp4_q8_1_cm1_len,  matmul_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3); }
             // Prism ternary/2-bit int8 MMQ: correct on RDNA4 (test-backend-ops) but ~20% slower than the
             // f16 coopmat dequant path there (50 vs 62 TFLOPS PQ2_0, 41 vs 53 PTQ1_0 at 4096x512x14336),
-            // so like Q4_1/Q5_1/Q4_K it is only used on RDNA3. Not benchmarked on RDNA3.
-            if (!rdna4) cm1_create_mmq({GGML_TYPE_PQ2_0,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_pq2_0_q8_1",  matmul_pq2_0_q8_1_cm1_len,  matmul_pq2_0_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
-            if (!rdna4) cm1_create_mmq({GGML_TYPE_PTQ1_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_ptq1_0_q8_1", matmul_ptq1_0_q8_1_cm1_len, matmul_ptq1_0_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            // Not benchmarked anywhere it would be faster yet, so it is opt-in on every device
+            // (GGML_VK_INT8_COOPMAT_MMQ=1) until measured.
+            const bool prism_int8_mmq = getenv("GGML_VK_INT8_COOPMAT_MMQ") != nullptr;
+            if (prism_int8_mmq) {
+                cm1_create_mmq({GGML_TYPE_PQ2_0,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_pq2_0_q8_1",  matmul_pq2_0_q8_1_cm1_len,  matmul_pq2_0_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
+                cm1_create_mmq({GGML_TYPE_PTQ1_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_ptq1_0_q8_1", matmul_ptq1_0_q8_1_cm1_len, matmul_ptq1_0_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            }
         }
 
         GGML_ASSERT(device->subgroup_ballot);
@@ -2586,8 +2590,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q5_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_k_q8_1",   matmul_id_subgroup_q5_k_q8_1_cm1_len,   matmul_id_subgroup_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   matmul_id_subgroup_q6_k_q8_1_cm1_len,   matmul_id_subgroup_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  matmul_id_subgroup_nvfp4_q8_1_cm1_len,  matmul_id_subgroup_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
-            if (!rdna4) cm1_create_mmq({GGML_TYPE_PQ2_0,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_pq2_0_q8_1",  matmul_id_subgroup_pq2_0_q8_1_cm1_len,  matmul_id_subgroup_pq2_0_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
-            if (!rdna4) cm1_create_mmq({GGML_TYPE_PTQ1_0, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_ptq1_0_q8_1", matmul_id_subgroup_ptq1_0_q8_1_cm1_len, matmul_id_subgroup_ptq1_0_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            if (getenv("GGML_VK_INT8_COOPMAT_MMQ") != nullptr) cm1_create_mmq({GGML_TYPE_PQ2_0,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_pq2_0_q8_1",  matmul_id_subgroup_pq2_0_q8_1_cm1_len,  matmul_id_subgroup_pq2_0_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            if (getenv("GGML_VK_INT8_COOPMAT_MMQ") != nullptr) cm1_create_mmq({GGML_TYPE_PTQ1_0, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_ptq1_0_q8_1", matmul_id_subgroup_ptq1_0_q8_1_cm1_len, matmul_id_subgroup_ptq1_0_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
         }
     } else
 #endif  // defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
