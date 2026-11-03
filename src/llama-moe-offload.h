@@ -13,6 +13,7 @@ class llama_expert_runtime;
 struct llama_moe_offload_layer {
     ggml_tensor * slots = nullptr; // MoE cache: slots of the selected experts [n_used, n_tokens]
     bool          bound = false;   // expert residency: the layer reads its experts through pointer tables
+    ggml_tensor * slots_host = nullptr; // expert residency, slot-remap flavor: ids of the zero-copy branch (slots = T0 branch)
 };
 
 // MoE expert offload: how the routed-expert matmuls of host-resident layers find their experts
