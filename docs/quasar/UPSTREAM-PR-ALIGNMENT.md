@@ -136,7 +136,7 @@ Ordered by how much future conflict they remove.
    with a warning" path. With residency enabled, `llama_moe_cache` is the residency runtime.
 2. **Adopt the negative-id convention in the CPU branch** (and in our CPU `MUL_MAT_ID` table path):
    `-1` ids give zero rows. Then the #30966 ggml change is a no-op for us.
-3. **Delete TheTom's dead MoE-cache provider registry** (`ggml/src/ggml-backend-moe-cache.h`, `ggml/src/ggml-moe-cache-common.h` if nothing else includes it, `moe_cache_scope` and
+3. **[Done, 592cf9420]** **Delete TheTom's dead MoE-cache provider registry** (`ggml/src/ggml-backend-moe-cache.h`, `ggml/src/ggml-moe-cache-common.h` if nothing else includes it, `moe_cache_scope` and
    `t_moe_cache_active` in `ggml-backend.cpp`, CPU hooks in `ggml-cpu.c`, `docs/backend/MOE-CACHE.md`).
    Nothing registers a provider; its remaining includes are in `ggml-backend.cpp`, `ggml-backend-reg.cpp`,
    `ggml-cpu.c` and `src/llama-context.cpp`. This is the only reason #29963 conflicts with our tree, and it also
