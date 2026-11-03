@@ -110,4 +110,28 @@ it may work on CUDA. It is also limited to one sequence, so a multi-slot server 
   `GGML_VK_HOST_PROFILE`.
 - MTP chain assert fix (`ubatch.embd` → `ubatch.embd_state`).
 
+## Follow-up (fix/w2-serving, 2026-11-03)
+
+- **Fix 1 was a configuration problem, not missing batching.** MTP drafting already decodes every
+  drafting slot in one batch per step. The 4-request loss came from `--spec-draft-max-slots 2`:
+  with drafting on all 4 slots, MTP+ngram gives 160-188 aggregate tok/s and 129-131 tok/s decode
+  per request vs 148-150 / 56-64 plain (table in LOCAL-SERVING.md). `quasar-serve-bonsai.sh` now
+  sets max-slots to the slot count. A batched multi-slot catch-up (hold every slot's MTP catch-up
+  rows across steps, decode them together) was implemented and measured: no gain with the gate on,
+  ~8% slower per-request decode at 4 slots with drafting on, so it was dropped.
+- **Fix 6 done: spin-then-block fence wait** (`GGML_VK_FENCE_SPIN_US`, default 200 µs; 0 blocks at
+  once, -1 is the old spin). tg128 unchanged within noise; llama-bench host CPU 2.7-4.1 → 1.8-1.9 s
+  (9B) and 7.5-14.2 → 3.5-7.4 s (27B).
+- **Fix 2 (MTP TTFT) not solved.** MTP still adds ~250 ms TTFT at 1 request (1.58-1.67 s vs
+  1.36 s). It is not the draft context's ubatch round trips (`-ub 2048`: no change) and not the MTP
+  head's compute (`LLAMA_MTP_KV_ONLY=1`, which skips attention/FFN/head in the catch-up and is
+  text-identical: −10 to −75 ms only). Needs a `LLAMA_HOST_TIMING` trace of one cold request to
+  attribute the rest (candidates: unmasked nextn copy + `verify_h` copy of every prompt row,
+  checkpoint/prompt-cache save of the draft context, the target's last layer not narrowing to the
+  output rows when nextn embeddings are on).
+- **Fixes 3-5 not done.** Graph cache by shape (2-3%) and GPU-built KQ mask (3-6% at c4) sit in
+  `llama-context.cpp` / `llama-graph.cpp`, the most conflict-prone upstream files, for single-digit
+  gains; the Vulkan fusion-decision cache is CPU-only and overlaps the ggml-vulkan fusion code
+  another branch is changing.
+
 Raw logs, perf data and per-request JSON: `$HOME/models/bonsai-2/work/host/` on helios.
