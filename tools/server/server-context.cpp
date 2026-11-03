@@ -3797,6 +3797,14 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        // with many sequences per batch, drafting costs more than it saves (--spec-draft-max-slots)
+        int n_slots_generating = 0;
+        for (const auto & slot : slots) {
+            n_slots_generating += slot.state == SLOT_STATE_GENERATING ? 1 : 0;
+        }
+        const bool spec_over_slots = params_base.speculative.draft.n_max_slots > 0 &&
+                                     n_slots_generating > params_base.speculative.draft.n_max_slots;
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS) {
@@ -3822,7 +3830,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = spec_over_slots ? 0 : slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());

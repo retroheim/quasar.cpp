@@ -348,6 +348,11 @@ struct common_params_speculative_draft {
     // even near 24k tokens and costs 30% at 64k. Past the cutoff the slot decodes one token per step.
     int32_t n_depth_max = 0;
 
+    // draft only while at most this many slots are generating (0 = no limit). With several sequences
+    // in one batch the GPU is already busy and the multi-column verify costs more than the accepted
+    // tokens save: on a 9070 XT with Bonsai 2 9B, MTP+ngram drafting is +23% at 1 slot, -26% at 8.
+    int32_t n_max_slots = 0;
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
