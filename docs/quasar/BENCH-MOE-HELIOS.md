@@ -127,7 +127,10 @@ The bar is the best upstream configuration, `-ngl 99 -ot exps=CPU --moe-cache-mi
 | Config | pp512 | pp4096 | tg128 | before |
 |---|---:|---:|---:|---|
 | bar (upstream, moe-cache 8192) | 339 | 565 | 40.4 | |
-| moe-cache 8192 (staging, batch limit 16) | 373–385 | 629–632 | 41.8–45.0 | 339 / 565 / 40.4 |
+| **moe-cache 8192, pinned load (new default)** | **720** | **1163** | **43.0** | 339 / 565 / 40.4 |
+| **`--expert-ram-mib 8000 --moe-cache-mib 8192`, pinned load** | **753** | **1225** | **47.6** | 16.5–17.4 tok/s |
+| `-ot exps=CPU` (no moe cache), pinned load | 509 | 542 | 18.7 | 237 / 275 / 20.6 |
+| moe-cache 8192, mmap (`LLAMA_LOAD_PINNED=0`), staging, batch limit 16 | 340–385 | 623–632 | 41.8–45.0 | |
 | moe-cache 8192, `LLAMA_MOE_CACHE_MAX_BATCH=32` | 389 | 640 | 42.7 | |
 | moe-cache 12288 (now clamped to free VRAM) | 363 | 696 | 42.9 | 18.3 tok/s cliff |
 | `--expert-ram-mib 8000 --moe-cache-mib 8192` (Vulkan) | 380–400 | 622–627 | 42.9–44.8 | 16.5–17.4 tok/s |
@@ -138,6 +141,12 @@ KLD of the moe-cache and the residency-fallback configurations against `-ot exps
 0.000000, same top token 100%.
 
 What changed:
+- **Pinned load (largest gain).** With `load_mode` auto, a model whose weights partly stay on the host behind a
+  GPU (partial offload, tensor overrides, `--expert-ram-mib`) is read into the GPU backend's pinned host buffers
+  instead of being mmap'd when it fits in the available RAM with headroom (max(4 GiB, RAM/8)). Large-batch
+  offload and the moe cache then upload by DMA: prefill doubles. Costs: loading reads the file (23 s for the
+  15.6 GB model from a warm page cache, vs instant mmap) and the pinned pages can't be reclaimed (they don't
+  show in RSS). `LLAMA_LOAD_PINNED=0/1` or an explicit `--load-mode` overrides the choice.
 - **Upload path (finding 4).** `ggml_backend_vk_set_tensor_async` from pageable memory memcpys into the sync
   staging buffer and waits on a fence for every call. The moe cache now registers the host experts with
   the backend (`ggml_backend_register_host_buffer`, newly exposed by Vulkan through
