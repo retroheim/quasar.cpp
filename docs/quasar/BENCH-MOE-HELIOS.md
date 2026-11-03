@@ -1,0 +1,120 @@
+# MoE offload on helios: first real-model measurements
+
+Date: 2026-11-03. Branch `feat/bench-moe` from `main` @ `ee4f07324`.
+
+## Setup
+
+| | |
+|---|---|
+| Machine | helios: RX 9070 XT 16 GB (Vulkan, RADV), Ryzen 9 5950X (AVX2), 78 GB DDR4 shared with other workloads (11–20 GB free during runs, swap in use) |
+| Model | Qwen3-30B-A3B-Instruct-2507, unsloth `IQ4_XS` (16.38 GB; 128 experts, 8 active). Bigger than VRAM; IQ4_XS experts take the iqk AVX2 tile path for prefill |
+| Tool | `llama-batched-bench -c 8192 -b 2048 -ub 512 -fa on -npp 512,4096 -ntg 128 -npl 1`, wrapped by `scripts/quasar-bench-moe.sh` (median of 2 reps unless noted, GPU lock held) |
+| Note | `llama-bench` has no `--moe-cache-mib` / residency flags, hence batched-bench. tg is the median of the tg phases after the 512- and 4096-token prompts, so it includes some cache warm-up. |
+
+## Results
+
+| Config | pp512 t/s | pp4096 t/s | tg t/s | Peak RSS |
+|---|---:|---:|---:|---:|
+| a. `-ngl 99 -ot exps=CPU` (experts on CPU) | 214.5 | 250.9 | 18.2 | 15.7 GB |
+| a. same, `GGML_CPU_IQK=0` | 230.3 | 239.8 | 17.1 | 15.6 GB |
+| b. + `--moe-cache-mib 4096` (upstream cache, Vulkan) | 282.4 | 337.5 | 22.9 | 15.7 GB |
+| **b. + `--moe-cache-mib 8192`** | **338.9** | **565.4** | **40.4** | 15.7 GB |
+| b. + `--moe-cache-mib 10240` | 259.9 | 549.6 | 36.7 | 14.6 GB |
+| b. + `--moe-cache-mib 12288` | 270.3 | 420.8 | 18.3 | 15.7 GB |
+| c. `--expert-ram-mib 8000` (residency) | 197.0 | 269.7 | 17.4 | 15.5 GB |
+| c. `--expert-ram-mib 4000` + Optane-style blob on NVMe | 236.9 | 250.1 | 17.1 | 15.7 GB |
+| c. `--expert-ram-mib 1024` (wave) ¹ | 217.9 | 235.3 | 16.9 | 15.7 GB |
+| c. route=cpu / zero-copy / prefetch | 230 / 200 / 217 | 229 / 233 / 252 | 16.8 / 16.9 / 16.5 | 15.7 GB |
+| c. `--expert-ram-mib 8000` + `--moe-cache-mib 4096` | 314.0 | 351.0 | 22.3 | 15.7 GB |
+| d. CPU only `-ngl 0` | 170.0 | 201.1 | 8.1 | 16.5 GB |
+| d. CPU only, `GGML_CPU_IQK=0` | 136.6 | 192.9 | 5.1 ² | 16.5 GB |
+| e. CPU only + `--expert-ram-mib 8000` ¹ | 37.3 | 50.3 | **0.86** | **25.2 GB** |
+
+¹ one rep. ² ran under the tightest memory of the session (7 GB free); part of the gap may be page-cache pressure.
+
+Thread scaling (pp512, tg; one rep): base `-t 8/16` → tg 13.1 / 12.6; moe-cache 8192 `-t 8/16/24/32` → tg 25.2 / 23.5 / 25.3 / 31.3. No consistent scaling: see finding 3.
+
+Correctness: KLD of `--moe-cache-mib 8192` against the `-ot exps=CPU` baseline over 12 chunks: mean KLD ≈ 0, max 5.4e-5, same top token 100%.
+
+## Offload statistics (`llama-completion`, moe-cache 8192, 20-token prompt + 256 generated)
+
+```
+llama_moe_offload: moe_cache: selections = 101113, device hits = 96710 (95.65%), cpu experts = 0, uploaded = 10525.92 MiB
+llama_moe_cache: ubatch <= 8: hits = 96213, misses = 2424, hit rate = 97.54%, uploaded = 5794.88 MiB
+llama_moe_cache: ubatch  > 8: hits = 497,   misses = 1979, hit rate = 20.07%, uploaded = 4731.05 MiB
+eval: 35.7 tok/s
+```
+
+Decode has strong temporal locality (97.5% hits with an 8 GB cache for a 15 GB expert set), matching
+upstream PR #27861's trace. Prefill does not: 20% hits, and it uploads 4.7 GB to process a 20-token prompt.
+
+## Profiles (`perf record -g`, decode: `-npp 64 -ntg 192`)
+
+| Config | Top samples |
+|---|---|
+| `-ot exps=CPU` | 82% `gomp_team_barrier_wait_end`, 12% `gomp_barrier_wait_end`, 4.5% `ggml_vec_dot_iq4_xs_q8_K` |
+| `--moe-cache-mib 8192` | 32% `ggml_vk_wait_for_fence`, 15% `__memmove_avx_unaligned_erms` |
+
+With a short prompt the moe-cache run decoded at 19.2 tok/s, against 40.4 after a 4096-token prompt had warmed the cache.
+
+## Findings, ranked
+
+### 1. Expert residency does not engage on Vulkan at all
+Every residency run (`c.*`) logged `expert residency: no layer could be bound (device without
+pointer-table support?)` and measured at the baseline. Binding is per layer device, and Vulkan has no
+`MUL_MAT_ID` pointer-table support, so the whole layer is skipped, including the host tiers (T1/T2/T3)
+and the CPU miss path, which only need the CPU backend. With `--moe-cache-mib` also set, the upstream
+cache takes over (22.3 tok/s, same as b-4096).
+
+Fix, in order: (a) when a layer's GPU cannot read tables, bind that layer's experts on the CPU device so
+the host tiers still apply (a small change to the binding loop in `llama-expert-runtime.cpp`; tried and
+reverted here because of finding 2); (b) Vulkan pointer-table support for `MUL_MAT_ID` (roadmap: Vulkan T0).
+Gain: makes the tiers usable on helios at all; (b) is the prerequisite for anything beating row b.
+
+### 2. Host tiers duplicate the mmap'd model and bypass the page cache
+CPU-only residency with an 8 GB T1 decoded at **0.86 tok/s** (baseline 8.1) with **25 GB** peak RSS,
+pushing the machine into swap. T1 copies experts that the mmap'd model already holds in the page
+cache, and in stream mode misses are re-read from NVMe with `O_DIRECT`, which bypasses the same page
+cache. On a RAM-limited box the tiers fight the OS for the same memory.
+
+Fix: when the model is mmap'd, let T1 reference the mapped pages instead of copying (pin/`mlock` the hot
+ones, `madvise` the cold ones), and read T3 through the page cache when the pages are resident (`mincore`)
+instead of `O_DIRECT`. Count mmap residency in the RAM budget. Gain: removes a 10× regression and the
+double memory; turns T1 into a cheap policy layer over the page cache.
+
+### 3. The CPU expert path is barrier-bound, not compute-bound
+94% of CPU samples in the experts-on-CPU decode are OpenMP barrier waits, against 4.5% in the IQ4_XS dot
+product, and decode does not scale with threads (8 → 16 threads: 13.1 → 12.6 tok/s). At decode each
+expert matmul is tiny, and every op ends in a full-team barrier; 16 threads spin while one op's
+work is a few microseconds.
+
+Fix: one fused CPU MoE op per layer (gate/up/act/down for all selected experts, one barrier instead of
+many; ik_llama's fused MoE and gamozolabs' kernel do this), a smaller decode thread team for expert
+ops, and a passive barrier while the GPU part of the graph runs. Gain: estimated 1.5–2× on CPU-side
+decode, which is what the residency miss path runs on.
+
+### 4. The upload path copies and blocks
+In the moe-cache decode profile, 15% of samples are `memmove` (expert bytes copied from mmap pages into a
+staging buffer before DMA) and 32% are fence waits (the host blocks on each upload). Prefill makes it worse:
+20% hit rate, 4.7 GB uploaded for a 20-token prompt.
+
+Fix: register/pin the expert source memory so uploads DMA directly (no staging copy), keep uploads on a
+separate queue overlapped with compute instead of fencing, and at prefill route busy experts through one
+batched upload (or wave them) rather than churning the decode cache. Gain: closes most of the 19 → 40 tok/s
+cold/warm gap and cuts prefill upload traffic.
+
+### 5. VRAM budget cliff with no feedback
+The moe-cache sweet spot is 8 GB (40.4 tok/s). At 10 GB it drops to 36.7, and at 12 GB to **18.3**, below
+half, without any warning: the 16 GB card is shared with the desktop and the Vulkan driver silently
+places the excess in host-visible memory.
+
+Fix: size the cache from measured free device memory with headroom (the shared budget arbiter from the
+design, P6), and warn when an allocation lands outside device-local memory. Gain: avoids a silent 2× loss.
+
+### Also noted
+- **Cold start:** decode with a cold cache is half the warm speed. Persisting expert heat across runs
+  (neurall's `moe-state.ini`, buun's heatmap) or prewarming from the prompt would close it.
+- **iqk tiles:** for IQ4_XS on CPU only, prefill pp512 170 vs 137 (+24%) and decode 8.1 vs 5.1 tok/s. With
+  experts on CPU behind Vulkan the difference is within noise, because finding 3 dominates.
+- **Benchmark tooling:** `llama-bench` should accept `--moe-cache-mib` and the residency flags so these
+  sweeps don't need batched-bench, and batched-bench should print the offload stats at teardown.
