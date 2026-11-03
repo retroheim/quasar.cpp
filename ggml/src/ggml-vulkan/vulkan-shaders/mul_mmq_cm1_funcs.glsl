@@ -461,6 +461,104 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr) {
     }
 }
 
+#elif defined(DATA_A_PQ2_0)
+
+// PQ2_0: 128 values per block, one fp16 scale, 2-bit codes c in [0,3] meaning c-1,
+// element e at bits 2*(e%4) of byte e/4. The framework works in 32-value k-blocks:
+// k-block ib is quarter (ib % 4) of block ib / 4 and every quarter shares the scale.
+// Each thread expands 8 consecutive values (one 16-bit word) into two int8x4 words.
+struct block_a_prefetch {
+    uint32_t q16;
+    float16_t d;
+};
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 4;
+    blk.q16 = uint32_t(data_a_packed16[ib_k].qs[(ib % 4) * 4 + loadr]);
+    blk.d = data_a_packed16[ib_k].d;
+    return blk;
+}
+
+// four 2-bit codes of one byte -> four bytes holding code - 1 as int8
+uint32_t pq2_0_expand(uint32_t b) {
+    const uint32_t v = (b | (b << 6) | (b << 12) | (b << 18)) & 0x03030303;
+    return ((v | 0x80808080) - 0x01010101) ^ 0x80808080;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr) {
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = pq2_0_expand(blk.q16 & 0xFF);
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = pq2_0_expand(blk.q16 >> 8);
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = float(blk.d);
+    }
+}
+
+#elif defined(DATA_A_PTQ1_0)
+
+// PTQ1_0: 128 ternary values per block, base-3 packed five per byte, fp16 scale last.
+// Element e < 80 is trit e >> 4 of qs[e & 15], 80 <= e < 120 is trit (e - 80) >> 3 of
+// qs[16 + ((e - 80) & 7)], e >= 120 is trit (e - 120) >> 1 of qh[(e - 120) & 1]
+// (same codec as ptq1_0.glsl). A trit of byte b at position n is
+// ((((b * 3^n) & 0xFF) * 3) >> 8) - 1. Each thread decodes 8 consecutive values of
+// a 32-value k-block; every 8-aligned run below 120 comes from 8 consecutive bytes
+// at one trit position, the last run (120..127) from the two qh bytes.
+struct block_a_prefetch {
+    uint32_t qs0;
+    uint32_t qs1;
+    float16_t d;
+};
+
+uint32_t ptq1_0_trit8(uint b, uint pw) {
+    const uint v = (b * pw) & 0xFFu;
+    return uint32_t(int((v * 3u) >> 8u) - 1) & 0xFFu;
+}
+
+block_a_prefetch block_a_load(uint ib, uint loadr) {
+    block_a_prefetch blk;
+    const uint ib_k = ib / 4;
+    const uint e0 = (ib % 4) * 32 + loadr * 8;
+
+    uint t[8];
+    if (e0 < 120u) {
+        uint off;
+        uint n;
+        if (e0 < 80u) {
+            off = e0 & 15u;
+            n = e0 >> 4u;
+        } else {
+            off = 16u;
+            n = (e0 - 80u) >> 3u;
+        }
+        const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            t[i] = ptq1_0_trit8(uint(data_a[ib_k].qs[off + i]), pw);
+        }
+    } else {
+        const uint h0 = uint(data_a[ib_k].qh[0]);
+        const uint h1 = uint(data_a[ib_k].qh[1]);
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint n = i >> 1u;
+            const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : 27u;
+            t[i] = ptq1_0_trit8((i & 1u) == 0u ? h0 : h1, pw);
+        }
+    }
+    blk.qs0 = t[0] | (t[1] << 8) | (t[2] << 16) | (t[3] << 24);
+    blk.qs1 = t[4] | (t[5] << 8) | (t[6] << 16) | (t[7] << 24);
+    blk.d = data_a[ib_k].d;
+    return blk;
+}
+
+void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr) {
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2    ] = blk.qs0;
+    buf_a_qs[buf_ib * QPITCH + ks * (BK / 4) + loadr * 2 + 1] = blk.qs1;
+
+    if (loadr == 0) {
+        buf_a_d[ks * BM + buf_ib] = float(blk.d);
+    }
+}
+
 #elif defined(DATA_A_NVFP4)
 
 struct block_a_prefetch {

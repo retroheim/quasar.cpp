@@ -1678,6 +1678,16 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 #endif
 }
 
+// The coopmat1 matmul layout assumes BLOCK_SIZE / WARP subgroups (warp_i = gl_SubgroupID, laid out
+// as (BM/WM) x (BN/WN)). RADV picks wave32 or wave64 per shader unless a size is required, so on RDNA4
+// pin each cm1 pipeline to its warptile WARP: a shader compiled with the other wave size computes only
+// part of the tile (or runs past it) without any error. GGML_VK_DISABLE_RDNA4_CM1_PIN restores the old behavior.
+static bool ggml_vk_rdna4_pin_cm1(const vk_device& device) {
+    return device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA4 &&
+           device->coopmat_support && device->subgroup_size_control &&
+           getenv("GGML_VK_DISABLE_RDNA4_CM1_PIN") == nullptr;
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -2392,12 +2402,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (device->coopmat_support) {
         spec_fn_t cm1_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
 
-        // Intel coopmat1 pins each pipeline's required subgroup size to its warptile WARP element.
-        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL;
+        // Intel and RDNA4 coopmat1 pin each pipeline's required subgroup size to its warptile WARP element.
+        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL || ggml_vk_rdna4_pin_cm1(device);
 
         // Intel coopmat1 uses a dedicated large-tile config for quant matmul_id.
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
-        if (cm1_pin) {
+        if (device->vendor_id == VK_VENDOR_ID_INTEL) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
         }
 
@@ -2507,6 +2517,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   matmul_q5_k_q8_1_cm1_len,   matmul_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   matmul_q6_k_q8_1_cm1_len,   matmul_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  matmul_nvfp4_q8_1_cm1_len,  matmul_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3); }
+            // Prism ternary/2-bit int8 MMQ: correct on RDNA4 (test-backend-ops) but ~20% slower than the
+            // f16 coopmat dequant path there (50 vs 62 TFLOPS PQ2_0, 41 vs 53 PTQ1_0 at 4096x512x14336),
+            // Not benchmarked anywhere it would be faster yet, so it is opt-in on every device
+            // (GGML_VK_INT8_COOPMAT_MMQ=1) until measured.
+            const bool prism_int8_mmq = getenv("GGML_VK_INT8_COOPMAT_MMQ") != nullptr;
+            if (prism_int8_mmq) {
+                cm1_create_mmq({GGML_TYPE_PQ2_0,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_pq2_0_q8_1",  matmul_pq2_0_q8_1_cm1_len,  matmul_pq2_0_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
+                cm1_create_mmq({GGML_TYPE_PTQ1_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_ptq1_0_q8_1", matmul_ptq1_0_q8_1_cm1_len, matmul_ptq1_0_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            }
         }
 
         GGML_ASSERT(device->subgroup_ballot);
@@ -2581,6 +2600,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q5_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_k_q8_1",   matmul_id_subgroup_q5_k_q8_1_cm1_len,   matmul_id_subgroup_q5_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   matmul_id_subgroup_q6_k_q8_1_cm1_len,   matmul_id_subgroup_q6_k_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  matmul_id_subgroup_nvfp4_q8_1_cm1_len,  matmul_id_subgroup_nvfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
+            if (getenv("GGML_VK_INT8_COOPMAT_MMQ") != nullptr) cm1_create_mmq({GGML_TYPE_PQ2_0,  GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_pq2_0_q8_1",  matmul_id_subgroup_pq2_0_q8_1_cm1_len,  matmul_id_subgroup_pq2_0_q8_1_cm1_data,  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+            if (getenv("GGML_VK_INT8_COOPMAT_MMQ") != nullptr) cm1_create_mmq({GGML_TYPE_PTQ1_0, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_ptq1_0_q8_1", matmul_id_subgroup_ptq1_0_q8_1_cm1_len, matmul_id_subgroup_ptq1_0_q8_1_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
         }
     } else
 #endif  // defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
