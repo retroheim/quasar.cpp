@@ -25,6 +25,16 @@ layout (binding = 5) readonly buffer E {float data_e[];};
 
 shared FLOAT_TYPE sumsh[BLOCK_SIZE];
 
+#if RMS_NORM_FWHT_FUSION
+// RMS_NORM -> MUL(weight) -> MUL(signs) -> RESHAPE -> MUL_MAT(hadamard): the normalized row is still
+// written to data_d, and each workgroup also runs the signed Walsh-Hadamard transform over its own
+// 128 elements (p.fw_n divides 128, so a block never spans workgroups). Same arithmetic as
+// fwht.comp: x * sign * scale, then butterflies with ascending stride, lower = a + b, upper = a - b.
+layout (binding = 4) readonly buffer S {float data_s[];};
+layout (binding = 5) writeonly buffer F {float data_f[];};
+shared float fwsh[BLOCK_SIZE];
+#endif
+
 void main() {
     const uint ncols     = p.ne00;
     const uint nrows     = gl_NumWorkGroups.x;
@@ -80,6 +90,19 @@ void main() {
             }
 #endif
             data_d[d_offset + col] = D_TYPE(value);
+#if RMS_NORM_FWHT_FUSION
+            const uint lid = gl_LocalInvocationID.x;
+            fwsh[lid] = float(D_TYPE(value)) * data_s[p.fw_s_off + (col % p.fw_s_ne)] * p.fw_scale;
+            barrier();
+            for (uint h = 1; h < p.fw_n; h <<= 1) {
+                const float v = fwsh[lid];
+                const float o = fwsh[lid ^ h];
+                barrier();
+                fwsh[lid] = (lid & h) == 0 ? v + o : o - v;
+                barrier();
+            }
+            data_f[p.fw_d_off + col] = fwsh[lid];
+#endif
         }
     } else {
         data_d[d_offset + col] = D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]));

@@ -3375,6 +3375,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_set_rows_f32_f16, "rms_norm_set_rows_f32_f16", rms_norm_set_rows_f32_f16_len, rms_norm_set_rows_f32_f16_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_partials_f32, "rms_norm_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_partials_f32, "rms_norm_mul_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_fwht_f32, "rms_norm_mul_fwht_f32", rms_norm_fwht_f32_len, rms_norm_fwht_f32_data, "main", 5, sizeof(vk_op_rms_norm_fwht_push_constants), {1, 1, 1}, {0, 1}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_partials_fwht_f32, "rms_norm_mul_partials_fwht_f32", rms_norm_partials_fwht_f32_len, rms_norm_partials_fwht_f32_data, "main", 6, sizeof(vk_op_rms_norm_fwht_push_constants), {1, 1, 1}, {0, 1}, 1, true);
 
     if (sizeof(vk_op_rms_norm_mul_rope_push_constants) <= device->properties.limits.maxPushConstantsSize) {
         ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_rope_f32_f32, "rms_norm_mul_rope_f32_f32", rms_norm_mul_rope_f32_f32_len, rms_norm_mul_rope_f32_f32_data, "main", 7, sizeof(vk_op_rms_norm_mul_rope_push_constants), {1, 1, 1}, {0, 1}, 1, true);
@@ -7484,6 +7486,54 @@ static bool ggml_vk_can_fuse_fwht_signed(const ggml_backend_vk_context * ctx, co
         signs->ne[0] == x->ne[0] && n > 0 && x->ne[0] % n == 0;
 }
 
+// RMS_NORM -> MUL(weight) -> MUL(signs) -> RESHAPE -> MUL_MAT(hadamard), single row, add+rms partials path:
+// one kernel normalizes the row (still written out, other nodes read it) and transforms each 128-element block.
+static bool ggml_vk_can_fuse_rms_norm_fwht(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    // GGML_VK_DISABLE_RMS_NORM_FWHT: keep RMS_NORM_MUL and MUL_RESHAPE_MUL_MAT separate (A/B)
+    static const bool disabled = getenv("GGML_VK_DISABLE_RMS_NORM_FWHT") != nullptr;
+    if (disabled || node_idx + 4 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * rms = cgraph->nodes[node_idx];
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+    if (rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT },
+            { node_idx + 1, node_idx + 4 })) {
+        return false;
+    }
+    if (mul->src[0] != rms && mul->src[1] != rms) {
+        return false;
+    }
+    const ggml_tensor * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    const ggml_tensor * smul   = cgraph->nodes[node_idx + 2];
+    if (smul->src[0] != mul && smul->src[1] != mul) {
+        return false;
+    }
+    if (!ggml_vk_can_fuse_fwht_signed(ctx, cgraph, node_idx + 2)) {
+        return false;
+    }
+    const int64_t ncols = rms->ne[0];
+    const int64_t n     = cgraph->nodes[node_idx + 4]->src[0]->ne[0];
+    if (!(rms->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&
+          ggml_is_contiguous(rms->src[0]) && ggml_is_contiguous(weight) && ggml_is_contiguous(mul) &&
+          weight->ne[0] == ncols && ggml_nrows(weight) == 1 && ggml_are_same_shape(mul, rms) &&
+          n > 0 && ncols % n == 0)) {
+        return false;
+    }
+    if (ctx->do_add_rms_partials) {
+        // one 128-thread workgroup per 128 columns of the single row: a block must not span workgroups
+        return ctx->device->pipeline_rms_norm_mul_partials_fwht_f32 != nullptr && ggml_nrows(rms) == 1 &&
+            ncols % 128 == 0 && n <= 128 && 128 % n == 0;
+    }
+    // one workgroup per 512-column slice of each row (rms_norm.comp BLOCK_SIZE); a hadamard block must fit
+    // in a slice, and the row's slices times rows must fit the x workgroup count limit
+    return ctx->device->pipeline_rms_norm_mul_fwht_f32 != nullptr && n <= 512 && 512 % n == 0 &&
+        (uint64_t) ggml_nrows(rms) * CEIL_DIV(ncols, 512) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+        rms->ne[2] == 1 && rms->ne[3] == 1;
+}
+
 // split SWIGLU -> MUL(signs) -> RESHAPE -> MUL_MAT(hadamard): fold the activation into the transform load
 static bool ggml_vk_can_fuse_fwht_glu_signed(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (node_idx + 3 >= cgraph->n_nodes) {
@@ -11314,6 +11364,59 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         return;
     }
 
+    if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_FWHT) {
+        GGML_ASSERT(ctx->num_additional_fused_ops == 4);
+        ggml_tensor * mul  = cgraph->nodes[node_idx + 1];
+        ggml_tensor * smul = cgraph->nodes[node_idx + 2];
+        ggml_tensor * mm   = cgraph->nodes[node_idx + 4];
+        const ggml_tensor * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+        const ggml_tensor * signs  = smul->src[0] == mul ? smul->src[1] : smul->src[0];
+        const int64_t n = mm->src[0]->ne[0];
+
+        const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, mul) : 0;
+        vk_op_rms_norm_fwht_push_constants pc = {
+            ggml_vk_rms_norm_push_constants(src0, weight, mul, op_params[0], num_partials),
+            (uint32_t)(get_misalign_bytes(ctx, signs) / ggml_type_size(signs->type)),
+            (uint32_t)signs->ne[0],
+            (uint32_t)(get_misalign_bytes(ctx, mm) / ggml_type_size(mm->type)),
+            (uint32_t)n,
+            1.0f / std::sqrt((float)n),
+            (uint32_t)CEIL_DIV(src0->ne[0], 512),
+        };
+        init_pushconst_tensor_offsets(ctx, pc.bin, src0, weight, nullptr, nullptr, mul);
+
+        if (ctx->do_add_rms_partials) {
+            vk_pipeline pipeline = ctx->device->pipeline_rms_norm_mul_partials_fwht_f32;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {
+                    ggml_vk_tensor_subbuffer(ctx, src0, true),
+                    ggml_vk_tensor_subbuffer(ctx, weight, true),
+                    ggml_vk_tensor_subbuffer(ctx, mul, true),
+                    ggml_vk_subbuffer(ctx, ctx->prealloc_add_rms_partials, ctx->prealloc_size_add_rms_partials_offset),
+                    ggml_vk_tensor_subbuffer(ctx, signs, true),
+                    ggml_vk_tensor_subbuffer(ctx, mm, true),
+                }, pc, { (uint32_t)CEIL_DIV(src0->ne[0], 128), 1, 1 });
+        } else {
+            vk_pipeline pipeline = ctx->device->pipeline_rms_norm_mul_fwht_f32;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                {
+                    ggml_vk_tensor_subbuffer(ctx, src0, true),
+                    ggml_vk_tensor_subbuffer(ctx, weight, true),
+                    ggml_vk_tensor_subbuffer(ctx, mul, true),
+                    ggml_vk_tensor_subbuffer(ctx, signs, true),
+                    ggml_vk_tensor_subbuffer(ctx, mm, true),
+                }, pc, {
+                    (uint32_t)src0->ne[1] * pc.split,
+                    std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                    std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+                });
+        }
+        ggml_vk_rms_norm_finish(ctx, src0);
+        return;
+    }
+
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD || ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         ggml_tensor * add = cgraph->nodes[node_idx + 2];
@@ -14950,6 +15053,15 @@ static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, gg
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (ggml_vk_can_fuse_rms_norm_fwht(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 4;
+                ctx->fused_rms_norm_mode = RMS_NORM_MUL_FWHT;
+                // the normalized row (MUL) has other readers and is written too
+                ctx->fused_ops_write_mask |= 1 << 1;
+                fusion_string = "RMS_NORM_MUL_FWHT";
+                std::fill_n(op_srcs_fused_elementwise, 5, false);
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
             } else if (int n_gdn = ggml_vk_can_fuse_gdn_state_cpy(cgraph, i)) {
                 ctx->num_additional_fused_ops = n_gdn;
                 ctx->fused_gdn_state_cpy = true;
@@ -15535,9 +15647,74 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
         };
 
+        // RMS_NORM -> MUL(weight) -> MUL(signs) -> RESHAPE -> MUL_MAT(hadamard): pull the chain right behind
+        // the norm so RMS_NORM_MUL_FWHT can match. Only the norm output (MUL) and the transform depend on
+        // earlier nodes; nothing between them is needed by the chain.
+        auto const &pull_rms_fwht = [&](int rms_idx) -> bool {
+            const ggml_tensor * rms = graph->nodes[rms_idx];
+            if (rms->op != GGML_OP_RMS_NORM) {
+                return false;
+            }
+            const int lim = std::min(rms_idx + 30, graph->n_nodes);
+            int mul_idx = -1, smul_idx = -1;
+            for (int k = rms_idx + 1; k < lim; ++k) {
+                if (used[k]) {
+                    continue;
+                }
+                const ggml_tensor * n = graph->nodes[k];
+                if (mul_idx == -1) {
+                    if (n->op == GGML_OP_MUL && (n->src[0] == rms || n->src[1] == rms)) {
+                        mul_idx = k;
+                    } else if (n->src[0] == rms || n->src[1] == rms) {
+                        return false; // another reader of the bare norm: leave the order alone
+                    }
+                    continue;
+                }
+                const ggml_tensor * mul = graph->nodes[mul_idx];
+                if (n->op == GGML_OP_MUL && (n->src[0] == mul || n->src[1] == mul)) {
+                    const ggml_tensor * other = n->src[0] == mul ? n->src[1] : n->src[0];
+                    if (other->op == GGML_OP_NONE) {
+                        smul_idx = k;
+                        break;
+                    }
+                }
+            }
+            if (mul_idx == -1 || smul_idx == -1) {
+                return false;
+            }
+            int reshape_idx = -1, mm_idx = -1;
+            for (int k = smul_idx + 1; k < std::min(smul_idx + 15, graph->n_nodes); ++k) {
+                if (used[k]) {
+                    continue;
+                }
+                const ggml_tensor * n = graph->nodes[k];
+                if (reshape_idx == -1) {
+                    if (n->op == GGML_OP_RESHAPE && n->src[0] == graph->nodes[smul_idx]) {
+                        reshape_idx = k;
+                    }
+                    continue;
+                }
+                if (n->op == GGML_OP_MUL_MAT && n->src[1] == graph->nodes[reshape_idx] &&
+                    n->src[0]->op == GGML_OP_NONE && ggml_get_op_params_i32(n, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+                    mm_idx = k;
+                    break;
+                }
+            }
+            if (mm_idx == -1) {
+                return false;
+            }
+            for (int k : { mul_idx, smul_idx, reshape_idx, mm_idx }) {
+                current_set.push_back(k);
+                used[k] = true;
+            }
+            return true;
+        };
+
         // First, grab the next unused node.
         current_set.push_back(first_unused);
-        pull_fwht_signed(first_unused);
+        if (!pull_rms_fwht(first_unused)) {
+            pull_fwht_signed(first_unused);
+        }
 
         // Loop through the next N nodes. Grab any that don't depend on other nodes that
         // haven't already been run. Nodes that have already been run have used[i] set
