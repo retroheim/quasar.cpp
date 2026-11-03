@@ -779,30 +779,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     for (const auto & r : tq_rot_cache.retired) {
         free_buf(r.ptr, r.dev);
     }
-    for (const auto & t : moe_tables) {
-        free_buf((char *) t.ptr, t.dev);
-    }
-    for (const auto & r : moe_tables_retired) {
-        free_buf(r.ptr, r.dev);
-    }
-    for (const auto & s : moe_slabs) {
-        free_buf((char *) s.slab,        s.dev);
-        free_buf((char *) s.slot_expert, s.dev);
-        free_buf((char *) s.claim,       s.dev);
-        free_buf((char *) s.hit,         s.dev);
-        free_buf((char *) s.won,         s.dev);
-        free_buf((char *) s.miss_expert, s.dev);
-        free_buf((char *) s.miss_slot,   s.dev);
-        free_buf((char *) s.n_miss,      s.dev);
-    }
 
     q8_cache.ptr = nullptr;
     q8_cache.retired.clear();
     tq_rot_cache.ptr = nullptr;
     tq_rot_cache.retired.clear();
-    moe_tables.clear();
-    moe_tables_retired.clear();
-    moe_slabs.clear();
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -1627,14 +1608,6 @@ static const char * ggml_backend_cuda_host_buffer_type_name(ggml_backend_buffer_
 // measured so far leaving an embedding in plain CPU memory and gathering it there was slightly
 // faster than gathering it on the GPU across the bus. It pays when the tensor is large enough that
 // the VRAM matters and sparse enough that the reads do not.
-// Whether MoE expert weights may stay in pinned host memory and be read per expert. Separate from
-// the gather opt-in above because the cost model is different: a gather touches a few rows, while
-// an expert read moves megabytes, and is only affordable when most routed experts are cached.
-static bool ggml_cuda_moe_host_experts_enabled() {
-    static const bool enabled = getenv("GGML_MOE_HOST_EXPERTS") != nullptr;
-    return enabled;
-}
-
 static bool ggml_cuda_host_weights_enabled() {
     static const bool enabled = getenv("GGML_CUDA_ALLOW_HOST_WEIGHTS") != nullptr;
     return enabled;
@@ -9540,17 +9513,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // memory so the copy engine can consume it, so rejecting it here would push every
             // streamed KV write to the CPU. The value and destination sources are not admitted.
             if (op->op == GGML_OP_SET_ROWS && i == 1) {
-                continue;
-            }
-            // A MoE expert stack is the one weight that is not really streamed: a token routes to
-            // a handful of experts out of hundreds, so the traffic is per-expert rather than the
-            // whole tensor. That is what makes it a candidate for living in host memory with only
-            // the hot experts cached in VRAM. Admitted only for the TQ expert path, which
-            // addresses experts through a table and so can be pointed at either place, and only
-            // when explicitly opted in.
-            if (op->op == GGML_OP_MUL_MAT_ID && i == 0 &&
-                (src->type == GGML_TYPE_TQ3_1S || src->type == GGML_TYPE_TQ4_1S) &&
-                ggml_cuda_moe_host_experts_enabled()) {
                 continue;
             }
             return false;
