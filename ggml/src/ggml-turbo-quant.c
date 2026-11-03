@@ -33,10 +33,7 @@ int turbo3_cpu_wht_group_size = 0;
 
 /* ---------- constants ---------- */
 
-#define TURBO_SEED_ROTATION 42
-#define TURBO_SEED_QJL      1042
 #define TURBO_D             128  /* rotation group size = head_dim (independent of block size) */
-#define TURBO_QJL_CONST     1.2533141373155003f  /* sqrt(pi/2) */
 
 /* Optimal centroids from paper (scaled by 1/sqrt(d)) */
 /* 2-bit: {±0.453, ±1.51} / sqrt(d) */
@@ -47,120 +44,6 @@ static const float CENTROIDS_3BIT[8] = {
     -0.190207f, -0.118786f, -0.066822f, -0.021663f,
      0.021663f,  0.066822f,  0.118786f,  0.190207f
 };
-
-/* ---------- rotation matrix (lazy init) ---------- */
-
-static float turbo_rotation[TURBO_D * TURBO_D];
-static float turbo_rotation_t[TURBO_D * TURBO_D]; /* transpose */
-static int   turbo_rotation_initialized = 0;
-
-/* Simple LCG PRNG for deterministic rotation generation */
-static uint64_t turbo_prng_state;
-
-static void turbo_prng_seed(uint64_t seed) {
-    turbo_prng_state = seed;
-}
-
-static double turbo_prng_normal(void) {
-    /* Box-Muller transform from uniform LCG */
-    turbo_prng_state = turbo_prng_state * 6364136223846793005ULL + 1442695040888963407ULL;
-    double u1 = (double)(turbo_prng_state >> 11) / (double)(1ULL << 53);
-    if (u1 < 1e-15) u1 = 1e-15;
-    turbo_prng_state = turbo_prng_state * 6364136223846793005ULL + 1442695040888963407ULL;
-    double u2 = (double)(turbo_prng_state >> 11) / (double)(1ULL << 53);
-    return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
-}
-
-static void turbo_init_rotation(void) {
-    if (turbo_rotation_initialized) return;
-
-    const int d = TURBO_D;
-
-    /* Generate random Gaussian matrix directly into turbo_rotation.
-     * Previous code used a 64KB stack-local G[] then memcpy'd — this
-     * caused stack overflow on llama.cpp worker threads with reduced
-     * stack sizes. */
-    turbo_prng_seed(TURBO_SEED_ROTATION);
-    for (int i = 0; i < d * d; i++) {
-        turbo_rotation[i] = (float)turbo_prng_normal();
-    }
-
-    /* QR decomposition via modified Gram-Schmidt */
-    /* Q stored column-major in turbo_rotation */
-
-    for (int j = 0; j < d; j++) {
-        /* Normalize column j */
-        float norm = 0.0f;
-        for (int i = 0; i < d; i++) {
-            norm += turbo_rotation[i * d + j] * turbo_rotation[i * d + j];
-        }
-        norm = sqrtf(norm);
-        if (norm > 1e-10f) {
-            for (int i = 0; i < d; i++) {
-                turbo_rotation[i * d + j] /= norm;
-            }
-        }
-
-        /* Orthogonalize remaining columns against j */
-        for (int k = j + 1; k < d; k++) {
-            float dot = 0.0f;
-            for (int i = 0; i < d; i++) {
-                dot += turbo_rotation[i * d + j] * turbo_rotation[i * d + k];
-            }
-            for (int i = 0; i < d; i++) {
-                turbo_rotation[i * d + k] -= dot * turbo_rotation[i * d + j];
-            }
-        }
-    }
-
-    /* Compute transpose */
-    for (int i = 0; i < d; i++) {
-        for (int j = 0; j < d; j++) {
-            turbo_rotation_t[i * d + j] = turbo_rotation[j * d + i];
-        }
-    }
-
-    turbo_rotation_initialized = 1;
-}
-
-/* ---------- QJL projection matrix (lazy init, seed-based) ---------- */
-
-static float turbo_qjl_matrix[TURBO_D * TURBO_D];
-static float turbo_qjl_matrix_t[TURBO_D * TURBO_D];
-static int   turbo_qjl_initialized = 0;
-
-static void turbo_init_qjl(void) {
-    if (turbo_qjl_initialized) return;
-
-    const int d = TURBO_D;
-    turbo_prng_seed(TURBO_SEED_QJL);
-
-    for (int i = 0; i < d * d; i++) {
-        turbo_qjl_matrix[i] = (float)turbo_prng_normal();
-    }
-
-    /* Transpose */
-    for (int i = 0; i < d; i++) {
-        for (int j = 0; j < d; j++) {
-            turbo_qjl_matrix_t[i * d + j] = turbo_qjl_matrix[j * d + i];
-        }
-    }
-
-    turbo_qjl_initialized = 1;
-}
-
-/* ---------- helper: matrix-vector multiply ---------- */
-
-static void matvec(const float * M, const float * x, float * y, int d) {
-    /* y = M @ x, M is row-major d×d */
-    for (int i = 0; i < d; i++) {
-        float sum = 0.0f;
-        for (int j = 0; j < d; j++) {
-            sum += M[i * d + j] * x[j];
-        }
-        y[i] = sum;
-    }
-}
 
 /* ---------- nearest centroid ---------- */
 
@@ -565,11 +448,9 @@ size_t quantize_turbo2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
     return nrows * row_size;
 }
 
-/* ---------- TURBO4_0: 3-bit PolarQuant + 1-bit QJL ---------- */
+/* ---------- TURBO4_0: 4-bit PolarQuant ---------- */
 
 void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
-    turbo_init_qjl();
 
     assert(k % QK_TURBO4 == 0);
     const int nb = k / QK_TURBO4;
@@ -597,7 +478,6 @@ void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * G
         memcpy(rotated, normalized, d * sizeof(float));
         turbo_cpu_fwht(rotated, d);
 
-#if TURBO4_USE_4BIT
         /* Step 3: 4-bit quantization (16 centroids) */
         static const float CENTROIDS_4BIT[16] = {
             -0.241529f, -0.182877f, -0.143016f, -0.111036f,
@@ -618,73 +498,23 @@ void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * G
         float recon_norm = sqrtf(recon_norm_sq);
         float corrected_norm = (recon_norm > 1e-10f) ? norm / recon_norm : norm;
         y[block].norm = GGML_FP32_TO_FP16(corrected_norm);
-#else
-        /* Step 3: 3-bit quantization (8 centroids) */
-        uint8_t indices[TURBO_D];
-        for (int i = 0; i < d; i++) {
-            indices[i] = (uint8_t)nearest_centroid_3bit(rotated[i]);
-        }
-
-        /* Step 4: Residual */
-        float reconstructed[TURBO_D];
-        for (int i = 0; i < d; i++) {
-            reconstructed[i] = CENTROIDS_3BIT[indices[i]];
-        }
-        float mse_recon[TURBO_D];
-        matvec(turbo_rotation_t, reconstructed, mse_recon, d);
-
-        float residual[TURBO_D];
-        for (int i = 0; i < d; i++) {
-            residual[i] = normalized[i] - mse_recon[i];
-        }
-
-        /* Step 5: QJL */
-        float projected[TURBO_D];
-        matvec(turbo_qjl_matrix, residual, projected, d);
-#endif
 
         /* Pack */
-#if !TURBO4_USE_4BIT
-        y[block].norm  = GGML_FP32_TO_FP16(norm);
-#endif
 
-#if TURBO4_USE_4BIT
         /* 4-bit PolarQuant: nibble pack into qs[64] */
         memset(y[block].qs, 0, d / 2);
         for (int i = 0; i < d; i++) {
             y[block].qs[i / 2] |= (uint8_t)((indices[i] & 0xF) << ((i % 2) * 4));
         }
-#else
-        /* Legacy 3-bit + QJL: pack 3-bit indices + QJL signs */
-        memset(y[block].qs, 0, d * 3 / 8);
-        for (int i = 0; i < d; i++) {
-            int bit_offset = i * 3;
-            int byte_idx   = bit_offset / 8;
-            int bit_pos    = bit_offset % 8;
-            uint16_t val   = (uint16_t)(indices[i] & 0x7);
-            y[block].qs[byte_idx] |= (uint8_t)(val << bit_pos);
-            if (bit_pos > 5 && byte_idx + 1 < d * 3 / 8) {
-                y[block].qs[byte_idx + 1] |= (uint8_t)(val >> (8 - bit_pos));
-            }
-        }
-        memset(y[block].signs, 0, d / 8);
-        for (int i = 0; i < d; i++) {
-            if (projected[i] >= 0.0f) {
-                y[block].signs[i / 8] |= (1 << (i % 8));
-            }
-        }
-#endif
     }
 }
 
 void dequantize_row_turbo4_0(const block_turbo4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
 
     assert(k % QK_TURBO4 == 0);
     const int nb = k / QK_TURBO4;
     const int d  = QK_TURBO4;
 
-#if TURBO4_USE_4BIT
     /* 4-bit PolarQuant: nibble unpack → centroid → inverse rotate → scale */
     /* TODO: add proper 4-bit centroid table to C code (currently only in Metal) */
     static const float CENTROIDS_4BIT[16] = {
@@ -705,51 +535,6 @@ void dequantize_row_turbo4_0(const block_turbo4_0 * GGML_RESTRICT x, float * GGM
         * The inverse WHT is applied to the attention output via GGML_OP_TURBO_WHT (direction=1) in the graph. 
         */
     }
-#else
-    /* Legacy 3-bit + QJL dequant */
-    turbo_init_qjl();
-    for (int block = 0; block < nb; block++) {
-        float norm  = GGML_FP16_TO_FP32(x[block].norm);
-
-        uint8_t indices[TURBO_D];
-        for (int i = 0; i < d; i++) {
-            int bit_offset = i * 3;
-            int byte_idx   = bit_offset / 8;
-            int bit_pos    = bit_offset % 8;
-            uint16_t raw   = (uint16_t)x[block].qs[byte_idx];
-            if (byte_idx + 1 < d * 3 / 8) {
-                raw |= (uint16_t)x[block].qs[byte_idx + 1] << 8;
-            }
-            indices[i] = (uint8_t)((raw >> bit_pos) & 0x7);
-        }
-
-        float signs[TURBO_D];
-        for (int i = 0; i < d; i++) {
-            signs[i] = (x[block].signs[i / 8] & (1 << (i % 8))) ? 1.0f : -1.0f;
-        }
-
-        float rnorm = GGML_FP16_TO_FP32(x[block].rnorm);
-        const float qjl_scale = TURBO_QJL_CONST / (float)d * rnorm;
-
-        float rotated_recon[TURBO_D];
-        for (int i = 0; i < d; i++) {
-            rotated_recon[i] = CENTROIDS_3BIT[indices[i]];
-        }
-        float mse_recon[TURBO_D];
-        matvec(turbo_rotation_t, rotated_recon, mse_recon, d);
-
-        float qjl_recon[TURBO_D];
-        matvec(turbo_qjl_matrix_t, signs, qjl_recon, d);
-        for (int i = 0; i < d; i++) {
-            qjl_recon[i] *= qjl_scale;
-        }
-
-        float * dst = y + block * d;
-        for (int i = 0; i < d; i++) {
-            dst[i] = (mse_recon[i] + qjl_recon[i]) * norm;
-        }
-    }
-#endif
 }
 
 size_t quantize_turbo4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
@@ -773,7 +558,6 @@ size_t quantize_turbo4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
  * Same five-step pipeline as quantize_row_turbo4_0_ref, only the codebook and packing differ.
  */
 void quantize_row_turbo6_0_ref(const float * GGML_RESTRICT x, block_turbo6_0 * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
 
     assert(k % QK_TURBO6 == 0);
     const int nb = k / QK_TURBO6;
@@ -828,7 +612,6 @@ void quantize_row_turbo6_0_ref(const float * GGML_RESTRICT x, block_turbo6_0 * G
 }
 
 void dequantize_row_turbo6_0(const block_turbo6_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
 
     assert(k % QK_TURBO6 == 0);
     const int nb = k / QK_TURBO6;
@@ -871,7 +654,6 @@ size_t quantize_turbo6_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
  * Same pipeline as quantize_row_turbo6_0_ref with 32 centroids and a 1-bit high plane.
  */
 void quantize_row_turbo5_0_ref(const float * GGML_RESTRICT x, block_turbo5_0 * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
 
     assert(k % QK_TURBO5 == 0);
     const int nb = k / QK_TURBO5;
@@ -929,7 +711,6 @@ void quantize_row_turbo5_0_ref(const float * GGML_RESTRICT x, block_turbo5_0 * G
 }
 
 void dequantize_row_turbo5_0(const block_turbo5_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
 
     assert(k % QK_TURBO5 == 0);
     const int nb = k / QK_TURBO5;

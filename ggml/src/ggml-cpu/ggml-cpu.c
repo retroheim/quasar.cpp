@@ -3942,7 +3942,6 @@ static void turbo3_to_f32_avx512(const void * GGML_RESTRICT vx, float * GGML_RES
     }
 }
 
-#if TURBO4_USE_4BIT
 static void turbo4_to_f32_avx512(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
     const block_turbo4_0 * x = (const block_turbo4_0 *) vx;
     const __m512 c = _mm512_loadu_ps(turbo_cpu_c4);
@@ -3953,7 +3952,6 @@ static void turbo4_to_f32_avx512(const void * GGML_RESTRICT vx, float * GGML_RES
         }
     }
 }
-#endif
 
 #endif
 
@@ -3961,9 +3959,7 @@ ggml_to_float_t ggml_cpu_get_to_float(enum ggml_type type) {
 #if defined(__AVX512F__)
     switch (type) {
         case GGML_TYPE_TURBO3_0: return turbo3_to_f32_avx512;
-#if TURBO4_USE_4BIT
         case GGML_TYPE_TURBO4_0: return turbo4_to_f32_avx512;
-#endif
         default: break;
     }
 #endif

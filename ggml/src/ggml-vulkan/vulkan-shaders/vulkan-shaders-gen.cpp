@@ -1018,7 +1018,6 @@ void process_shaders() {
     // TQ3 and TQ4 share the same 32-element sign pattern and butterfly, so one
     // pipeline serves both. Takes no DATA_A_* define -- it only touches the
     // activation.
-    string_to_spv("tq_rotate_act", "tq_rotate_act.comp", {});
 
     auto get_type_str = [](bool f16) {
         return f16 ? "float16_t" : "float";
