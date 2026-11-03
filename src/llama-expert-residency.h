@@ -5,6 +5,7 @@
 #include "llama-expert-io.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,6 +32,17 @@ struct llama_expert_residency_params {
     uint64_t max_pending_write_bytes = 512ull << 20; // T2 write queue limit, evictions beyond it are not written
 
     std::shared_ptr<llama_expert_host_allocator> allocator; // T1 memory, nullptr = aligned host memory
+
+    // referenced mode: the host address of a model tensor by name (expert 0 of an expert-sliced tensor), nullptr if
+    // it is not in host memory. When set, T1 entries reference the model's own expert bytes instead of copying them
+    // (no second copy in RAM, no O_DIRECT re-read past the page cache), and a load of an mmap'd expert becomes kernel
+    // readahead. Only valid when T1 does not have to be device-accessible pinned memory (no GPU reads it through
+    // pointer tables).
+    std::function<const uint8_t * (const std::string & name)> host_tensor_data;
+
+    // the model's file mappings [base, base + size): referenced experts inside them are file-backed, so evicting one
+    // can drop its pages from the process (MADV_DONTNEED); anywhere else (weights read into RAM) it must not
+    std::vector<std::pair<const uint8_t *, size_t>> file_mappings;
 };
 
 struct llama_expert_residency_stats {

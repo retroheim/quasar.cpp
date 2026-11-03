@@ -83,6 +83,7 @@ public:
         bool                prot     = false; // in the protected segment
         bool                prefetched = false; // loaded by a prefetch and not demanded since
         bool                pf_loading = false; // a prefetch load in flight
+        bool                mapped     = false; // mem points into the model's mmap (not owned, nothing to free)
         float               score      = 0.0f;  // router weight mass of its selections, decayed per tick
         uint64_t            score_tick = 0;
         std::list<llama_expert_key>::iterator it;
@@ -98,7 +99,9 @@ public:
     // add an entry with memory for layout.total bytes, in state LOADING, at the probation end
     // makes room by evicting unpinned READY entries (probation first, then protected), calling on_evict for each
     // before its memory is freed; returns nullptr if the entry cannot fit
-    entry * insert(llama_expert_key key, const llama_expert_layout & layout, const evict_cb & on_evict);
+    // mapped_mem: instead of allocating, the entry references these bytes (the mmap'd model file): the expert stays
+    // in the page cache instead of being copied, layout.total is what it counts against the budget
+    entry * insert(llama_expert_key key, const llama_expert_layout & layout, const evict_cb & on_evict, uint8_t * mapped_mem = nullptr);
 
     // a hit: move to the most recently used end of the protected segment, keeping that segment within half the budget
     void touch(entry * e);
@@ -112,6 +115,11 @@ public:
 
     void erase(entry * e);
 
+    // referenced (mapped) entries point into a file mapping: evicting one may drop its pages (MADV_DONTNEED); never for
+    // weights read into RAM, where that would zero them
+    void set_mapped_file_backed(bool v) { mapped_file_backed_ = v; }
+    bool mapped_file_backed() const     { return mapped_file_backed_; }
+
     uint64_t budget() const { return budget_; }
     uint64_t used()   const { return used_;   }
     size_t   size()   const { return map_.size(); }
@@ -119,12 +127,14 @@ public:
 
 private:
     void unlink(entry & e);
+    void release(entry & e); // free (or, mapped, drop) the memory of an entry
     void push_back(entry & e, bool prot);
 
     uint64_t budget_;
     uint64_t used_ = 0;
     uint64_t seg_bytes_[2] = { 0, 0 }; // probation, protected
 
+    bool     mapped_file_backed_ = false;
     uint64_t tick_   = 0;
     int      window_ = 1;
     float    decay_  = 0.9f;

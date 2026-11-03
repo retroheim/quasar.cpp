@@ -2464,6 +2464,14 @@ size_t llama_model::n_devices() const {
     return devices.size();
 }
 
+std::vector<std::pair<const uint8_t *, size_t>> llama_model::mmap_ranges() const {
+    std::vector<std::pair<const uint8_t *, size_t>> res;
+    for (const auto & m : pimpl->mappings) {
+        res.emplace_back(m ? (const uint8_t *) m->addr() : nullptr, m ? m->size() : 0);
+    }
+    return res;
+}
+
 const float * llama_model::tensor_split() const {
     return params.tensor_split;
 }

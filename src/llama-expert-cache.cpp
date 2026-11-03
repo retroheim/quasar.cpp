@@ -14,6 +14,7 @@
 #if !defined(_WIN32)
 #   include <fcntl.h>
 #   include <unistd.h>
+#   include <sys/mman.h>
 #endif
 
 llama_expert_layout llama_expert_layout::compact(const std::vector<uint64_t> & part_nbytes) {
@@ -73,8 +74,30 @@ llama_expert_ram_cache::~llama_expert_ram_cache() {
             LLAMA_LOG_WARN("%s: expert %d/%d still has %d references\n", __func__,
                     llama_expert_key_il(key), llama_expert_key_expert(key), e.refs);
         }
-        alloc_->free(e.mem, e.mem_size);
+        release(e);
     }
+}
+
+void llama_expert_ram_cache::release(entry & e) {
+    if (!e.mapped) {
+        alloc_->free(e.mem, e.mem_size);
+        return;
+    }
+    if (!mapped_file_backed_) {
+        return; // the model owns the memory
+    }
+#if defined(__linux__)
+    // drop this process's pages of the expert: they stay in the page cache (clean, reclaimable) instead of the RSS
+    // only whole pages inside the parts, the neighbouring experts may share the edge pages
+    const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+    for (size_t k = 0; k < e.layout.data_off.size(); ++k) {
+        const uintptr_t b = ((uintptr_t) (e.mem + e.layout.data_off[k]) + pg - 1) & ~(pg - 1);
+        const uintptr_t x = ((uintptr_t) (e.mem + e.layout.data_off[k] + e.layout.nbytes[k])) & ~(pg - 1);
+        if (x > b) {
+            madvise((void *) b, x - b, MADV_DONTNEED);
+        }
+    }
+#endif
 }
 
 llama_expert_ram_cache::entry * llama_expert_ram_cache::find(llama_expert_key key) {
@@ -93,7 +116,7 @@ void llama_expert_ram_cache::push_back(entry & e, bool prot) {
     seg_bytes_[prot] += e.mem_size;
 }
 
-llama_expert_ram_cache::entry * llama_expert_ram_cache::insert(llama_expert_key key, const llama_expert_layout & layout, const evict_cb & on_evict) {
+llama_expert_ram_cache::entry * llama_expert_ram_cache::insert(llama_expert_key key, const llama_expert_layout & layout, const evict_cb & on_evict, uint8_t * mapped_mem) {
     GGML_ASSERT(map_.find(key) == map_.end());
 
     const uint64_t need = layout.total;
@@ -143,7 +166,7 @@ llama_expert_ram_cache::entry * llama_expert_ram_cache::insert(llama_expert_key 
         }
     }
 
-    void * mem = alloc_->alloc(need);
+    void * mem = mapped_mem ? (void *) mapped_mem : alloc_->alloc(need);
     if (mem == nullptr) {
         LLAMA_LOG_ERROR("%s: failed to allocate %.1f MiB of %s memory\n", __func__, need / 1048576.0, alloc_->name());
         return nullptr;
@@ -155,6 +178,7 @@ llama_expert_ram_cache::entry * llama_expert_ram_cache::insert(llama_expert_key 
     e.mem_size = need;
     e.layout   = layout;
     e.state    = LOADING;
+    e.mapped   = mapped_mem != nullptr;
     push_back(e, false);
     used_ += need;
     return &e;
@@ -187,7 +211,7 @@ float llama_expert_ram_cache::score(const entry & e) const {
 void llama_expert_ram_cache::erase(entry * e) {
     unlink(*e);
     used_ -= e->mem_size;
-    alloc_->free(e->mem, e->mem_size);
+    release(*e);
     map_.erase(e->key);
 }
 

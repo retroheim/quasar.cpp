@@ -424,6 +424,18 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
                     break;
                 }
 
+                // no GPU reads T1 directly: T1 references the model's own expert bytes (mmap'd or read into RAM) instead
+                // of copying them, so the tiers never hold a second copy of the model in RAM
+                if (!rparams.allocator) {
+                    const llama_model * m = model;
+                    rparams.host_tensor_data = [m](const std::string & name) -> const uint8_t * {
+                        const ggml_tensor * t = m->get_tensor(name.c_str());
+                        return t != nullptr && t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer)
+                            ? (const uint8_t *) t->data : nullptr;
+                    };
+                    rparams.file_mappings = model->mmap_ranges();
+                }
+
                 const std::vector<std::string> paths = splits.empty() ? std::vector<std::string>{ fname } : splits;
                 model->expert_residency = llama_expert_residency_init(paths, rparams);
                 if (!model->expert_residency) {
