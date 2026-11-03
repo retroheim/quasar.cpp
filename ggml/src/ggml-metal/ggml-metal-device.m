@@ -1566,10 +1566,42 @@ static bool ggml_metal_supports_mul_mat_op(
     return mm_path;
 }
 
+// The ik_llama.cpp quant types (Q6_0, IQ*_K, IQ*_KS, IQ4_KSS, IQ2_KL) have no Metal kernels: report
+// them unsupported for every op so the scheduler keeps them on the CPU instead of failing at
+// pipeline lookup.
+static bool ggml_metal_type_is_iqk(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q6_0:
+        case GGML_TYPE_IQ2_K:
+        case GGML_TYPE_IQ3_K:
+        case GGML_TYPE_IQ4_K:
+        case GGML_TYPE_IQ5_K:
+        case GGML_TYPE_IQ6_K:
+        case GGML_TYPE_IQ4_KS:
+        case GGML_TYPE_IQ2_KS:
+        case GGML_TYPE_IQ4_KSS:
+        case GGML_TYPE_IQ5_KS:
+        case GGML_TYPE_IQ3_KS:
+        case GGML_TYPE_IQ2_KL:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;
+
+    if (ggml_metal_type_is_iqk(op->type)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != NULL && ggml_metal_type_is_iqk(op->src[i]->type)) {
+            return false;
+        }
+    }
 
     if (!has_bfloat) {
         if (op->type == GGML_TYPE_BF16) {
