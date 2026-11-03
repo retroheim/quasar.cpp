@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Expert tiers on aurora: VRAM 64 GB at about 936 GB per second, pinned RAM about 100 GB at 50, Optane about 110 GB at 2, NVMe 4 TB at 5">
+<rect width="1280" height="400" rx="12" fill="#181825"/>
+<g font-family="'JetBrains Mono','Fira Code','SFMono-Regular',Menlo,Consolas,monospace">
+<text x="40" y="46" font-size="20" font-weight="700" fill="#cdd6f4">Where an expert lives on aurora</text>
+<text x="40" y="72" font-size="13" fill="#7f849c">read bandwidth per tier, log scale · nominal figures, measured at startup by the cost model</text>
+<line x1="560.0" y1="96" x2="560.0" y2="360" stroke="#313244" stroke-width="1"/>
+<text x="560.0" y="380" font-size="11" fill="#7f849c" text-anchor="middle">1 GB/s</text>
+<line x1="733.3" y1="96" x2="733.3" y2="360" stroke="#313244" stroke-width="1"/>
+<text x="733.3" y="380" font-size="11" fill="#7f849c" text-anchor="middle">10 GB/s</text>
+<line x1="906.7" y1="96" x2="906.7" y2="360" stroke="#313244" stroke-width="1"/>
+<text x="906.7" y="380" font-size="11" fill="#7f849c" text-anchor="middle">100 GB/s</text>
+<line x1="1080.0" y1="96" x2="1080.0" y2="360" stroke="#313244" stroke-width="1"/>
+<text x="1080.0" y="380" font-size="11" fill="#7f849c" text-anchor="middle">1000 GB/s</text>
+<rect x="40" y="104" width="56" height="44" rx="8" fill="#89b4fa"/>
+<text x="68" y="132" font-size="16" font-weight="700" fill="#181825" text-anchor="middle">T0</text>
+<text x="112" y="123" font-size="14" font-weight="700" fill="#cdd6f4">VRAM · 2× RTX 3090 + A4000</text>
+<text x="112" y="142" font-size="12" fill="#7f849c">hot experts, computed in place</text>
+<text x="544" y="132" font-size="14" fill="#a6adc8" text-anchor="end">64 GB</text>
+<path d="M560.0,116.0 H1071.0 Q1075.0,116.0 1075.0,120.0 V132.0 Q1075.0,136.0 1071.0,136.0 H560.0 Z" fill="#89b4fa"/>
+<text x="1083.0" y="131" font-size="12" fill="#cdd6f4">~936 GB/s</text>
+<line x1="68" y1="150" x2="68" y2="168" stroke="#585b70" stroke-width="2" stroke-dasharray="3 3"/>
+<rect x="40" y="170" width="56" height="44" rx="8" fill="#74a8f0"/>
+<text x="68" y="198" font-size="16" font-weight="700" fill="#181825" text-anchor="middle">T1</text>
+<text x="112" y="189" font-size="14" font-weight="700" fill="#cdd6f4">pinned DDR4 · shared by all GPUs</text>
+<text x="112" y="208" font-size="12" fill="#7f849c">warm experts · CPU miss path · zero-copy reads</text>
+<text x="544" y="198" font-size="14" fill="#a6adc8" text-anchor="end">~100 GB</text>
+<path d="M560.0,182.0 H850.5 Q854.5,182.0 854.5,186.0 V198.0 Q854.5,202.0 850.5,202.0 H560.0 Z" fill="#74a8f0"/>
+<text x="862.5" y="197" font-size="12" fill="#cdd6f4">~50 GB/s</text>
+<line x1="68" y1="216" x2="68" y2="234" stroke="#585b70" stroke-width="2" stroke-dasharray="3 3"/>
+<rect x="40" y="236" width="56" height="44" rx="8" fill="#5f86d6"/>
+<text x="68" y="264" font-size="16" font-weight="700" fill="#181825" text-anchor="middle">T2</text>
+<text x="112" y="255" font-size="14" font-weight="700" fill="#cdd6f4">Intel Optane blob cache</text>
+<text x="112" y="274" font-size="12" fill="#7f849c">cool experts · ~10 µs random reads</text>
+<text x="544" y="264" font-size="14" fill="#a6adc8" text-anchor="end">~110 GB</text>
+<path d="M560.0,248.0 H608.2 Q612.2,248.0 612.2,252.0 V264.0 Q612.2,268.0 608.2,268.0 H560.0 Z" fill="#5f86d6"/>
+<text x="620.2" y="263" font-size="12" fill="#cdd6f4">~2 GB/s</text>
+<line x1="68" y1="282" x2="68" y2="300" stroke="#585b70" stroke-width="2" stroke-dasharray="3 3"/>
+<rect x="40" y="302" width="56" height="44" rx="8" fill="#4a6fb5"/>
+<text x="68" y="330" font-size="16" font-weight="700" fill="#181825" text-anchor="middle">T3</text>
+<text x="112" y="321" font-size="14" font-weight="700" fill="#cdd6f4">WD Black NVMe · GGUF read directly</text>
+<text x="112" y="340" font-size="12" fill="#7f849c">everything else · io_uring · O_DIRECT</text>
+<text x="544" y="330" font-size="14" fill="#a6adc8" text-anchor="end">4 TB</text>
+<path d="M560.0,314.0 H677.2 Q681.2,314.0 681.2,318.0 V330.0 Q681.2,334.0 677.2,334.0 H560.0 Z" fill="#4a6fb5"/>
+<text x="689.2" y="329" font-size="12" fill="#cdd6f4">~5 GB/s</text>
+</g>
+</svg>
