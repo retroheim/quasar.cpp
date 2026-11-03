@@ -14,6 +14,80 @@
 #include <future>
 #include <regex>
 #include <unordered_set>
+#include <thread>
+
+// Load-time repacks: a tensor is created (and stored) in a different ggml type than the file, and its
+// bytes are converted on the CPU while loading. The graph, the scheduler, --fit and get_tensor all see
+// the stored type; file byte ranges keep using the file type (llama_tensor_weight::tensor).
+//   TQ4_1S -> Q8_0   on CUDA device buffers: CUDA's TQ4_1S prefill dequantizes through f16 cuBLAS
+//                    with a per-element inverse WHT (about 2x slower than Q8_0 MMQ); native TQ4_1S
+//                    decode is faster but costs 1.7x less VRAM -- set GGML_TQ_NATIVE=1 to keep it
+//   TQ1_0  -> PTQ1_0 } on GPU buffers whose backend has no kernels for the upstream ternary types but
+//   TQ2_0  -> PQ2_0  } supports the Prism group-128 codecs; both repacks are lossless (same trits and
+//                      fp16 scale, see docs/quasar/LOW-BIT-CODECS.md)
+// LLAMA_LOAD_REPACK=0 disables all of them.
+static bool llama_load_repack_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_LOAD_REPACK");
+        return !(env && env[0] == '0');
+    }();
+    return enabled;
+}
+
+static bool llama_buft_is_gpu(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && !ggml_backend_buft_is_host(buft);
+}
+
+static bool llama_buft_is_cuda(ggml_backend_buffer_type_t buft) {
+    if (!llama_buft_is_gpu(buft)) {
+        return false;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_buft_get_device(buft));
+    return reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+}
+
+// codec-equivalent target for upstream ternary types that a GPU backend may lack kernels for
+static ggml_type llama_repack_lossless_target(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_TQ1_0: return GGML_TYPE_PTQ1_0;
+        case GGML_TYPE_TQ2_0: return GGML_TYPE_PQ2_0;
+        default:              return GGML_TYPE_COUNT;
+    }
+}
+
+static void llama_tensor_set_type(ggml_tensor * t, ggml_type type) {
+    t->type  = type;
+    t->nb[0] = ggml_type_size(type);
+    t->nb[1] = ggml_row_size(type, t->ne[0]);
+    for (int i = 2; i < GGML_MAX_DIMS; i++) {
+        t->nb[i] = t->nb[i - 1]*t->ne[i - 1];
+    }
+}
+
+// convert nrows rows of ne0 elements from src_type to dst_type through f32, in parallel
+static void llama_repack_rows(ggml_type src_type, ggml_type dst_type, const uint8_t * src, uint8_t * dst,
+        int64_t ne0, int64_t nrows) {
+    const ggml_type_traits * traits = ggml_get_type_traits(src_type);
+    GGML_ASSERT(traits->to_float != nullptr);
+    const size_t src_row = ggml_row_size(src_type, ne0);
+    const size_t dst_row = ggml_row_size(dst_type, ne0);
+
+    const int64_t n_threads = std::max<int64_t>(1, std::min<int64_t>(nrows, std::min(16u, std::max(1u, std::thread::hardware_concurrency()))));
+    std::vector<std::thread> workers;
+    for (int64_t t = 0; t < n_threads; ++t) {
+        workers.emplace_back([&, t] {
+            std::vector<float> row(ne0);
+            for (int64_t r = t; r < nrows; r += n_threads) {
+                traits->to_float(src + r*src_row, row.data(), ne0);
+                ggml_quantize_chunk(dst_type, row.data(), dst + r*dst_row, 0, 1, ne0, nullptr);
+            }
+        });
+    }
+    for (auto & w : workers) {
+        w.join();
+    }
+}
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1473,6 +1547,32 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    // load-time repacks (see llama_load_repack_enabled)
+    if (!is_lazy && llama_load_repack_enabled()) {
+        ggml_type dst_type = GGML_TYPE_COUNT;
+        if (t_meta.type == GGML_TYPE_TQ4_1S && llama_buft_is_cuda(buft)) {
+            const char * native = getenv("GGML_TQ_NATIVE");
+            if (!(native && native[0] == '1')) {
+                dst_type = GGML_TYPE_Q8_0;
+            }
+        } else if (llama_repack_lossless_target(t_meta.type) != GGML_TYPE_COUNT && !llama_buft_is_gpu(buft)) {
+            // no GPU kernels for the upstream type: retry the buffer selection with the equivalent Prism codec
+            ggml_tensor t_alt = t_meta;
+            llama_tensor_set_type(&t_alt, llama_repack_lossless_target(t_meta.type));
+            ggml_backend_buffer_type_t buft_alt = buft_for_tensor(&t_alt);
+            if (buft_alt && llama_buft_is_gpu(buft_alt)) {
+                dst_type = t_alt.type;
+                buft = buft_alt;
+            }
+        }
+        if (dst_type != GGML_TYPE_COUNT) {
+            const size_t file_bytes = ggml_nbytes(&t_meta);
+            repacked[ggml_get_name(&t_meta)] = t_meta.type;
+            llama_tensor_set_type(&t_meta, dst_type);
+            repack_extra_bytes += ggml_nbytes(&t_meta) - file_bytes;
+        }
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -1507,6 +1607,18 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
         }
         LLAMA_LOG_INFO("%s: partial load — used %d of %d tensors in the file (rest belong to a sibling model on the same .gguf)\n",
                 __func__, n_created, n_tensors);
+    }
+    if (!repacked.empty()) {
+        std::map<std::string, int> counts;
+        for (const auto & [name, file_type] : repacked) {
+            counts[std::string(ggml_type_name(file_type))]++;
+        }
+        std::string summary;
+        for (const auto & [type_name, n] : counts) {
+            summary += format("%s%d %s", summary.empty() ? "" : ", ", n, type_name.c_str());
+        }
+        LLAMA_LOG_INFO("%s: load-time repack of %zu tensors (%s) into GPU-native types, %+.1f MiB; LLAMA_LOAD_REPACK=0 disables\n",
+                __func__, repacked.size(), summary.c_str(), repack_extra_bytes/1024.0/1024.0);
     }
     if (n_tensors_moved > 0) {
         LLAMA_LOG_DEBUG("%s: tensor '%s' (%s) (and %zu others) cannot be used with preferred buffer type %s, using %s instead\n",
@@ -1610,7 +1722,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             continue;
         }
         own.insert(weight);
-        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
     }
 
     for (const auto & it : ctx_map) {
@@ -1623,7 +1735,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             if (!weight || weight->idx != idx || own.count(weight)) {
                 continue;
             }
-            other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+            other.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
         }
     }
 
@@ -1802,6 +1914,29 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (const auto it = repacked.find(ggml_get_name(cur)); it != repacked.end()) {
+            const size_t n_file = ggml_nbytes(weight->tensor);
+            std::vector<no_init<uint8_t>> src_buf;
+            const uint8_t * src = nullptr;
+            if (use_mmap) {
+                src = (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs;
+            } else {
+                src_buf.resize(n_file);
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(src_buf.data(), n_file);
+                src = (const uint8_t *) src_buf.data();
+            }
+            if (check_tensors && !ggml_validate_row_data(it->second, src, n_file)) {
+                throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+            }
+            std::vector<no_init<uint8_t>> dst_buf(n_size);
+            llama_repack_rows(it->second, cur->type, src, (uint8_t *) dst_buf.data(), cur->ne[0], ggml_nrows(cur));
+            ggml_backend_tensor_set(cur, dst_buf.data(), 0, n_size);
+            size_done += n_file;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
