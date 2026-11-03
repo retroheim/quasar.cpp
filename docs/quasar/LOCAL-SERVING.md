@@ -93,6 +93,25 @@ plain throughput at 4 slots. With 8 busy slots plain decoding is still best, bec
 switches back on as requests finish. Per-request decode at 8 slots is ~27 tok/s (~210 tok/s
 decode across the batch).
 
+**Re-measured 2026-11-03 on `main` @dfa53d393 (fix/w2-serving): the 4-slot result above no longer
+holds.** Same model, `-np 4 --kv-unified -c 32768`, `scripts/quasar-codegen-bench.py` (4.3k-token
+prompts, 384-token answers, temp 0), 3 requests per concurrency, two interleaved rounds, ranges
+over the rounds:
+
+| Concurrency | Plain: agg / per-req decode / TTFT | MTP+ngram, max-slots 2: agg / decode / TTFT | MTP+ngram, max-slots 4: agg / decode / TTFT |
+|---|---|---|---|
+| 1 | 78 / 111 / 1.36 s | 94-96 / 165 / 1.58-1.64 s | 93-96 / 164-167 / 1.58-1.67 s |
+| 2 | 115 / 85 / 1.30 s | 160-165 / 141-150 / 1.10-1.13 s | 161-162 / 142-145 / 1.10-1.11 s |
+| 4 | 148-150 / 56-64 / 1.79-1.86 s | 133-139 / 53-57 / 1.52-1.83 s | **160-188 / 129-131 / 1.03-1.19 s** |
+
+With drafting on every slot, 4 concurrent requests decode at ~2x plain per request and
+8-26% more aggregate. The earlier "drafting hurts at 4 slots" result was measured before the
+Vulkan fusion/replay work and the speculative-decoding unification on `main`; the max-slots
+gate now only costs throughput at 4 requests. `scripts/quasar-serve-bonsai.sh 9b` therefore sets
+`--spec-draft-max-slots` to the slot count (override with `SPEC_MAX_SLOTS`). At temp 0, plain
+decoding itself is only 6/12 run-to-run identical at 4 concurrent requests (continuous-batching
+numerics); spec-vs-plain divergences start mid-answer like the near-ties above.
+
 ### Prompt cache (shared repo context, different questions)
 
 | 9B, 8.4k-token shared context | TTFT |
