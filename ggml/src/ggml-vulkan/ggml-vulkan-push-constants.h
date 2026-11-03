@@ -501,6 +501,16 @@ struct vk_op_rope_push_constants {
 
 static_assert(sizeof(vk_op_rope_push_constants) <= 128, "sizeof(vk_op_rope_push_constants) must be <= 128");
 
+struct vk_op_rms_norm_fwht_push_constants {
+    vk_op_binary_push_constants bin;
+    uint32_t s_off;   // signs offset (elements)
+    uint32_t s_ne;    // signs length
+    uint32_t f_off;   // transform output offset (elements)
+    uint32_t n;       // hadamard size, divides 128
+    float    scale;   // 1/sqrt(n)
+    uint32_t split;   // non-partials kernel: 512-column slices per row (one workgroup each)
+};
+
 struct vk_op_rms_norm_mul_rope_push_constants {
     vk_op_binary_push_constants bin;
     vk_op_rope_push_constants rope;
@@ -717,6 +727,8 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t K;
     uint32_t state_ext;  // final state written to binding 7 (fused GDN + VIEW + CPY)
     uint32_t raw_gates;  // beta/g pre-activation, dt_bias/a in bindings 8/9
+    uint32_t state_rows;        // rows mode: state read at cache row rows[seq] (binding 10)
+    uint32_t state_row_stride;  // rows mode: floats per cache row
 };
 
 struct vk_op_ssm_scan_push_constants {

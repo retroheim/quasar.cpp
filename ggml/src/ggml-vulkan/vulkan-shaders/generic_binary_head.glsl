@@ -17,6 +17,9 @@ layout (push_constant) uniform parameter
 #if RMS_NORM_ROPE_FUSION
     rope_params rope;
 #endif
+#if RMS_NORM_FWHT_FUSION
+    uint fw_s_off; uint fw_s_ne; uint fw_d_off; uint fw_n; float fw_scale; uint fw_split;
+#endif
 } p;
 
 #if !RMS_NORM_ROPE_FUSION

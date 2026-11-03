@@ -6695,13 +6695,14 @@ struct test_fwht_signed : public test_case {
     const int64_t n_tokens;
     const ggml_type type_x;
     const bool swiglu; // x is the SwiGLU of a gate and an up projection (the ffn_down input)
+    const bool rms;    // x is RMS_NORM(x0) * w, and the normalized row is also read by the output
 
     test_fwht_signed(int64_t blk = 1024, int64_t width = 5120, int64_t n_tokens = 7,
-                     ggml_type type_x = GGML_TYPE_F32, bool swiglu = false)
-        : blk(blk), width(width), n_tokens(n_tokens), type_x(type_x), swiglu(swiglu) {}
+                     ggml_type type_x = GGML_TYPE_F32, bool swiglu = false, bool rms = false)
+        : blk(blk), width(width), n_tokens(n_tokens), type_x(type_x), swiglu(swiglu), rms(rms) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(blk, width, n_tokens, type_x, swiglu);
+        return VARS_TO_STR6(blk, width, n_tokens, type_x, swiglu, rms);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -6723,6 +6724,17 @@ struct test_fwht_signed : public test_case {
             ggml_tensor * u = ggml_new_tensor_2d(ctx, type_x, width, n_tokens);
             ggml_set_name(u, "u");
             x = ggml_swiglu_split(ctx, g, u);
+        } else if (rms) {
+            // residual ADD in front: single-row graphs take the add+rms partials path on Vulkan
+            ggml_tensor * xa = ggml_new_tensor_2d(ctx, type_x, width, n_tokens);
+            ggml_set_name(xa, "xa");
+            ggml_tensor * xb = ggml_new_tensor_2d(ctx, type_x, width, n_tokens);
+            ggml_set_name(xb, "xb");
+            ggml_tensor * x0 = ggml_add(ctx, xa, xb);
+            ggml_set_name(x0, "x0");
+            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+            ggml_set_name(w, "w");
+            x = ggml_mul(ctx, ggml_rms_norm(ctx, x0, 1e-6f), w);
         } else {
             x = ggml_new_tensor_2d(ctx, type_x, width, n_tokens);
         }
@@ -6734,6 +6746,10 @@ struct test_fwht_signed : public test_case {
         cur = ggml_reshape_2d(ctx, cur, blk, width / blk * n_tokens);
         ggml_tensor * out = ggml_mul_mat(ctx, a, cur);
         ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
+        if (rms) {
+            // the normalized row has a second reader, like the bf16 projections in qwen35
+            out = ggml_add(ctx, ggml_reshape_2d(ctx, out, width, n_tokens), x);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -13478,6 +13494,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
 
     test_cases.emplace_back(new test_fwht_signed(1024, 5120, 1));
+    // RMS_NORM -> MUL -> MUL(signs) -> RESHAPE -> MUL_MAT(hadamard) (Vulkan RMS_NORM_MUL_FWHT)
+    for (int64_t blk : { 128, 256 }) {
+        for (int64_t n_tokens : { 1, 4 }) {
+            test_cases.emplace_back(new test_fwht_signed(blk, 5120, n_tokens, GGML_TYPE_F32, false, true));
+        }
+    }
+    test_cases.emplace_back(new test_fwht_signed(128, 4096, 1, GGML_TYPE_F32, false, true));
     for (int64_t n : {1024, 2048, 4096}) {
         for (int64_t n_tokens : {1, 4, 8, 33}) {
             test_cases.emplace_back(new test_add_rms_norm_fwht(n, n_tokens));
