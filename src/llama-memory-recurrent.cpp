@@ -74,12 +74,18 @@ llama_memory_recurrent::llama_memory_recurrent(
     };
 
     // ARC-LAB: GDN rollback by replay (LLAMA_GDN_REPLAY=0 keeps the snapshot planes). Applies to a single sequence
-    // of a qwen35 model whose recurrent layers all run on SYCL; anything else silently keeps the snapshot path.
+    // (or several with LLAMA_GDN_REPLAY_MULTI=1) of a qwen35 model whose recurrent layers all run on CPU, SYCL, Vulkan or CUDA (the backends with a replay
+    // kernel); anything else silently keeps the snapshot path.
     // Decided before the tensors are created: in replay mode S gets only planes 0 (base) and 1 (record banks), so
     // planes 2..n_rs_seq are not allocated. The snapshot path keeps the full (1 + n_rs_seq)-plane layout.
     {
         const char * env = getenv("LLAMA_GDN_REPLAY");
-        bool on = !(env && atoi(env) == 0) && n_rs_seq > 0 && n_seq_max == 1 && mem_size == 1 && offload &&
+        // several sequences (continuous batching with -np > 1) are opt-in: LLAMA_GDN_REPLAY_MULTI=1. The graph, the
+        // record banks and the per-sequence bookkeeping handle them, but llama_memory_seq_cp does not copy pending
+        // records, so a fork of a sequence that still has records to re-apply would lose them.
+        const char * env_multi = getenv("LLAMA_GDN_REPLAY_MULTI");
+        const bool multi_ok = env_multi && atoi(env_multi) != 0;
+        bool on = !(env && atoi(env) == 0) && n_rs_seq > 0 && (multi_ok || (n_seq_max == 1 && mem_size == 1)) && offload &&
                   model.arch == LLM_ARCH_QWEN35 && type_s == GGML_TYPE_F32 &&
                   getenv("GGML_SYCL_GDN_CHUNKED") == nullptr; // the opt-in chunked prefill has no replay variant
         const uint32_t S = hparams.ssm_d_state;
@@ -96,7 +102,11 @@ llama_memory_recurrent::llama_memory_recurrent(
             any = true;
             ggml_backend_dev_t dev = model.dev_layer(i);
             ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            on = reg && strcmp(ggml_backend_reg_name(reg), "SYCL") == 0;
+            // backends with a GGML_OP_GATED_DELTA_NET_REPLAY kernel (the op also needs F32 S=128 and a scalar gate,
+            // checked above and by each backend's supports_op)
+            const char * reg_name = reg ? ggml_backend_reg_name(reg) : "";
+            on = reg && (strcmp(reg_name, "SYCL") == 0 || strcmp(reg_name, "Vulkan") == 0 || strcmp(reg_name, "CUDA") == 0 ||
+                         strcmp(reg_name, "CPU") == 0);
         }
         rpl   = on && any;
         rpl_R = rpl ? R : 0;
