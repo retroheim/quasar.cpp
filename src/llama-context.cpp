@@ -427,6 +427,9 @@ llama_context::llama_context(
     cparams.training = false;
 
     {
+        if (const char * e = getenv("LLAMA_HOST_TIMING")) {
+            host_timing_every = std::max(0, atoi(e));
+        }
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
 
@@ -1619,8 +1622,14 @@ void llama_context::synchronize() {
     }
     sync_pending = false;
 
+    const int64_t t_hs_sync0 = host_timing_every > 0 ? ggml_time_us() : 0;
     ggml_backend_sched_synchronize(sched.get());
     copy_experts.in_flight = false;
+    if (host_timing_every > 0) {
+        host_t_sync_end = ggml_time_us();
+        host_ts.sync_ms += (host_t_sync_end - t_hs_sync0) / 1000.0;
+        host_ts.n_sync++;
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2353,6 +2362,30 @@ llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_t
     return &(mtp_chain_cache[key] = std::move(e));
 }
 
+void llama_context::host_timing_stats::report(const char * tag) {
+    if (n_decode == 0) {
+        return;
+    }
+    const double other_ms = decode_ms - build_ms - alloc_ms - set_ms - compute_ms;
+    std::string miss_s, sizes_s;
+    for (const auto & [k, v] : miss) {
+        miss_s += " " + k + "=" + std::to_string(v);
+    }
+    int shown = 0;
+    for (const auto & [k, v] : ubatch_sizes) {
+        if (shown++ < 8) {
+            sizes_s += " " + std::to_string(k) + ":" + std::to_string(v);
+        }
+    }
+    fprintf(stderr, "host-timing[%s] decodes=%d ubatches=%d tokens=%lld reused=%d | per decode ms: total %.3f "
+                   "build/reuse %.3f alloc %.3f set_inputs %.3f compute %.3f other %.3f | sync wait %.3f ms x%d | "
+                   "host gap sync->next decode %.3f ms x%d | miss:%s | ubatch sizes:%s\n",
+                   tag, n_decode, n_ubatch, (long long) n_tokens, reused, decode_ms / n_decode, build_ms / n_decode,
+                   alloc_ms / n_decode, set_ms / n_decode, compute_ms / n_decode, other_ms / n_decode,
+                   n_sync ? sync_ms / n_sync : 0.0, n_sync, n_gap ? gap_ms / n_gap : 0.0, n_gap,
+                   miss_s.c_str(), sizes_s.c_str());
+}
+
 void llama_context::mtp_chain_reuse_stats::report() {
     std::string why;
     for (const auto & [k, v] : miss) {
@@ -2666,7 +2699,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         return e && atoi(e) != 0;
     }();
     const bool chain_stats = chain_stats_on && cparams.mtp_chain_n > 0;
-    const int64_t t_cs0 = chain_stats ? ggml_time_us() : 0;
+    const bool host_stats  = host_timing_every > 0;
+    const int64_t t_cs0 = (chain_stats || host_stats) ? ggml_time_us() : 0;
+    int64_t t_hs_built = 0;
+    if (host_stats) {
+        host_ts.n_ubatch++;
+        host_ts.n_tokens += ubatch.n_tokens;
+        host_ts.ubatch_sizes[(int) ubatch.n_tokens]++;
+    }
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -2683,10 +2723,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         if (chain_stats) {
             mtp_chain_rs.reused++;
         }
+        if (host_stats) {
+            host_ts.reused++;
+        }
     } else {
-        if (chain_stats) {
-            const std::string why = graph_reuse_disable ? std::string("disabled") : res->reuse_miss_reason(gparams);
-            mtp_chain_rs.miss[why.empty() ? std::string("?") : why]++;
+        if (chain_stats || host_stats) {
+            const std::string why = graph_reuse_disable ? std::string("disabled") :
+                                    gf_res_prev_active != res ? std::string("no-prev") : res->reuse_miss_reason(gparams);
+            if (chain_stats) {
+                mtp_chain_rs.miss[why.empty() ? std::string("?") : why]++;
+            }
+            if (host_stats) {
+                host_ts.miss[why.empty() ? std::string("?") : why]++;
+            }
         }
         gf_res_prev_active = nullptr;
         res->reset();
@@ -2697,6 +2746,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
+
+        if (host_stats) {
+            t_hs_built = ggml_time_us();
+            host_ts.build_ms += (t_hs_built - t_cs0) / 1000.0;
+        }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2715,7 +2769,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         gf_res_prev_active = res;
     }
 
-    const int64_t t_cs1 = chain_stats ? ggml_time_us() : 0;
+    const int64_t t_cs1 = (chain_stats || host_stats) ? ggml_time_us() : 0;
+    if (host_stats && t_hs_built) {
+        host_ts.alloc_ms += (t_cs1 - t_hs_built) / 1000.0;
+    } else if (host_stats) {
+        host_ts.build_ms += (t_cs1 - t_cs0) / 1000.0; // reuse check only
+    }
 
     // set the input data for the input tensors
     {
@@ -2727,9 +2786,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const int64_t t_cs2 = chain_stats ? ggml_time_us() : 0;
+    const int64_t t_cs2 = (chain_stats || host_stats) ? ggml_time_us() : 0;
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+
+    if (host_stats) {
+        host_ts.set_ms     += (t_cs2 - t_cs1) / 1000.0;
+        host_ts.compute_ms += (ggml_time_us() - t_cs2) / 1000.0;
+    }
 
     // tiered expert residency: read the selected experts back for the promotion heat (consumed by the next batch)
     if (moe_offload && status == GGML_STATUS_SUCCESS) {
@@ -3023,6 +3087,26 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    struct host_decode_timer {
+        llama_context * ctx;
+        int64_t         t0;
+        ~host_decode_timer() {
+            if (ctx->host_timing_every <= 0) {
+                return;
+            }
+            ctx->host_ts.decode_ms += (ggml_time_us() - t0) / 1000.0;
+            if (++ctx->host_ts.n_decode >= ctx->host_timing_every) {
+                ctx->host_ts.report(ctx->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "ctx");
+                ctx->host_ts = {};
+            }
+        }
+    } host_timer { this, host_timing_every > 0 ? ggml_time_us() : 0 };
+    if (host_timing_every > 0 && host_t_sync_end > 0) {
+        host_ts.gap_ms += (host_timer.t0 - host_t_sync_end) / 1000.0;
+        host_ts.n_gap++;
+        host_t_sync_end = 0;
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

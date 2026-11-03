@@ -972,7 +972,8 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
 
     const int64_t n_steps = cparams.mtp_chain_n;
     GGML_ASSERT(n_steps >= 1 && n_tokens >= n_steps);
-    GGML_ASSERT(ubatch.token && ubatch.embd && "MTP chain needs tokens and hidden rows");
+    // the hidden rows arrive as the state embedding (llama_batch_ext_set_embd_state), as for the single-step graph
+    GGML_ASSERT(ubatch.token && ubatch.embd_state && "MTP chain needs tokens and hidden rows");
     const int64_t n_lead = n_tokens - n_steps + 1;  // step 0: catch-up rows + the anchor
 
     int sections[4];

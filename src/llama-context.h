@@ -561,6 +561,22 @@ private:
     };
     mtp_chain_reuse_stats mtp_chain_rs;
 
+    // LLAMA_HOST_TIMING=N: every N decode() calls, log where host time goes (graph reuse/build/alloc,
+    // set_inputs, compute launch+wait, and the rest of decode), plus graph reuse miss reasons
+    struct host_timing_stats {
+        int                        n_decode = 0, n_ubatch = 0, reused = 0;
+        int64_t                    n_tokens = 0;
+        double                     decode_ms = 0, build_ms = 0, alloc_ms = 0, set_ms = 0, compute_ms = 0;
+        double                     sync_ms = 0, gap_ms = 0;  // device wait in synchronize(); host time from sync to next decode
+        int                        n_sync = 0, n_gap = 0;
+        std::map<std::string, int> miss;
+        std::map<int, int>         ubatch_sizes;
+        void report(const char * tag);
+    };
+    host_timing_stats host_ts;
+    int               host_timing_every = 0;
+    int64_t           host_t_sync_end   = 0;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
