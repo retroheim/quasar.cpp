@@ -717,6 +717,8 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t K;
     uint32_t state_ext;  // final state written to binding 7 (fused GDN + VIEW + CPY)
     uint32_t raw_gates;  // beta/g pre-activation, dt_bias/a in bindings 8/9
+    uint32_t state_rows;        // rows mode: state read at cache row rows[seq] (binding 10)
+    uint32_t state_row_stride;  // rows mode: floats per cache row
 };
 
 struct vk_op_ssm_scan_push_constants {

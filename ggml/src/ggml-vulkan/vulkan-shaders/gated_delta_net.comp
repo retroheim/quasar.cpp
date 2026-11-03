@@ -34,6 +34,8 @@ layout(push_constant) uniform Parameters {
     uint K;
     uint state_ext;   // 1: the final state goes to binding 7 (fused copy into the recurrent cache)
     uint raw_gates;   // 1: beta = sigmoid(beta), g = a * softplus(g + dt_bias) (bindings 8, 9)
+    uint state_rows;  // 1: rows mode, seq s reads its state at cache row data_rows[s] (binding 10)
+    uint state_row_stride; // rows mode: floats per cache row
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -46,6 +48,7 @@ layout(binding = 6)           buffer DstBuf   { FLOAT_TYPE data_dst[];   };
 layout(binding = 7) writeonly buffer SDstBuf  { FLOAT_TYPE data_state_dst[]; };
 layout(binding = 8) readonly  buffer DtBuf    { FLOAT_TYPE data_dt_bias[]; };
 layout(binding = 9) readonly  buffer ABuf     { FLOAT_TYPE data_a[];       };
+layout(binding = 10) readonly buffer RowsBuf  { int data_rows[];           };
 
 FLOAT_TYPE gdn_softplus(FLOAT_TYPE x) {
     return x > FLOAT_TYPE(20.0f) ? x : log(FLOAT_TYPE(1.0f) + exp(x));
@@ -112,7 +115,10 @@ void main() {
 
     const uint state_size = S_V * S_V;
     // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D.
-    const uint state_in_base       = (seq_id * H + head_id) * state_size;
+    // rows mode: the state is a 2D cache view and seq s lives at row data_rows[s]
+    const uint state_in_base       = state_rows != 0
+        ? uint(data_rows[seq_id]) * state_row_stride + head_id * state_size
+        : (seq_id * H + head_id) * state_size;
     // output state layout per slot: same per-(seq,head) offset as the single-slot case.
     const uint state_out_base      = (seq_id * H + head_id) * state_size;
     const uint state_size_per_snap = state_size * H * n_seqs;

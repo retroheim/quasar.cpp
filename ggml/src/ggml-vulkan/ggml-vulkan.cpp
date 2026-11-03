@@ -3868,7 +3868,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             for (uint32_t kda = 0; kda < 2; kda++) {
                 ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda],
-                    gdn_names[si][kda], gdn_len, gdn_data, "main", 10, sizeof(vk_op_gated_delta_net_push_constants),
+                    gdn_names[si][kda], gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
                     wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column}, 1, true, use_subgroup_ops, gdn_subgroup_size);
             }
         }
@@ -10747,6 +10747,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const vk_subbuffer state_dst_buf = state_cpy ? ggml_vk_tensor_subbuffer(ctx, state_cpy) : dst_buf;
     const vk_subbuffer dt_bias_buf   = raw_gates ? ggml_vk_tensor_subbuffer(ctx, dst->src[7]) : dst_buf;
     const vk_subbuffer a_buf         = raw_gates ? ggml_vk_tensor_subbuffer(ctx, dst->src[8]) : dst_buf;
+    const bool rows_mode = dst->src[6] != nullptr;
+    const vk_subbuffer rows_buf      = rows_mode ? ggml_vk_tensor_subbuffer(ctx, dst->src[6]) : dst_buf;
+    const uint32_t state_row_stride  = rows_mode ? (uint32_t)(dst->src[5]->nb[1] / sizeof(float)) : 0;
 
     const float scale = 1.0f / sqrtf((float)S_v);
     const vk_op_gated_delta_net_push_constants pc = {
@@ -10759,10 +10762,12 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         K,
         state_cpy ? 1u : 0u,
         raw_gates ? 1u : 0u,
+        rows_mode ? 1u : 0u,
+        state_row_stride,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf, state_dst_buf, dt_bias_buf, a_buf},
+        {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf, state_dst_buf, dt_bias_buf, a_buf, rows_buf},
         pc, { H, n_seqs, S_v });
 }
 
@@ -16703,9 +16708,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_GATED_DELTA_NET:
             {
-                // rows-indexed state read (src[6]) not implemented on Vulkan yet
+                // rows-indexed state read (src[6]): I32 row ids, one per seq, into a
+                // contiguous 2D cache view of D = S_v*S_v*H floats per row
                 if (op->src[6] != nullptr) {
-                    return false;
+                    if (op->src[6]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[6]) ||
+                        op->src[5]->nb[0] != sizeof(float)) {
+                        return false;
+                    }
                 }
                 // raw gates (ggml_gated_delta_net_set_raw_gates): beta and g arrive
                 // pre-activation and need beta = sigmoid(beta) and
