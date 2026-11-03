@@ -1,45 +1,57 @@
 # Vulkan matmul tuning on RDNA4 (RX 9070 XT, RADV)
 
-Notes from the prefill investigation for PrismML ternary/2-bit types. Measured with
-`test-backend-ops perf -b Vulkan0 -o MUL_MAT`, shape m=4096 n=512 k=14336 (TFLOPS).
+Notes from the prefill investigation for PrismML ternary/2-bit types. Kernel numbers are
+`test-backend-ops perf -b Vulkan0 -o MUL_MAT`, shape m=4096 n=512 k=14336 (TFLOPS);
+run-to-run noise on this box is about ±8%.
+
+## The earlier "large-tile lead" was an artifact
+
+An earlier sweep reported WN=32 (and 512,256,256 tiles) as 1.4-2.5x faster. Those layouts
+did not match the number of subgroups the shader actually ran with, so part of each output
+tile was never computed. `perf` mode does not check results, so it measured less work.
+
+The coopmat1 matmul lays its warps out as (BM/WM) x (BN/WN) and takes `warp_i` from
+`gl_SubgroupID`, so `BLOCK_SIZE / subgroup_size` must equal `(BM/WM)*(BN/WN)`. RADV picks
+wave32 or wave64 per shader unless a size is required, and the default RDNA4 warptile says
+WARP=64. That is why WN=32 "worked" for some types (RADV happened to compile them wave32)
+and failed for PQ2_0/PTQ1_0 (compiled wave64): it is not a loader bug.
+
+Fix shipped: RDNA4 coopmat1 pipelines are pinned to their warptile WARP (as on Intel), so
+the layout no longer depends on RADV's per-shader choice. `GGML_VK_DISABLE_RDNA4_CM1_PIN=1`
+restores the unpinned behavior. Measured neutral end to end (Bonsai-2 27B/9B, below).
+
+## Correct-layout sweep (validated in normal mode first)
+
+| tile (threads,BM,BN,WM,WN,WMITER,WARP) | f16 | PQ2_0 | PTQ1_0 | Q4_K | TQ4_1S |
+|----------------------------------------|-----|-------|--------|------|--------|
+| 256,128,128,64,64,2,64 (default)       | 55-66 | 64-69 | 53-57 | 54-58 | 40-43 |
+| 256,128,128,64,32,2,32                 | 64  | 63    | 53     | 52   | 39     |
+| 256,128,128,32,64,2,32                 | 65  | 65    | 51     | 54   | 42     |
+| 128,128,128,64,64,2,32                 | 52  | 52    | 48     | 56   | 39     |
+| 512,256,128,64,64,2,32                 | 41  | 43    | 33     | 38   | 30     |
+| 512,128,256,64,64,2,32                 | 37  | 40    | 34     | 35   | 28     |
+| 256,128,256,64,128,2,64                | 49  | 37    | 37     | 54   | 35     |
+| 256,256,128,128,64,2,64                | 48  | 50    | 41     | 54   | 34     |
+| 512,256,256,128,64,2,64                | 52  | 70-73 | 64-66  | 64-68 | 40-43 |
+| 512,256,256,64,64,2,32                 | 63  | 66    | 53     | 59   | 38     |
+
+512,256,256,128,64,2,64 for the quant (dequant) tile looked good in isolation, but end to
+end on Bonsai-2 it was +1% (27B PTQ1_0), +2% (9B PQ2_0) and -4% (27B PQ2_0), so it is not
+shipped. Prefill for these models is not limited by this kernel shape.
 
 ## int8 coopmat MMQ for PQ2_0 / PTQ1_0
 
-`mul_mmq_cm1_funcs.glsl` has int8 loaders for PQ2_0 (2-bit codes expanded to int8 c-1)
-and PTQ1_0 (base-3 trits decoded to int8), using 32-value k-blocks that share the
-group-128 scale. They pass `test-backend-ops` on RDNA4, but on RDNA4 the f16 coopmat
-dequant path is faster:
+`mul_mmq_cm1_funcs.glsl` has int8 loaders for PQ2_0 and PTQ1_0. They pass
+`test-backend-ops`, but on RDNA4 the f16 coopmat dequant path is faster (PQ2_0 50 vs 62,
+PTQ1_0 41 vs 53). They are opt-in on every device (`GGML_VK_INT8_COOPMAT_MMQ=1`) until
+measured faster somewhere (not benchmarked on RDNA3).
 
-| type   | f16 coopmat (default) | int8 coopmat MMQ |
-|--------|-----------------------|------------------|
-| PQ2_0  | 62                    | 50               |
-| PTQ1_0 | 53                    | 41               |
+## End to end (llama-bench -fa 1 -r 5, t/s), pinned vs unpinned
 
-So they are registered only off RDNA4 (RDNA3), like Q4_1/Q5_1/Q4_K/Q5_K. Not
-benchmarked on RDNA3.
+| model | pp512 | pp2048 | tg128 |
+|-------|-------|--------|-------|
+| 27B PTQ1_0 | 967 / 968 | 963 / 959 | 49.5 / 49.3 |
+| 27B PQ2_0  | 1138 / 1125 | 1135 / 1132 | 44.9 / 44.1 |
+| 9B PQ2_0-MTP | 3540 / 3536 | 3550 / 3538 | 112.7 / 110.5 |
 
-## Large-tile lead (not shipped)
-
-The RDNA4 `l_warptile`/`l_warptile_mmq` (256 threads, 128x128, WM=64, WN=64) leaves a
-lot of throughput unused. Sweeping it through a temporary override gave:
-
-| tile (threads,BM,BN,BK,WM,WN,WMITER) | f16 | PQ2_0 | PTQ1_0 |
-|---------------------------------------|-----|-------|--------|
-| 256,128,128,32,64,64,2 (default)      | 61  | 62    | 53     |
-| 256,128,128,32,64,32,2                | 80  | 89    | 69     |
-| 256,128,256,32,64,64,2                | 63  | 89    | 74     |
-| 512,256,256,32,32,32,2                | 76  | 155   | 109    |
-
-With WN=32, every upstream type (f16/bf16, K-quants, i-quants) still passes
-`test-backend-ops MUL_MAT`, but PQ2_0, PTQ1_0 (PrismML) and TQ3_1S/TQ4_1S (TurboQuant)
-fail on some shapes, including full tiles (e.g. PQ2_0 m=4096 n=512 k=17408, TQ3_1S
-m=1536 n=256 k=1536). The fault is in those types' `load_a_to_shmem` paths under the
-WN=32 thread layout, not in the tile config itself. The 512,256,256 numbers are
-therefore not trustworthy until the loaders are fixed.
-
-Also note: `l_mmq_wg_denoms` is shared between the f16-dequant mmq tiles and the int
-mmq tiles, so a real change must give each tile family its own denominators (the
-override changed both and broke Q4_0's int path as a side effect).
-
-Next step: fix the Prism/TQ `load_a_to_shmem` loaders for WN=32, then add an RDNA4
-tile set (validated per type) — PQ2_0 prefill has ~1.4–2.5x kernel headroom here.
+KLD pinned vs unpinned on 27B PTQ1_0 and PQ2_0: mean ~0, max 1e-6.

@@ -1678,6 +1678,16 @@ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type
 #endif
 }
 
+// The coopmat1 matmul layout assumes BLOCK_SIZE / WARP subgroups (warp_i = gl_SubgroupID, laid out
+// as (BM/WM) x (BN/WN)). RADV picks wave32 or wave64 per shader unless a size is required, so on RDNA4
+// pin each cm1 pipeline to its warptile WARP: a shader compiled with the other wave size computes only
+// part of the tile (or runs past it) without any error. GGML_VK_DISABLE_RDNA4_CM1_PIN restores the old behavior.
+static bool ggml_vk_rdna4_pin_cm1(const vk_device& device) {
+    return device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA4 &&
+           device->coopmat_support && device->subgroup_size_control &&
+           getenv("GGML_VK_DISABLE_RDNA4_CM1_PIN") == nullptr;
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -2392,12 +2402,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (device->coopmat_support) {
         spec_fn_t cm1_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
 
-        // Intel coopmat1 pins each pipeline's required subgroup size to its warptile WARP element.
-        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL;
+        // Intel and RDNA4 coopmat1 pin each pipeline's required subgroup size to its warptile WARP element.
+        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL || ggml_vk_rdna4_pin_cm1(device);
 
         // Intel coopmat1 uses a dedicated large-tile config for quant matmul_id.
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
-        if (cm1_pin) {
+        if (device->vendor_id == VK_VENDOR_ID_INTEL) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
         }
 
