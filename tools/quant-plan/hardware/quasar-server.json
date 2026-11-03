@@ -1,0 +1,23 @@
+{
+    "name": "quasar-server",
+    "notes": "2x RTX 3090 (x16 Gen4) + RTX A4000 (x8), Ryzen 9 5950X (AVX2), 128 GB DDR4-3600, Optane ~110 GB, WD Black NVMe. Link and SSD rates are nominal; replace them with measured values (llama-expert-cost cache, iostat) when available.",
+    "gpus": [
+        { "name": "RTX 3090",  "vram_gib": 24.0, "mem_gbps": 936.0, "link_gbps": 22.0 },
+        { "name": "RTX 3090",  "vram_gib": 24.0, "mem_gbps": 936.0, "link_gbps": 22.0 },
+        { "name": "RTX A4000", "vram_gib": 16.0, "mem_gbps": 448.0, "link_gbps": 11.0 }
+    ],
+    "gpu_reserve_gib": 1.5,
+    "gpu_mem_efficiency": 0.6,
+    "cpu": {
+        "name": "Ryzen 9 5950X",
+        "threads": 16,
+        "isa": "avx2",
+        "ddr_gbps": 45.0,
+        "default_gbps_per_4_threads": 12.0
+    },
+    "ram": { "total_gib": 128.0, "expert_tier_gib": 100.0 },
+    "tiers": [
+        { "name": "optane", "kind": "blob", "capacity_gib": 110.0, "read_gbps": 2.0, "path": "/mnt/optane/quasar-experts" },
+        { "name": "nvme",   "kind": "source", "capacity_gib": 3700.0, "read_gbps": 5.0 }
+    ]
+}
