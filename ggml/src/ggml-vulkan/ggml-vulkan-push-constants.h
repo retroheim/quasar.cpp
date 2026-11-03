@@ -729,6 +729,9 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t raw_gates;  // beta/g pre-activation, dt_bias/a in bindings 8/9
     uint32_t state_rows;        // rows mode: state read at cache row rows[seq] (binding 10)
     uint32_t state_row_stride;  // rows mode: floats per cache row
+    uint32_t replay;            // GGML_OP_GATED_DELTA_NET_REPLAY: records in binding 11, control in binding 12
+    uint32_t rec_nb_bank;       // replay: floats between the two record banks of a cell
+    uint32_t rec_nb_seq;        // replay: floats between the cells of consecutive sequences
 };
 
 struct vk_op_ssm_scan_push_constants {

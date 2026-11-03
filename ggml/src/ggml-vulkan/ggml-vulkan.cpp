@@ -9687,6 +9687,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         }
         return nullptr;
     case GGML_OP_GATED_DELTA_NET:
+    case GGML_OP_GATED_DELTA_NET_REPLAY:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             const uint32_t S_v = dst->src[2]->ne[0];
             const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_v) ? 1 : 0;
@@ -10780,6 +10781,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
 
     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
 
+    // rollback by replay: src[6] holds the record banks and src[7] the control, not row ids
+    const bool replay = dst->op == GGML_OP_GATED_DELTA_NET_REPLAY;
+
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
@@ -10804,12 +10808,17 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t neq1 = (uint32_t)src_q->ne[1];
     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
 
-    const bool raw_gates = ggml_get_op_params_i32(dst, 1) != 0;
+    const bool raw_gates = !replay && ggml_get_op_params_i32(dst, 1) != 0;
     const vk_subbuffer state_dst_buf = state_cpy ? ggml_vk_tensor_subbuffer(ctx, state_cpy) : dst_buf;
-    const vk_subbuffer dt_bias_buf   = raw_gates ? ggml_vk_tensor_subbuffer(ctx, dst->src[7]) : dst_buf;
+    // replay reuses the raw-gate binding for the update records (src[6]) and the rows binding for the control (src[7])
+    const vk_subbuffer dt_bias_buf   = raw_gates ? ggml_vk_tensor_subbuffer(ctx, dst->src[7]) :
+                                       replay    ? ggml_vk_tensor_subbuffer(ctx, dst->src[6]) : dst_buf;
     const vk_subbuffer a_buf         = raw_gates ? ggml_vk_tensor_subbuffer(ctx, dst->src[8]) : dst_buf;
-    const bool rows_mode = dst->src[6] != nullptr;
-    const vk_subbuffer rows_buf      = rows_mode ? ggml_vk_tensor_subbuffer(ctx, dst->src[6]) : dst_buf;
+    const bool rows_mode = !replay && dst->src[6] != nullptr;
+    const vk_subbuffer rows_buf      = rows_mode ? ggml_vk_tensor_subbuffer(ctx, dst->src[6]) :
+                                       replay    ? ggml_vk_tensor_subbuffer(ctx, dst->src[7]) : dst_buf;
+    const uint32_t rec_nb_bank       = replay ? (uint32_t)(dst->src[6]->nb[1] / sizeof(float)) : 0;
+    const uint32_t rec_nb_seq        = replay ? (uint32_t)(dst->src[6]->nb[2] / sizeof(float)) : 0;
     const uint32_t state_row_stride  = rows_mode ? (uint32_t)(dst->src[5]->nb[1] / sizeof(float)) : 0;
 
     const float scale = 1.0f / sqrtf((float)S_v);
@@ -10825,6 +10834,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         raw_gates ? 1u : 0u,
         rows_mode ? 1u : 0u,
         state_row_stride,
+        replay ? 1u : 0u,
+        rec_nb_bank,
+        rec_nb_seq,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
@@ -13341,6 +13353,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_GATED_DELTA_NET_REPLAY:
+        ggml_vk_gated_delta_net(ctx, compute_ctx, node, nullptr);
+
+        break;
     case GGML_OP_GATED_DELTA_NET:
         ggml_vk_gated_delta_net(ctx, compute_ctx, node,
             ctx->fused_gdn_state_cpy ? cgraph->nodes[node_idx + ctx->num_additional_fused_ops] : nullptr);
@@ -16859,6 +16875,27 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 return true;
+            }
+        case GGML_OP_GATED_DELTA_NET_REPLAY:
+            {
+                // rollback by replay (ggml_gated_delta_net_replay): scalar gate only, f32 everywhere except the
+                // I32 control; gated_delta_net.comp reads the records (src[6]) and the control (src[7]) directly
+                const uint32_t S_v = op->src[2]->ne[0];
+                if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+                    return false;
+                }
+                if (op->src[3]->ne[0] != 1) {
+                    return false;
+                }
+                for (int i = 0; i < 6; i++) {
+                    if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                }
+                return op->src[6] != nullptr && op->src[6]->type == GGML_TYPE_F32 &&
+                       op->src[6]->nb[0] == sizeof(float) &&
+                       op->src[7] != nullptr && op->src[7]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[7]) &&
+                       ggml_is_contiguous(op->src[5]) && op->type == GGML_TYPE_F32;
             }
         case GGML_OP_GATED_DELTA_NET:
             {
