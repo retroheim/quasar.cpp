@@ -343,7 +343,7 @@ static __global__ void k_set_rows_turbo3(
     if (GROUP_SIZE == 128) {
         x[j] *= TURBO_WHT_SIGNS1[j];
     } else {
-        x[j] *= TURBO_WHT_SIGNS1_64[j];
+        x[j] *= TURBO_WHT_SIGNS1[j];
     }
     __syncthreads();
 
@@ -379,7 +379,7 @@ static __global__ void k_set_rows_turbo3(
     if (GROUP_SIZE == 128) {
         x[j] = x[j] * inv_sqrt_group * TURBO_WHT_SIGNS2[j];
     } else {
-        x[j] = x[j] * inv_sqrt_group * TURBO_WHT_SIGNS2_64[j];
+        x[j] = x[j] * inv_sqrt_group * TURBO_WHT_SIGNS2[j];
     }
     __syncthreads();
 
@@ -732,7 +732,7 @@ static __global__ void k_set_rows_turbo2(
     if (GROUP_SIZE == 128) {
         x[j] *= TURBO_WHT_SIGNS1[j];
     } else {
-        x[j] *= TURBO_WHT_SIGNS1_64[j];
+        x[j] *= TURBO_WHT_SIGNS1[j];
     }
     __syncthreads();
 
@@ -768,7 +768,7 @@ static __global__ void k_set_rows_turbo2(
     if (GROUP_SIZE == 128) {
         x[j] = x[j] * inv_sqrt_group * TURBO_WHT_SIGNS2[j];
     } else {
-        x[j] = x[j] * inv_sqrt_group * TURBO_WHT_SIGNS2_64[j];
+        x[j] = x[j] * inv_sqrt_group * TURBO_WHT_SIGNS2[j];
     }
     __syncthreads();
 

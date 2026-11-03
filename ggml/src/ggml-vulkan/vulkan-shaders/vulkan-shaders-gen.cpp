@@ -950,7 +950,6 @@ void process_shaders() {
     }
 
     // TurboQuant Walsh-Hadamard Transform op (Q forward + kqv inverse rotation)
-    string_to_spv("turbo_wht", "turbo_wht.comp", {});
 
     // TurboQuant WEIGHT types.
     //

@@ -166,7 +166,7 @@ static void cpy_blck_q2_0_f32(const char * cxi, char * cdsti) {
 }
 
 // Turbo dequant output stays in the WHT-rotated domain; the inverse rotation is a
-// separate graph step (GGML_OP_TURBO_WHT), not part of the copy.
+// separate graph step (signs + Hadamard mul_mat in the llama graph), not part of the copy.
 static void cpy_blck_turbo2_0_f32(const char * cxi, char * cdsti) {
     const block_turbo2_0 * xi = (const block_turbo2_0 *) cxi;
     float * cdstf = (float *) cdsti;

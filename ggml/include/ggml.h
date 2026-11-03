@@ -640,7 +640,6 @@ extern "C" {
         GGML_OP_GLU,
 
         GGML_OP_GATED_DELTA_NET_REPLAY, // ARC-LAB: appended last so the existing op numbers do not move
-        GGML_OP_TURBO_WHT,              // TurboQuant (TheTom)
 
         GGML_OP_COUNT,
     };
@@ -2795,16 +2794,6 @@ extern "C" {
             struct ggml_tensor  * rec,
             struct ggml_tensor  * ctrl,
             int                   K);
-
-    // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
-    // Applies WHT rotation to 128-element groups along ne[0]: sign1 → butterfly → sign2 → normalize
-    // direction: 0 = forward (signs1 → WHT → signs2), 1 = inverse (signs2 → WHT → signs1)
-    GGML_API struct ggml_tensor * ggml_turbo_wht(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            int                   direction,
-            int                   group_size,    // 0 = auto (64 or 128 from ne[0])
-            struct ggml_tensor  * scale);        // NULL = no InnerQ scaling
 
     // DSA lightning indexer
     //

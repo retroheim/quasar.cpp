@@ -44,58 +44,11 @@ static __constant__ float TURBO_MID_3BIT[7] = {
      0.044243f,  0.092804f,  0.154496f
 };
 
-// ---- WHT sign arrays (seed=42) ----
+// ---- WHT sign arrays (canonical list: GGML_TURBO_WHT_SIGNS1/2 in ggml-common.h) ----
+// 64-element groups use the first 64 entries.
 
-static __constant__ float TURBO_WHT_SIGNS1[128] = {
-    -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
-    1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f,
-    -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f,
-    1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f,
-    -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
-    1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f,
-    -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f,
-    1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f
-};
-
-static __constant__ float TURBO_WHT_SIGNS2[128] = {
-    1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f,
-    1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f,
-    1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f,
-    1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
-    1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
-    -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f,
-    1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f,
-    -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f
-};
-
-// ---- Packed sign bits, same signs as TURBO_WHT_SIGNS1/2 ----
-//
-// Element e is bit (e & 31) of word (e >> 5); a set bit means -1.0f.
-// Reading SIGNS1[t] makes a warp touch 32 constant addresses, which the
-// constant cache serializes. Packed, a lane owning 4 elements reads 1 word.
-static __constant__ unsigned TURBO_WHT_SIGNBITS1[4] = {
-    0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u
-};
-
-static __constant__ unsigned TURBO_WHT_SIGNBITS2[4] = {
-    0x16ACEE90u, 0x3F628FDCu, 0xB7A5357Au, 0xBEA56562u
-};
-
-// ---- 64-element WHT sign arrays (first 64 of the 128-element arrays) ----
-
-static __constant__ float TURBO_WHT_SIGNS1_64[64] = {
-    -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
-    1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f,
-    -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f,
-    1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f
-};
-
-static __constant__ float TURBO_WHT_SIGNS2_64[64] = {
-    1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f,
-    1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f,
-    1.0f, 1.0f, -1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f,
-    1.0f, -1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f, 1.0f
-};
+static __constant__ float TURBO_WHT_SIGNS1[128] = { GGML_TURBO_WHT_SIGNS1 };
+static __constant__ float TURBO_WHT_SIGNS2[128] = { GGML_TURBO_WHT_SIGNS2 };
 
 // ---- Fast Walsh-Hadamard Transform (in-place, normalized) ----
 // O(n log n) = 896 ops for n=128
@@ -148,9 +101,9 @@ static __device__ __forceinline__ void turbo_rotate_forward(float * x) {
 // ---- Forward rotation for 64-element groups ----
 
 static __device__ __forceinline__ void turbo_rotate_forward_64(float * x) {
-    for (int i = 0; i < 64; i++) x[i] *= TURBO_WHT_SIGNS1_64[i];
+    for (int i = 0; i < 64; i++) x[i] *= TURBO_WHT_SIGNS1[i];
     turbo_fwht_64(x);
-    for (int i = 0; i < 64; i++) x[i] *= TURBO_WHT_SIGNS2_64[i];
+    for (int i = 0; i < 64; i++) x[i] *= TURBO_WHT_SIGNS2[i];
 }
 
 // ---- InnerQ per-channel equalization ----

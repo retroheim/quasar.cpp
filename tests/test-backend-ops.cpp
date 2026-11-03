@@ -2918,58 +2918,84 @@ struct test_set_rows : public test_case {
     }
 };
 
-// GGML_OP_TURBO_WHT
+// TurboQuant WHT rotation as the llama graph builds it (llm_graph_context::build_turbo_wht):
+// s2 * (H/sqrt(g)) * s1 per group of g along ne[0] through upstream's Hadamard mul_mat hint on a flat
+// [g, n_groups] view, so the backends' FWHT paths and signed-FWHT fusions run with the turbo signs.
+static ggml_tensor * test_turbo_wht_rotate(ggml_context * ctx, ggml_tensor * x, ggml_tensor * h, ggml_tensor * signs, bool inverse) {
+    const int64_t g  = h->ne[0];
+    ggml_tensor * s1 = ggml_view_1d(ctx, signs, g, 0);
+    ggml_tensor * s2 = ggml_view_1d(ctx, signs, g, signs->nb[1]);
+
+    const int64_t ne0 = x->ne[0], ne1 = x->ne[1], ne2 = x->ne[2], ne3 = x->ne[3];
+    x = ggml_mul(ctx, x, inverse ? s2 : s1);
+    ggml_tensor * r = ggml_reshape_2d(ctx, x, g, ggml_nelements(x)/g);
+    r = ggml_mul_mat(ctx, h, r);
+    ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+    x = ggml_reshape_4d(ctx, r, ne0, ne1, ne2, ne3);
+    return ggml_mul(ctx, x, inverse ? s1 : s2);
+}
+
 struct test_turbo_wht : public test_case {
     const int64_t head_dim;
     const int64_t n_heads;
-    const int direction; // 0=forward, 1=inverse
+    const int64_t group;
+    const int     mode; // 0 = forward, 1 = inverse, 2 = forward then inverse
 
     std::string vars() override {
-        return VARS_TO_STR3(head_dim, n_heads, direction);
+        return VARS_TO_STR4(head_dim, n_heads, group, mode);
     }
 
     double max_nmse_err() override {
         return 1e-5; // f32 SIMD reduction order varies across GPU backends
     }
 
-    test_turbo_wht(int64_t head_dim = 128, int64_t n_heads = 4, int direction = 0)
-        : head_dim(head_dim), n_heads(n_heads), direction(direction) {}
+    test_turbo_wht(int64_t head_dim = 128, int64_t n_heads = 4, int64_t group = 128, int mode = 0)
+        : head_dim(head_dim), n_heads(n_heads), group(group), mode(mode) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_dim, n_heads);
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_heads, 3);
         ggml_set_param(a);
         ggml_set_name(a, "a");
-        ggml_tensor * out = ggml_turbo_wht(ctx, a, direction, 0, nullptr);
+
+        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, group, group);
+        ggml_set_name(h, "hadamard");
+        ggml_tensor * signs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+        ggml_set_name(signs, "signs");
+
+        ggml_tensor * out = a;
+        if (mode == 0 || mode == 2) {
+            out = test_turbo_wht_rotate(ctx, out, h, signs, false);
+        }
+        if (mode == 1 || mode == 2) {
+            out = test_turbo_wht_rotate(ctx, out, h, signs, true);
+        }
         ggml_set_name(out, "out");
         return out;
     }
-};
 
-// GGML_OP_TURBO_WHT round-trip: forward then inverse should recover the original
-struct test_turbo_wht_roundtrip : public test_case {
-    const int64_t head_dim;
-    const int64_t n_heads;
-
-    std::string vars() override {
-        return VARS_TO_STR2(head_dim, n_heads);
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "hadamard") == 0) {
+                const int64_t n = t->ne[0];
+                std::vector<float> data(n*n);
+                for (int64_t r = 0; r < n; r++) {
+                    for (int64_t c = 0; c < n; c++) {
+                        data[r*n + c] = (__builtin_popcountll(r & c) % 2 == 0 ? 1.0f : -1.0f) / sqrtf((float) n);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "signs") == 0) {
+                ggml_backend_tensor_set(t, ggml_turbo_wht_signs(0), 0,                 128*sizeof(float));
+                ggml_backend_tensor_set(t, ggml_turbo_wht_signs(1), 128*sizeof(float), 128*sizeof(float));
+            } else if (t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+            }
+        }
     }
 
-    double max_nmse_err() override {
-        return 1e-5; // two WHT passes compound the f32 reduction error
-    }
-
-    test_turbo_wht_roundtrip(int64_t head_dim = 128, int64_t n_heads = 4)
-        : head_dim(head_dim), n_heads(n_heads) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_dim, n_heads);
-        ggml_set_param(a);
-        ggml_set_name(a, "a");
-        // forward WHT (direction=0), then inverse WHT (direction=1)
-        ggml_tensor * fwd = ggml_turbo_wht(ctx, a, 0, 0, nullptr);
-        ggml_tensor * inv = ggml_turbo_wht(ctx, fwd, 1, 0, nullptr);
-        ggml_set_name(inv, "out");
-        return inv;
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TURBO_WHT";
     }
 };
 
@@ -12522,19 +12548,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
 
-    // TURBO_WHT tests
-    for (int dir : {0, 1}) {
-        for (int64_t hd : {128, 256, 512}) {
-            for (int64_t nh : {1, 4, 8}) {
-                test_cases.emplace_back(new test_turbo_wht(hd, nh, dir));
+    // TurboQuant WHT rotation (graph composition: signs + Hadamard mul_mat hint + signs)
+    for (int mode : {0, 1, 2}) {
+        for (int64_t hd : {64, 128, 256, 576}) {
+            for (int64_t group : {64, 128}) {
+                if (hd % group != 0) {
+                    continue;
+                }
+                for (int64_t nh : {1, 8}) {
+                    test_cases.emplace_back(new test_turbo_wht(hd, nh, group, mode));
+                }
             }
-        }
-    }
-
-    // TURBO_WHT round-trip tests (forward then inverse = identity)
-    for (int64_t hd : {128, 256, 512}) {
-        for (int64_t nh : {1, 4, 8}) {
-            test_cases.emplace_back(new test_turbo_wht_roundtrip(hd, nh));
         }
     }
 
