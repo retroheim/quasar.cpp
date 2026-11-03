@@ -45,6 +45,16 @@ uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
 #endif
 
+#ifdef MUL_MAT_ID
+// a skipped slot (id -1) reads no weights: its rows are zero (called by the shaders before they touch the matrix, from
+// a uniform branch, so the whole workgroup leaves)
+void skip_zero_rows(const uint d_offset, const uint first_row, const uint num_rows) {
+    if (gl_LocalInvocationID.x < num_rows) {
+        data_d[d_offset + first_row + gl_LocalInvocationID.x] = D_TYPE(0);
+    }
+}
+#endif
+
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
     const uint expert_i0 = gl_WorkGroupID.y;
