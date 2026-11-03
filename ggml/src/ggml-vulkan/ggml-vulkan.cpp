@@ -1,4 +1,7 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-vulkan-replay.h"
+
+#include <chrono>
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
@@ -902,6 +905,9 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
 void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
     if (ctx->seqs.empty()) {
         if (fence) {
+            if (ctx->p && ctx->p->capture) {
+                ggml_vk_replay_log_submit(*ctx->p->capture, *ctx, fence);
+            }
             ctx->p->q->handle->submit({}, fence);
         }
         return;
@@ -971,6 +977,9 @@ void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
         }
     }
 
+    if (ctx->p->capture) {
+        ggml_vk_replay_log_submit(*ctx->p->capture, *ctx, fence);
+    }
     ctx->p->q->handle->submit(submit_infos, fence);
 
     ctx->seqs.clear();
@@ -5931,7 +5940,7 @@ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk
 static vk_submission ggml_vk_begin_submission(vk_device& device, vk_command_pool& p, bool one_time = true) {
     vk_submission s;
     s.buffer = ggml_vk_get_or_create_cmd_buffer(device, p);
-    if (one_time) {
+    if (one_time && !p.capture) {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
     } else {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlags{} });
@@ -13399,6 +13408,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_synchronize(ctx);
 
     ggml_vk_graph_cleanup(ctx);
+    ggml_vk_replay_destroy(ctx);
 
     ggml_vk_destroy_buffer(ctx->prealloc_x);
     ggml_vk_destroy_buffer(ctx->prealloc_y);
@@ -13973,11 +13983,32 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     }
 }
 
+// GGML_VK_HOST_PROFILE=1: every 200 graphs, log the average host time spent recording and submitting a
+// graph, the time waiting for it in synchronize, and (without graph replay) the GPU span between the
+// first and last command of the graph
+struct vk_host_profile {
+    double t_comp = 0, t_sync = 0, t_gpu = 0;
+    int n = 0;
+    vk::QueryPool pool;
+    bool pending = false;
+    bool on = getenv("GGML_VK_HOST_PROFILE") != nullptr;
+};
+static vk_host_profile g_qvk_hp;
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
     VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    auto t0 = std::chrono::steady_clock::now();
     ggml_vk_synchronize(ctx);
+    g_qvk_hp.t_sync += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    ggml_vk_replay_on_sync(ctx);
+    if (g_qvk_hp.pending) {
+        uint64_t ts[2];
+        if (ctx->device->device.getQueryPoolResults(g_qvk_hp.pool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait) == vk::Result::eSuccess) {
+            g_qvk_hp.t_gpu += (ts[1] - ts[0]) * ctx->device->properties.limits.timestampPeriod / 1000.0;
+        }
+        g_qvk_hp.pending = false;
+    }
 
     ggml_vk_graph_cleanup(ctx);
 }
@@ -14723,7 +14754,16 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    if (!g_qvk_hp.on) return ggml_vk_replay_graph_compute(backend, cgraph, ggml_backend_vk_graph_compute_impl);
+    auto t0 = std::chrono::steady_clock::now();
+    auto r = ggml_vk_replay_graph_compute(backend, cgraph, ggml_backend_vk_graph_compute_impl);
+    g_qvk_hp.t_comp += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (++g_qvk_hp.n % 200 == 0) { GGML_LOG_INFO("ggml_vulkan: host profile: n=%d nodes=%d avg compute(record+submit)=%.0f us avg sync-wait=%.0f us avg gpu-span=%.0f us\n", g_qvk_hp.n, cgraph->n_nodes, g_qvk_hp.t_comp/200, g_qvk_hp.t_sync/200, g_qvk_hp.t_gpu/200); g_qvk_hp.t_comp = g_qvk_hp.t_sync = g_qvk_hp.t_gpu = 0; }
+    return r;
+}
+static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -14757,6 +14797,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     int submit_node_idx = 0; // index to first node in a batch
 
     ggml_vk_submit_transfer_ctx(ctx);
+
+    if (g_qvk_hp.on && !vk_perf_logger_enabled && !ggml_vk_replay_enabled()) {
+        if (!g_qvk_hp.pool) {
+            vk::QueryPoolCreateInfo qci; qci.queryType = vk::QueryType::eTimestamp; qci.queryCount = 2;
+            g_qvk_hp.pool = ctx->device->device.createQueryPool(qci);
+        }
+        ctx->device->device.resetQueryPool(g_qvk_hp.pool, 0, 2);
+        vk_context tctx = ggml_vk_get_compute_ctx(ctx);
+        tctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, g_qvk_hp.pool, 0);
+    }
 
     vk_context compute_ctx;
     if (vk_perf_logger_enabled) {
@@ -15268,6 +15318,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
         }
         ctx->perf_logger->print_timings();
+    }
+
+    if (g_qvk_hp.on && !vk_perf_logger_enabled && !ggml_vk_replay_enabled()) {
+        vk_context tctx = ggml_vk_get_compute_ctx(ctx);
+        tctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, g_qvk_hp.pool, 1);
+        ggml_vk_ctx_end(tctx);
+        ggml_vk_submit(tctx, {});
+        ctx->compute_ctx.reset();
+        g_qvk_hp.pending = true;
     }
 
     if (!ctx->device->support_async) {
