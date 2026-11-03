@@ -631,6 +631,7 @@ struct common_params {
     // only takes effect when cache_type_k == GGML_TYPE_Q4_0; see docs/kv-mean-center.md
     std::string kv_mean_center_path = "";
     size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    std::string expert_opts;   // expert residency tuning "key=value,..." (--expert-opt and the --moe-stream-* / --prefetch-experts flags)
 
     // tiered expert residency [EXPERIMENTAL]
     size_t      expert_ram_size  = 0;  // host RAM tier for routed experts in bytes, 0 = disabled

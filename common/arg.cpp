@@ -59,6 +59,11 @@
 using json = common_json;
 using namespace common_arg_utils;
 
+// append one expert residency option (llama_context_params::expert_opts); later values of a key win
+static void common_add_expert_opt(common_params & params, const char * key, const std::string & value) {
+    params.expert_opts += (params.expert_opts.empty() ? "" : ",") + std::string(key) + "=" + value;
+}
+
 static std::initializer_list<enum llama_example> mmproj_examples = {
     LLAMA_EXAMPLE_MTMD,
     LLAMA_EXAMPLE_SERVER,
@@ -2878,28 +2883,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.expert_vram_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_EXPERT_VRAM_MIB"));
-    // expert residency stream-mode knobs: named after the upstream --moe-stream* family (PR #25294); the runtime reads
-    // the LLAMA_EXPERT_* variables, which remain usable directly
+    // expert residency stream-mode knobs: named after the upstream --moe-stream* family (PR #25294); they set context
+    // params (llama_context_params::expert_opts), the LLAMA_EXPERT_* variables remain usable as deprecated aliases
+    add_opt(common_arg(
+        {"--expert-opt"}, "KEY=VALUE[,...]",
+        "[EXPERIMENTAL] expert residency tuning option(s), e.g. route=cpu,upload_mib=256 (keys: route, prefill_route, "
+        "prefill_min_tokens, prefill_slots, skip_weight, upload_mib, upload_per_layer, heat_decay, score_gain, prefetch, "
+        "prefetch_alpha, prefetch_tau, prefetch_depth, prefetch_temporal_depth, prefetch_decay, prefetch_max, "
+        "prefetch_inflight; each defaults to its LLAMA_EXPERT_* environment variable)",
+        [](common_params & params, const std::string & value) {
+            params.expert_opts += params.expert_opts.empty() ? value : "," + value;
+        }
+    ));
     add_opt(common_arg(
         {"--moe-stream-prefill-route"}, "{auto,upload,cpu}",
         "[EXPERIMENTAL] expert residency, prefill graphs: upload busy missing experts into VRAM scratch slots or compute "
         "them on the CPU (default: auto, per expert from the cost model; alias LLAMA_EXPERT_PREFILL_ROUTE)",
-        [](common_params &, const std::string & value) {
+        [](common_params & params, const std::string & value) {
             if (value != "auto" && value != "upload" && value != "cpu") {
                 throw std::invalid_argument("invalid value");
             }
-            common_set_env("LLAMA_EXPERT_PREFILL_ROUTE", value);
+            common_add_expert_opt(params, "prefill_route", value);
         }
     ));
     add_opt(common_arg(
         {"--moe-stream-prefill-min-tokens"}, "N",
         "[EXPERIMENTAL] expert residency: ubatches of at least N tokens use the prefill route (default: 32; alias "
         "LLAMA_EXPERT_PREFILL_MIN_TOKENS)",
-        [](common_params &, int value) {
+        [](common_params & params, int value) {
             if (value < 1) {
                 throw std::invalid_argument("invalid value");
             }
-            common_set_env("LLAMA_EXPERT_PREFILL_MIN_TOKENS", std::to_string(value));
+            common_add_expert_opt(params, "prefill_min_tokens", std::to_string(value));
         }
     ));
     add_opt(common_arg(
@@ -2907,12 +2922,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "[EXPERIMENTAL] expert residency, stream mode: do not compute missing experts whose router weight is below W for "
         "every token that selects them (approximation, check quality with KL divergence; default: 0, off; alias "
         "LLAMA_EXPERT_SKIP_MISS_WEIGHT)",
-        [](common_params &, const std::string & value) {
+        [](common_params & params, const std::string & value) {
             const float w = std::stof(value);
             if (!(w >= 0.0f && w < 1.0f)) {
                 throw std::invalid_argument("invalid value");
             }
-            common_set_env("LLAMA_EXPERT_SKIP_MISS_WEIGHT", value);
+            common_add_expert_opt(params, "skip_weight", value);
         }
     ));
     // named after the upstream weight prefetch toggle (--prefetch-weights, PR #21067)
@@ -2921,11 +2936,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "[EXPERIMENTAL] expert residency, stream mode: predict the experts of the next layers (router lookahead and/or "
         "recent selections) and load them from the blob cache / model file into the RAM tier ahead of time "
         "(default: off; alias LLAMA_EXPERT_PREFETCH, tuning LLAMA_EXPERT_PREFETCH_{ALPHA,TAU,DEPTH,TEMPORAL_DEPTH,DECAY,MAX,INFLIGHT})",
-        [](common_params &, const std::string & value) {
+        [](common_params & params, const std::string & value) {
             if (value != "off" && value != "temporal" && value != "router" && value != "router+temporal") {
                 throw std::invalid_argument("invalid value");
             }
-            common_set_env("LLAMA_EXPERT_PREFETCH", value);
+            common_add_expert_opt(params, "prefetch", value);
         }
     ));
     add_opt(common_arg(

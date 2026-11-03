@@ -40,6 +40,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-cache.cpp
     llama-moe-offload.cpp
     llama-host-pin.cpp
+    llama-expert-opts.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

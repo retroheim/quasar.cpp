@@ -172,6 +172,10 @@ public:
         rt.begin_batch(n_tokens);
     }
 
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override {
+        return rt.memory_breakdown();
+    }
+
     void end_ubatch(ggml_backend_sched_t sched) override {
         rt.end_ubatch(sched);
     }

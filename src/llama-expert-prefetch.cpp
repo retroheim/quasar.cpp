@@ -6,29 +6,33 @@
 #include <cstring>
 
 llama_expert_prefetch_params llama_expert_prefetch_params::from_env() {
+    return from_opts(llama_expert_opts{});
+}
+
+llama_expert_prefetch_params llama_expert_prefetch_params::from_opts(const llama_expert_opts & opts) {
     llama_expert_prefetch_params p;
-    if (const char * env = getenv("LLAMA_EXPERT_PREFETCH")) {
+    if (const char * env = opts.get("prefetch", "LLAMA_EXPERT_PREFETCH")) {
         const int m = llama_expert_prefetch_mode_from_name(env);
         if (m >= 0) {
             p.mode = m;
         }
     }
-    if (const char * env = getenv("LLAMA_EXPERT_PREFETCH_ALPHA")) {
+    if (const char * env = opts.get("prefetch_alpha", "LLAMA_EXPERT_PREFETCH_ALPHA")) {
         p.alpha = std::max(1.0f, (float) atof(env));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_PREFETCH_TAU")) {
+    if (const char * env = opts.get("prefetch_tau", "LLAMA_EXPERT_PREFETCH_TAU")) {
         p.tau = std::max(0.0f, (float) atof(env));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_PREFETCH_DEPTH")) {
+    if (const char * env = opts.get("prefetch_depth", "LLAMA_EXPERT_PREFETCH_DEPTH")) {
         p.depth = std::min(4, std::max(1, atoi(env)));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_PREFETCH_TEMPORAL_DEPTH")) {
+    if (const char * env = opts.get("prefetch_temporal_depth", "LLAMA_EXPERT_PREFETCH_TEMPORAL_DEPTH")) {
         p.t_depth = std::max(1, atoi(env));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_PREFETCH_DECAY")) {
+    if (const char * env = opts.get("prefetch_decay", "LLAMA_EXPERT_PREFETCH_DECAY")) {
         p.t_decay = std::min(1.0f, std::max(0.0f, (float) atof(env)));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_PREFETCH_MAX")) {
+    if (const char * env = opts.get("prefetch_max", "LLAMA_EXPERT_PREFETCH_MAX")) {
         p.max_per_layer = (uint32_t) std::max(0, atoi(env));
     }
     return p;

@@ -437,6 +437,7 @@ extern "C" {
         // see tools/kv-mean-center to generate this file and docs/kv-mean-center.md for details.
         const char * path_kv_mean_center;
         size_t moe_cache_size; // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        const char * expert_opts; // expert residency tuning, "key=value,..." (keys: see src/llama-expert-opts.h), nullptr = defaults; the LLAMA_EXPERT_* environment variables are read for keys not given [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

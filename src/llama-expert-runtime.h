@@ -1,12 +1,14 @@
 #pragma once
 
 #include "llama-expert-cost.h"
+#include "llama-expert-opts.h"
 #include "llama-expert-residency.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 
 struct llama_model;
@@ -118,8 +120,10 @@ public:
     // vram_size: T0 bytes per device, 0 = no T0 (every expert is read from T1)
     // t1_alloc:  the T1 arena; GPU layers are only bound if it is device_accessible() for the layer's device
     // n_threads: CPU threads, for the cost microbenchmark
+    // opts:      tuning (llama_context_params::expert_opts, falling back to the LLAMA_EXPERT_* environment)
     llama_expert_runtime(const llama_model & model, llama_expert_residency & mgr, uint64_t vram_size,
-            const llama_expert_host_allocator * t1_alloc, uint32_t n_ubatch, int n_threads);
+            const llama_expert_host_allocator * t1_alloc, uint32_t n_ubatch, int n_threads,
+            const llama_expert_opts & opts = {});
     ~llama_expert_runtime();
 
     bool empty()       const; // no layer is bound
@@ -168,6 +172,9 @@ public:
     void end_ubatch(ggml_backend_sched_t sched);
 
     llama_expert_runtime_stats stats() const;
+
+    // device and pinned host buffers of the runtime (T0 pools, tables, id rings), for llama_memory_breakdown and --fit
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:
     struct impl;

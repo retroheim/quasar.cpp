@@ -918,7 +918,8 @@ llama_context::llama_context(
                 t0_size = 0;
             }
             expert_rt = std::make_unique<llama_expert_runtime>(model, *model.expert_residency,
-                    t0_size, model.expert_t1_alloc.get(), cparams.n_ubatch, cparams.n_threads_batch);
+                    t0_size, model.expert_t1_alloc.get(), cparams.n_ubatch, cparams.n_threads_batch,
+                    llama_expert_opts::parse(params.expert_opts));
             if (expert_rt->empty()) {
                 expert_rt.reset();
                 // no device here reads expert pointer tables (Vulkan): keep the experts in host memory behind the upstream
@@ -5503,6 +5504,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.path_kv_mean_center         =*/ nullptr,
         /*.moe_cache_size              =*/ 0,
+        /*.expert_opts                 =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

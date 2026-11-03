@@ -1003,30 +1003,30 @@ struct llama_expert_runtime::impl {
 };
 
 llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expert_residency & mgr, uint64_t vram_size,
-        const llama_expert_host_allocator * t1_alloc, uint32_t n_ubatch, int n_threads)
+        const llama_expert_host_allocator * t1_alloc, uint32_t n_ubatch, int n_threads, const llama_expert_opts & opts)
     : pimpl(std::make_unique<impl>(model, mgr)) {
     auto & p = *pimpl;
     p.n_ubatch = n_ubatch;
 
-    if (const char * env = getenv("LLAMA_EXPERT_UPLOAD_MIB")) {
+    if (const char * env = opts.get("upload_mib", "LLAMA_EXPERT_UPLOAD_MIB")) {
         p.max_upload = (uint64_t) std::max(1, atoi(env)) << 20;
     }
-    if (const char * env = getenv("LLAMA_EXPERT_HEAT_DECAY")) {
+    if (const char * env = opts.get("heat_decay", "LLAMA_EXPERT_HEAT_DECAY")) {
         p.heat_decay = std::min(1.0f, std::max(0.0f, (float) atof(env)));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_SCORE_GAIN")) {
+    if (const char * env = opts.get("score_gain", "LLAMA_EXPERT_SCORE_GAIN")) {
         p.score_gain = std::max(0.0f, (float) atof(env));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_SKIP_MISS_WEIGHT")) {
+    if (const char * env = opts.get("skip_weight", "LLAMA_EXPERT_SKIP_MISS_WEIGHT")) {
         p.skip_weight = std::max(0.0f, (float) atof(env));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_UPLOAD_PER_LAYER")) {
+    if (const char * env = opts.get("upload_per_layer", "LLAMA_EXPERT_UPLOAD_PER_LAYER")) {
         p.max_upload_per_layer = (uint32_t) std::max(0, atoi(env));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_PREFILL_MIN_TOKENS")) {
+    if (const char * env = opts.get("prefill_min_tokens", "LLAMA_EXPERT_PREFILL_MIN_TOKENS")) {
         p.prefill_min_tokens = (uint32_t) std::max(1, atoi(env));
     }
-    if (const char * env = getenv("LLAMA_EXPERT_PREFILL_ROUTE")) {
+    if (const char * env = opts.get("prefill_route", "LLAMA_EXPERT_PREFILL_ROUTE")) {
         if (strcmp(env, "upload") == 0) {
             p.force_prefill = LLAMA_EXPERT_ROUTE_UPLOAD;
         } else if (strcmp(env, "cpu") == 0) {
@@ -1035,7 +1035,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
             LLAMA_LOG_WARN("%s: unknown LLAMA_EXPERT_PREFILL_ROUTE '%s' (auto, upload, cpu)\n", __func__, env);
         }
     }
-    if (const char * env = getenv("LLAMA_EXPERT_ROUTE")) {
+    if (const char * env = opts.get("route", "LLAMA_EXPERT_ROUTE")) {
         if (strcmp(env, "zero-copy") == 0) {
             p.force_route = LLAMA_EXPERT_ROUTE_ZERO_COPY;
         } else if (strcmp(env, "cpu") == 0) {
@@ -1186,7 +1186,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
     }
 
     // prefetch: only the stream mode has experts to prefetch
-    p.pf = llama_expert_prefetch_params::from_env();
+    p.pf = llama_expert_prefetch_params::from_opts(opts);
     if (!p.stream) {
         p.pf.mode = LLAMA_EXPERT_PREFETCH_OFF;
     }
@@ -1196,7 +1196,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
             n_expert.push_back(L.n_expert);
         }
         p.pf_tr.init(n_expert, p.pf.t_decay);
-        if (const char * env = getenv("LLAMA_EXPERT_PREFETCH_INFLIGHT")) {
+        if (const char * env = opts.get("prefetch_inflight", "LLAMA_EXPERT_PREFETCH_INFLIGHT")) {
             mgr.set_prefetch_limit(atoi(env));
         }
         if (p.pf.mode != LLAMA_EXPERT_PREFETCH_OFF) {
@@ -1260,7 +1260,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         // stream mode: a few T0 slots become scratch for the misses that prefill graphs upload in-graph
         if (p.stream && d.n_slots > 0) {
             int32_t n_scratch = std::min<int32_t>(2*(int32_t) n_used_max, d.n_slots/4);
-            if (const char * env = getenv("LLAMA_EXPERT_PREFILL_SLOTS")) {
+            if (const char * env = opts.get("prefill_slots", "LLAMA_EXPERT_PREFILL_SLOTS")) {
                 n_scratch = std::min<int32_t>(std::max(0, atoi(env)), d.n_slots);
             }
             d.n_scratch = n_scratch;
@@ -1776,6 +1776,18 @@ void llama_expert_runtime::begin_batch(uint32_t n_tokens) {
         used += d.n_slots - (uint32_t) d.free_slots.size();
     }
     p.st.slots_used = used;
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_expert_runtime::memory_breakdown() const {
+    std::map<ggml_backend_buffer_type_t, size_t> res;
+    for (const auto & d : pimpl->devices) {
+        for (const ggml_backend_buffer_t buf : { d.buf.get(), d.ids_host.get() }) {
+            if (buf != nullptr) {
+                res[ggml_backend_buffer_get_type(buf)] += ggml_backend_buffer_get_size(buf);
+            }
+        }
+    }
+    return res;
 }
 
 llama_expert_runtime_stats llama_expert_runtime::stats() const {
