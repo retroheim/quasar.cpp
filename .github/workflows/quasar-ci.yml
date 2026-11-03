@@ -290,12 +290,13 @@ jobs:
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
-            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_OPENSSL=OFF -DBUILD_SHARED_LIBS=OFF \
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF
 
       - name: Build
         shell: bash
         run: |
+          # test-llama-archs is only defined for static builds on Windows (tests/CMakeLists.txt)
           cmake --build build --target \
             test-llama-archs test-expert-residency test-expert-cost test-expert-prefetch \
             test-mul-mat-id-table test-quantize-fns test-iqk-moe test-arg-parser \

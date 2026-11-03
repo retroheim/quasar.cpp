@@ -84,6 +84,14 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
 # TurboQuant KV-cache vec instances are always built
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-vec-instance-*turbo*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
+# The HIP-only D=512 decode dispatch in fattn.cu (K=q8_0 with f16 / bf16 / q8_0 V) needs these
+# instances even when GGML_CUDA_FA_QUANTS does not select the q8_0-f16 and q8_0-bf16 pairs;
+# without them libggml-hip fails to link (undefined ggml_cuda_flash_attn_ext_vec_case_d512).
+list(APPEND GGML_SOURCES_ROCM
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/template-instances/fattn-vec-instance-q8_0-f16.cu
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/template-instances/fattn-vec-instance-q8_0-bf16.cu
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/template-instances/fattn-vec-instance-q8_0-q8_0.cu)
+list(REMOVE_DUPLICATES GGML_SOURCES_ROCM)
 
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}
