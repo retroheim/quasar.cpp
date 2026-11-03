@@ -77,6 +77,7 @@ Every line we change in a file owned by a source fork is a potential conflict on
 | tests | 16 | turboquant | MIT | turbo/TQ/CR test-backend-ops cases, fusion guards, kv-stream tests | merge both |
 | python / conversion | 7 | turboquant | MIT | constants for turbo/TQ/CR, laguna `DECODER_ARCH` key | PrismML for converters; keep constants |
 | CI / packaging, docs, scripts | 27 | turboquant | MIT | TheTom release workflow, docs | PrismML (private repo has no runners) |
+| `README.md`, `docs/quasar/assets/` | 3 | quasar | MIT | Quasar's own README and banner replace PrismML's fork notice | **ours**; on sync take `--ours` for `README.md`, then port any PrismML model-file guidance into the Quick start note |
 
 ### Decisions that a sync must not undo
 
