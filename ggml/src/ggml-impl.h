@@ -734,6 +734,15 @@ GGML_API bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                          const int *                outputs,
                                          int                        num_outputs);
 
+// same as ggml_can_fuse_subgraph_ext, but MUL_MAT_ID nodes with a per-expert pointer table
+// (ggml_mul_mat_id_set_expert_table) are allowed: for backends whose fused kernels read the table
+GGML_API bool ggml_can_fuse_subgraph_ext_expert_tables(const struct ggml_cgraph * cgraph,
+                                                       const int *                node_idxs,
+                                                       int                        count,
+                                                       const enum ggml_op *       ops,
+                                                       const int *                outputs,
+                                                       int                        num_outputs);
+
 // Returns true if the subgraph formed by {node_idxs} can be fused
 // checks whethers all nodes which are not part of outputs can be elided
 // by checking if their num_uses are confined to the subgraph

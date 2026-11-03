@@ -1971,6 +1971,10 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    // per-expert pointer tables of the fused up / gate MUL_MAT_IDs (ggml_mul_mat_id_get_expert_table), nullptr if
+    // none; needed because a fused call receives the GLU output, not the MUL_MAT_ID node, as dst
+    const ggml_tensor * x_table    = nullptr;
+    const ggml_tensor * gate_table = nullptr;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1987,6 +1991,8 @@ struct ggml_cuda_mm_fusion_args_device {
     // per-expert pointer table of a MUL_MAT_ID (ggml_mul_mat_id_set_expert_table), nullptr = experts are slices of x.
     // Read by the ids kernels whether or not the other fusion fields are used.
     const int64_t * expert_table = nullptr;
+    // pointer table of the fused gate projection, read alongside expert_table (same expert ids)
+    const int64_t * gate_table = nullptr;
 };
 
 // base address of the x matrix of expert e: the pointer table entry, or the e-th channel of x

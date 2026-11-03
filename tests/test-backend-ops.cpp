@@ -7488,6 +7488,86 @@ struct test_mul_mat_id_table : public test_case {
     }
 };
 
+// gate/up MUL_MAT_IDs + GLU, both reading their experts through per-expert pointer tables: the pattern backends fuse
+// into one gate/up/GLU kernel (CUDA MMVQ/MMVF), which must then read both tables. skip: some ids are -1 (no expert)
+struct test_mul_mat_id_table_glu : public test_case {
+    const ggml_type type_a;
+    const int n_mats;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const bool skip;
+
+    ggml_tensor * pool_up   = nullptr;
+    ggml_tensor * pool_gate = nullptr;
+    ggml_tensor * table_up   = nullptr;
+    ggml_tensor * table_gate = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, n_mats, n_used, m, n, k, skip) + ",table=1,glu=1";
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_id_table_glu(ggml_type type_a = GGML_TYPE_Q4_0, int n_mats = 16, int n_used = 4,
+            int64_t m = 128, int64_t n = 1, int64_t k = 256, bool skip = false)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), skip(skip) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        pool_up   = ggml_new_tensor_3d(ctx, type_a, k, m, 2*n_mats);
+        pool_gate = ggml_new_tensor_3d(ctx, type_a, k, m, 2*n_mats);
+        ggml_set_name(pool_up, "pool_up");
+        ggml_set_name(pool_gate, "pool_gate");
+
+        ggml_tensor * as_up   = ggml_view_3d(ctx, pool_up,   k, m, n_mats, pool_up->nb[1],   pool_up->nb[2],   0);
+        ggml_tensor * as_gate = ggml_view_3d(ctx, pool_gate, k, m, n_mats, pool_gate->nb[1], pool_gate->nb[2], 0);
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, as_gate, b, ids);
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, as_up,   b, ids);
+
+        table_gate = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_mats);
+        table_up   = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_mats);
+        ggml_set_name(table_gate, "expert_table_gate");
+        ggml_set_name(table_up,   "expert_table_up");
+        ggml_mul_mat_id_set_expert_table(gate, table_gate);
+        ggml_mul_mat_id_set_expert_table(up,   table_up);
+
+        ggml_tensor * out = ggml_swiglu_split(ctx, gate, up);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 && t->type != GGML_TYPE_I64) {
+                init_tensor_uniform(t);
+            }
+        }
+        init_mul_mat_id_ids(ctx, n_mats, skip);
+
+        std::default_random_engine rng(4321);
+        for (auto [pool, table] : { std::pair{pool_up, table_up}, std::pair{pool_gate, table_gate} }) {
+            std::vector<int64_t> slices(2*n_mats);
+            std::iota(slices.begin(), slices.end(), 0);
+            std::shuffle(slices.begin(), slices.end(), rng);
+            std::vector<int64_t> entries(n_mats);
+            for (int e = 0; e < n_mats; e++) {
+                entries[e] = (int64_t) ((uintptr_t) pool->data + slices[e]*pool->nb[2]);
+            }
+            ggml_backend_tensor_set(table, entries.data(), 0, n_mats*sizeof(int64_t));
+        }
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -14085,6 +14165,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // repeated expert ids within a token's top-k
         for (int n : {1, 8, 64}) {
             test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256, true));
+        }
+    }
+    // f32/bf16 experts through the table (mat-vec up to its batch limit, sorted fallback above)
+    for (ggml_type ta : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int n : {1, 4, 32}) {
+            test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256));
+        }
+    }
+    // fused gate/up/GLU over two tables (CUDA fuses at small batch), with and without skipped (-1) ids
+    for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
+                         GGML_TYPE_PQ2_0, GGML_TYPE_MXFP4}) {
+        for (int n : {1, 2, 8}) {
+            for (bool skip : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_id_table_glu(ta, 16, 4, 128, n, 256, skip));
+            }
         }
     }
 

@@ -2767,9 +2767,12 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
     const bool has_scale = ffn_up_scale != nullptr || ffn_gate_scale != nullptr;
 
-    // pointer tables and the ik_llama.cpp types (own unfused mat-vec path) are not fused
-    if (ggml_mul_mat_id_get_expert_table(ffn_up) || ggml_mul_mat_id_get_expert_table(ffn_gate) ||
-        ggml_cuda_is_iqk_type(ffn_up->src[0]->type) || ggml_cuda_is_iqk_type(ffn_gate->src[0]->type)) {
+    // the ik_llama.cpp types have their own unfused mat-vec path
+    if (ggml_cuda_is_iqk_type(ffn_up->src[0]->type) || ggml_cuda_is_iqk_type(ffn_gate->src[0]->type)) {
+        return false;
+    }
+    // per-expert pointer tables fuse only when both projections read through one (MMVQ/MMVF read both on device)
+    if ((ggml_mul_mat_id_get_expert_table(ffn_up) != nullptr) != (ggml_mul_mat_id_get_expert_table(ffn_gate) != nullptr)) {
         return false;
     }
 
@@ -2869,10 +2872,6 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    if (ggml_mul_mat_id_get_expert_table(tensor)) {
-        return false;
-    }
-
     const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
 
     bool use_mul_mat_vec_f =
@@ -2900,10 +2899,6 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
-
-    if (ggml_mul_mat_id_get_expert_table(tensor)) {
-        return false;
-    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -3437,6 +3432,33 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+// per-expert pointer table: the paths that read the table on device (no host sync). Every other table node goes
+// through the sorted fallback in ggml_cuda_mul_mat_id, which copies the table to the host.
+// Keep in sync with the table dispatch in ggml_cuda_mul_mat_id.
+static bool ggml_cuda_mul_mat_id_table_on_device(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    const int64_t n_tokens = dst->ne[2];
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S) {
+        return n_tokens <= MMVQ_MAX_BATCH_SIZE && ggml_is_contiguous(src1);
+    }
+    if (ggml_is_quantized(src0->type)) {
+        if (n_tokens <= MMVQ_MAX_BATCH_SIZE && n_tokens <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+            return true;
+        }
+        // MMQ handles any batch; prefer it over the cuBLAS-faster heuristic because the alternative syncs the host
+        return ggml_cuda_should_use_mmq(src0->type, cc, /*ne11=*/1, /*n_experts=*/src0->ne[2]);
+    }
+    // f32/f16/bf16 experts: the mat-vec kernel reads the table on device up to its batch limit (same layout
+    // requirements as ggml_cuda_should_use_mmvf; table entries are expert base addresses, aligned by the allocator)
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const size_t ts = ggml_type_size(src0->type);
+    return n_tokens <= MMVF_MAX_BATCH_SIZE && src0->ne[0] % 2 == 0 && src0->nb[0] == ts && src0->nb[1] % (2*ts) == 0;
+}
+
 static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -3455,19 +3477,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     // per-expert pointer table: MMVQ, MMQ and the small-batch TQ matvec read it on device, everything else takes the
     // sorted fallback
     if (ggml_mul_mat_id_get_expert_table(dst)) {
-        if ((src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S) &&
-                dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && ggml_is_contiguous(src1)) {
-            return false;
-        }
-        if (ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_TQ4_1S && src0->type != GGML_TYPE_TQ3_1S) {
-            if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
-                return false;
-            }
-            if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
-                return false;
-            }
-        }
-        return true;
+        return !ggml_cuda_mul_mat_id_table_on_device(src0, src1, dst, cc);
     }
 
     // TQ weights: the device-routed matvec (ggml_cuda_mul_mat_id_tq) is capture-safe at small batch with
@@ -3532,16 +3542,17 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             ggml_cuda_mul_mat_id_tq(ctx, src0, src1, ids, dst);
             return;
         }
-        const bool table_quantized = ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_TQ4_1S && src0->type != GGML_TYPE_TQ3_1S;
-        if (src1->type == GGML_TYPE_F32 && table_quantized) {
-            if (ne2 <= MMVQ_MAX_BATCH_SIZE && ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
-                ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
-                return;
+        if (ggml_cuda_mul_mat_id_table_on_device(src0, src1, dst, cc)) {
+            if (ggml_is_quantized(src0->type)) {
+                if (ne2 <= MMVQ_MAX_BATCH_SIZE && ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+                } else {
+                    ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+                }
+            } else {
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
             }
-            if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
-                ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
-                return;
-            }
+            return;
         }
     }
 
@@ -5975,6 +5986,21 @@ static bool ggml_cuda_match_moe_scale_gather(
     return true;
 }
 
+// gate/up/GLU fusion: the fused MMVQ/MMVF kernels read per-expert pointer tables (ggml_cuda_mm_fusion_args), so
+// MUL_MAT_ID nodes with a table may be fused here; ggml_cuda_should_fuse_mul_mat requires both projections to have one
+static bool ggml_cuda_can_fuse_subgraph_expert_tables(const struct ggml_cgraph * cgraph, int start_idx,
+        std::initializer_list<enum ggml_op> ops, std::initializer_list<int> outputs) {
+    const int count = (int) ops.size();
+    if (count >= 32 || start_idx + count > cgraph->n_nodes) {
+        return false;
+    }
+    int idxs[32];
+    for (int i = 0; i < count; ++i) {
+        idxs[i] = start_idx + i;
+    }
+    return ggml_can_fuse_subgraph_ext_expert_tables(cgraph, idxs, count, ops.begin(), outputs.begin(), (int) outputs.size());
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -5996,7 +6022,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     std::initializer_list<enum ggml_op> mul_mat_glu_ops    = { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
 
     if ((is_equal(mul_mat_bias_glu_ops, ops) || is_equal(mul_mat_id_bias_glu_ops, ops)) &&
-        ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 4 })) {
+        ggml_cuda_can_fuse_subgraph_expert_tables(cgraph, node_idx, ops, { node_idx + 4 })) {
         const ggml_tensor * ffn_gate      = cgraph->nodes[node_idx];
         const ggml_tensor * ffn_gate_bias = cgraph->nodes[node_idx + 1];
         const ggml_tensor * ffn_up        = cgraph->nodes[node_idx + 2];
@@ -6010,7 +6036,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     }
 
     if ((is_equal(mul_mat_id_glu_ops, ops) || is_equal(mul_mat_glu_ops, ops)) &&
-        ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        ggml_cuda_can_fuse_subgraph_expert_tables(cgraph, node_idx, ops, { node_idx + 2 })) {
         const ggml_tensor * ffn_gate = cgraph->nodes[node_idx];
         const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
@@ -7623,6 +7649,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
+                fusion_data.x_table = ggml_mul_mat_id_get_expert_table(up_n);
+                fusion_data.gate_table = ggml_mul_mat_id_get_expert_table(gate_n);
                 fusion_data.x_bias     = up_bias;
                 fusion_data.gate_bias  = gate_bias;
                 fusion_data.x_scale    = up_scale;
@@ -7718,6 +7746,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
+                fusion_data.x_table = ggml_mul_mat_id_get_expert_table(up_n);
+                fusion_data.gate_table = ggml_mul_mat_id_get_expert_table(gate_n);
                 fusion_data.x_bias     = up_bias;
                 fusion_data.gate_bias  = gate_bias;
                 fusion_data.x_scale    = up_scale;
@@ -7778,6 +7808,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
+                fusion_data.x_table = ggml_mul_mat_id_get_expert_table(up_n);
+                fusion_data.gate_table = ggml_mul_mat_id_get_expert_table(gate_n);
                 fusion_data.x_bias    = up_bias_tensor;
                 fusion_data.gate_bias = gate_bias_tensor;
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
@@ -7793,6 +7825,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
+                fusion_data.x_table = ggml_mul_mat_id_get_expert_table(up_n);
+                fusion_data.gate_table = ggml_mul_mat_id_get_expert_table(gate_n);
                 fusion_data.x_bias    = up_bias_tensor;
                 fusion_data.gate_bias = gate_bias_tensor;
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
@@ -7823,6 +7857,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
+                fusion_data.x_table = ggml_mul_mat_id_get_expert_table(up);
+                fusion_data.gate_table = ggml_mul_mat_id_get_expert_table(gate);
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
@@ -7836,6 +7872,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
+                fusion_data.x_table = ggml_mul_mat_id_get_expert_table(up);
+                fusion_data.gate_table = ggml_mul_mat_id_get_expert_table(gate);
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
@@ -7849,6 +7887,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
+                fusion_data.x_table = ggml_mul_mat_id_get_expert_table(up);
+                fusion_data.gate_table = ggml_mul_mat_id_get_expert_table(gate);
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
