@@ -2621,7 +2621,8 @@ struct llama_model_qwen35 : public llama_model_base {
 
         // device-dependent path choices, scanned once per graph build (not per layer)
         bool gdn_state_rows_dev_ok = true; // every GPU device is Metal: fused GDN may read state rows in place
-        bool gdn_raw_gates_dev_ok  = true; // every device is CPU/Metal/CUDA/ROCm/MUSA: fused GDN takes raw gates
+        bool gdn_raw_gates_dev_ok  = true; // every device is CPU/Metal/CUDA/ROCm/MUSA/Vulkan: fused GDN takes raw gates
+        bool gdn_raw_gates_decode_only = false; // Vulkan: raw gates only pay off for single-token decode
     private:
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,

@@ -165,6 +165,7 @@ struct vk_op_fwht_signed_push_constants {
     uint32_t signs_ne;
     uint32_t dst_offset;
     float scale;
+    uint32_t b_offset;   // FWHT_GLU: element offset of the up projection (binding 3)
 };
 
 struct vk_op_dsv4_hc_comb_push_constants {
@@ -714,6 +715,8 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t neq1, rq3;
     float scale;
     uint32_t K;
+    uint32_t state_ext;  // final state written to binding 7 (fused GDN + VIEW + CPY)
+    uint32_t raw_gates;  // beta/g pre-activation, dt_bias/a in bindings 8/9
 };
 
 struct vk_op_ssm_scan_push_constants {

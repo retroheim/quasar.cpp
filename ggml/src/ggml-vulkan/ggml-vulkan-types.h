@@ -945,6 +945,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_signed_f32[GGML_VK_FWHT_NUM_SIZES];
+    vk_pipeline pipeline_fwht_glu_signed_f32[GGML_VK_FWHT_NUM_SIZES];
     vk_pipeline pipeline_fwht_f32[GGML_VK_FWHT_NUM_SIZES];
     vk_pipeline pipeline_fwht_f16[GGML_VK_FWHT_NUM_SIZES];
     // rows a workgroup covers, chosen per width when the pipeline is built
@@ -1300,6 +1301,8 @@ struct ggml_backend_vk_context {
     bool fused_fwht_signed {};
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_gdn_state_cpy {};
+    bool fused_fwht_glu {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

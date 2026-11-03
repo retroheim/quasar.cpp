@@ -168,8 +168,14 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             gdn_state_rows_dev_ok = false;
         }
         if (strcmp(reg_name, "MTL") != 0 && strcmp(reg_name, "CUDA") != 0 &&
-            strcmp(reg_name, "ROCm") != 0 && strcmp(reg_name, "MUSA") != 0 && strcmp(reg_name, "CPU") != 0) {
+            strcmp(reg_name, "ROCm") != 0 && strcmp(reg_name, "MUSA") != 0 && strcmp(reg_name, "CPU") != 0 &&
+            strcmp(reg_name, "Vulkan") != 0) {
             gdn_raw_gates_dev_ok = false;
+        }
+        // the Vulkan GDN shader evaluates the gate activations inside its sequential token loop,
+        // which adds latency to every step of a long prefill; it only wins for single-token decode
+        if (strcmp(reg_name, "Vulkan") == 0) {
+            gdn_raw_gates_decode_only = true;
         }
     }
 
@@ -462,7 +468,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // only where the fused op implements raw gates natively (CPU, Metal, CUDA/ROCm); other
     // backends would fall back to the CPU for the whole op, which costs more than the four launches
     static const bool raw_gates_disable = getenv("GGML_GDN_RAW_GATES_DISABLE") != nullptr;
-    if (!raw_gates_disable && gdn_raw_gates_dev_ok &&
+    if (!raw_gates_disable && gdn_raw_gates_dev_ok && (!gdn_raw_gates_decode_only || n_seq_tokens == 1) &&
         model.layers[il].ssm_dt && model.layers[il].ssm_dt->type == GGML_TYPE_F32 &&
         model.layers[il].ssm_a  && model.layers[il].ssm_a->type  == GGML_TYPE_F32) {
         gdn_raw_beta    = beta_raw;
