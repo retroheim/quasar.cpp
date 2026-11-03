@@ -169,6 +169,11 @@ struct llama_model_loader {
     ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
     ggml_backend_buffer_type_t first_moved_to_buft = nullptr;
 
+    // load-time repacks: tensors stored in a different type than the file (name -> file type), e.g.
+    // TQ4_1S -> Q8_0 on CUDA; the graph sees the stored type, file byte ranges use the file type
+    std::unordered_map<std::string, ggml_type> repacked;
+    size_t repack_extra_bytes = 0;
+
     llama_model_loader(
         struct gguf_context * metadata,
         llama_model_set_tensor_data_t set_tensor_data,
