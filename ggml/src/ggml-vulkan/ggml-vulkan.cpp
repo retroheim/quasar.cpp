@@ -14760,7 +14760,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     auto t0 = std::chrono::steady_clock::now();
     auto r = ggml_vk_replay_graph_compute(backend, cgraph, ggml_backend_vk_graph_compute_impl);
     g_qvk_hp.t_comp += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-    if (++g_qvk_hp.n % 200 == 0) { GGML_LOG_INFO("ggml_vulkan: host profile: n=%d nodes=%d avg compute(record+submit)=%.0f us avg sync-wait=%.0f us avg gpu-span=%.0f us\n", g_qvk_hp.n, cgraph->n_nodes, g_qvk_hp.t_comp/200, g_qvk_hp.t_sync/200, g_qvk_hp.t_gpu/200); g_qvk_hp.t_comp = g_qvk_hp.t_sync = g_qvk_hp.t_gpu = 0; }
+    if (++g_qvk_hp.n % 200 == 0) { fprintf(stderr, "ggml_vulkan: host profile: n=%d nodes=%d avg compute(record+submit)=%.0f us avg sync-wait=%.0f us avg gpu-span=%.0f us\n", g_qvk_hp.n, cgraph->n_nodes, g_qvk_hp.t_comp/200, g_qvk_hp.t_sync/200, g_qvk_hp.t_gpu/200); g_qvk_hp.t_comp = g_qvk_hp.t_sync = g_qvk_hp.t_gpu = 0; }
     return r;
 }
 static ggml_status ggml_backend_vk_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
