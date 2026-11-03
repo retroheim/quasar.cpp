@@ -69,6 +69,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
+#ifdef MUL_MAT_ID
+    if (expert_skip) {
+        skip_zero_rows(d_offset, first_row, num_rows);
+        return;
+    }
+#endif
 
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {

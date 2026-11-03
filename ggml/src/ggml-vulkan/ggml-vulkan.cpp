@@ -17133,6 +17133,47 @@ static ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_ba
     return ret;
 }
 
+// A buffer of the device's regular buffer type that exposes a range of pinned host memory (allocated by the Vulkan host
+// buffer type, so the device can read it over PCIe) as device memory. Tensors placed in it read the host range directly in
+// MUL_MAT_ID, without an upload (the zero-copy tier of expert residency on a device that cannot read host pointers).
+// `*base` receives the data address that corresponds to `ptr`; tensors must be placed at base + (host address - ptr).
+// The buffer does not own the memory; it is only valid while the host range is.
+static void ggml_backend_vk_alias_buffer_free(ggml_backend_buffer_t buffer) {
+    // the pinned host buffer belongs to its allocator: drop this reference without destroying the Vulkan buffer
+    auto * ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    ctx->dev_buffer.reset();
+    delete ctx;
+}
+
+static ggml_backend_buffer_t ggml_backend_vk_device_alias_pinned_host(ggml_backend_dev_t dev, void * ptr, size_t size, void ** base) {
+    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+    auto device = ggml_vk_get_device(ctx->device);
+
+    vk_buffer buf = nullptr;
+    size_t off = 0;
+    ggml_vk_host_get(device, ptr, buf, off);
+    if (!buf || off + size > buf->size) {
+        return nullptr;
+    }
+
+    static ggml_backend_buffer_i iface = [] {
+        ggml_backend_buffer_i i = ggml_backend_vk_buffer_interface;
+        i.free_buffer = ggml_backend_vk_alias_buffer_free;
+        return i;
+    }();
+
+    std::string name = device->name;
+    auto * bufctx = new ggml_backend_vk_buffer_context(device, std::move(buf), name);
+    ggml_backend_buffer_t ret = ggml_backend_buffer_init(ggml_backend_vk_device_get_buffer_type(dev), iface, bufctx, off + size);
+    if (ret == nullptr) {
+        delete bufctx;
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(ret, GGML_BACKEND_BUFFER_USAGE_ANY);
+    *base = (char *) vk_ptr_base + off;
+    return ret;
+}
+
 static const struct ggml_backend_device_i ggml_backend_vk_device_i = {
     /* .get_name             = */ ggml_backend_vk_device_get_name,
     /* .get_description      = */ ggml_backend_vk_device_get_description,
@@ -17211,6 +17252,14 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *) ggml_backend_vk_unregister_host_buffer;
+    }
+    // MUL_MAT_ID: an id of -1 selects no expert (zero rows), and a pinned host range can be aliased as device memory;
+    // together they let expert residency work on this backend without per-expert pointer tables
+    if (strcmp(name, "ggml_backend_mul_mat_id_skip_ids") == 0) {
+        return (void *) ggml_backend_vk_reg_get_proc_address; // marker, never called
+    }
+    if (strcmp(name, "ggml_backend_alias_pinned_host") == 0) {
+        return (void *) ggml_backend_vk_device_alias_pinned_host;
     }
     return nullptr;
 }

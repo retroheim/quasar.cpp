@@ -124,6 +124,9 @@ public:
         }
 
         l.bound = true;
+
+        // slot-remap flavor (no pointer tables on this device): the ids of the two branches, for small graphs only
+        rt.remap_ids(b.ctx, il, selected, &l.slots, &l.slots_host);
         return l;
     }
 
@@ -132,6 +135,19 @@ public:
         llama_expert_binding bnd;
         if ((l != nullptr && !l->bound) || !rt.bind(b.ctx, w, bnd)) {
             return nullptr;
+        }
+
+        if (bnd.host_experts != nullptr) {
+            if (l == nullptr || l->slots == nullptr || l->slots_host == nullptr) {
+                return nullptr; // a large graph: the model tensors, offloaded like without residency
+            }
+            // T0 branch: the slot array, ids remapped to slots; zero-copy branch: the model's pinned experts read by the
+            // device over PCIe, ids of the experts T0 does not hold. Each branch writes zeros for the other one's slots.
+            ggml_tensor * res_t0 = ggml_mul_mat_id(b.ctx, bnd.experts, cur, l->slots);
+            set_prec(res_t0);
+            ggml_tensor * res_zc = ggml_mul_mat_id(b.ctx, bnd.host_experts, cur, l->slots_host);
+            set_prec(res_zc);
+            return ggml_add(b.ctx, res_t0, res_zc);
         }
 
         // device branch: the experts are read through the layer's pointer table (T0 slot or pinned T1)
@@ -166,6 +182,10 @@ public:
         ggml_tensor * experts = nullptr;
         ggml_tensor * table   = nullptr;
         return rt.bind(w, &experts, &table) ? experts : nullptr;
+    }
+
+    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) override {
+        return rt.copy_experts(backend, w, dst, e, last);
     }
 
     void begin_batch(uint32_t n_tokens) override {

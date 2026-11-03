@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -148,6 +149,12 @@ struct llama_expert_runtime::impl {
         size_t        slot_off    = 0;       // offset of this part inside a T0 slot
         uint64_t      nbytes      = 0;       // bytes of one expert of this part
         std::vector<int64_t> mirror;         // host copy of the table
+
+        // slot-remap flavor: `experts` views the T0 pool as an array of slots, `host_experts` aliases the model's pinned
+        // expert tensor as device memory
+        ggml_tensor *          host_experts = nullptr;
+        ggml_backend_buffer_ptr alias_buf;
+        void *                 alias_base   = nullptr;
     };
 
     struct layer_rt {
@@ -160,6 +167,12 @@ struct llama_expert_runtime::impl {
         ggml_type type     = GGML_TYPE_COUNT;  // type of the largest part, for the cost model
 
         std::vector<part_binding> parts;
+
+        // slot-remap flavor: expert -> T0 slot (-1 = not in T0) and expert -> expert (-1 = in T0), as I32 [1, n_expert]
+        bool                 remap = false;
+        ggml_tensor *        remap_dev  = nullptr;
+        ggml_tensor *        remap_host = nullptr;
+        std::vector<int32_t> rd_m, rh_m; // host copies
 
         std::vector<int32_t> slot_of; // expert -> T0 slot, -1 if not in T0
         std::vector<float>   heat;
@@ -242,10 +255,16 @@ struct llama_expert_runtime::impl {
     struct device_rt {
         ggml_backend_dev_t dev    = nullptr;
         bool               is_cpu = false;
+        bool               remap  = false;    // slot-remap flavor (no pointer tables on this device)
+        int32_t            n_pools = 1;       // slot-remap flavor: the T0 budget of one physical device is split over this many
+                                              // pools (a pool is one buffer binding, at most ~4 GiB); each pool is a device_rt
+                                              // here, with its own layers (il % n_pools), slots, uploads and id buffers
         ggml_backend_ptr   upload;            // own backend instance (own stream) for T0 uploads
         ggml_context_ptr   ctx;               // pool + zero matrix + tables + id buffer
         ggml_backend_buffer_ptr buf;
         ggml_tensor *      pool   = nullptr;  // I8 [n_slots*slot_bytes + pad]
+        ggml_context_ptr        pool_ctx;     // slot-remap flavor: the pool is its own buffer (one tensor, up to the device limit)
+        ggml_backend_buffer_ptr pool_buf;
         ggml_tensor *      zero   = nullptr;  // stream mode, GPU: one expert part of zeros
         int64_t            zero_addr = 0;     // table entry of an expert the device branch does not compute
         size_t             slot_bytes = 0;
@@ -287,6 +306,8 @@ struct llama_expert_runtime::impl {
     bool     stream       = false;
     uint32_t n_ubatch     = 0;
     uint32_t n_used_max   = 1;
+    uint32_t remap_max_tokens = 16; // slot-remap flavor: graphs of more tokens read the model tensors (offload as before)
+    ggml_context_ptr ctx_views; // copy_experts: views of the T0 slot array and of the destination
     uint64_t max_upload   = 512ull << 20; // bytes uploaded per device per batch
     // recency-weighted heat: decayed per batch, so it tracks recent reuse rather than all-time frequency (upstream
     // #27861 found strong temporal reuse but no useful static hot set for large expert counts)
@@ -442,6 +463,12 @@ struct llama_expert_runtime::impl {
         if (!L.dirty) {
             return;
         }
+        if (L.remap) {
+            ggml_backend_tensor_set(L.remap_dev,  L.rd_m.data(), 0, L.rd_m.size()*sizeof(int32_t));
+            ggml_backend_tensor_set(L.remap_host, L.rh_m.data(), 0, L.rh_m.size()*sizeof(int32_t));
+            L.dirty = false;
+            return;
+        }
         for (auto & pb : L.parts) {
             ggml_backend_tensor_set(pb.table, pb.mirror.data(), 0, pb.mirror.size()*sizeof(int64_t));
         }
@@ -450,6 +477,13 @@ struct llama_expert_runtime::impl {
 
     // the entry of expert e when it is not in T0
     void set_fallback(layer_rt & L, int32_t e) {
+        if (L.remap) {
+            // resident mode: every expert is readable by the device in the model's pinned memory
+            L.rd_m[e] = -1;
+            L.rh_m[e] = e;
+            L.dirty = true;
+            return;
+        }
         const int64_t zero = devices[L.dev].zero_addr;
         for (auto & pb : L.parts) {
             pb.mirror[e] = L.pins[e].valid() ? addr_t1(L.pins[e], pb) : zero;
@@ -509,8 +543,13 @@ struct llama_expert_runtime::impl {
                     zc_bytes -= L.expert_bytes;
                     L.pins[p.expert].release();
                 }
-                for (auto & pb : L.parts) {
-                    pb.mirror[p.expert] = addr_t0(d, p.slot, pb);
+                if (L.remap) {
+                    L.rd_m[p.expert] = p.slot;
+                    L.rh_m[p.expert] = -1;
+                } else {
+                    for (auto & pb : L.parts) {
+                        pb.mirror[p.expert] = addr_t0(d, p.slot, pb);
+                    }
                 }
                 L.dirty = true;
                 st.promotions++;
@@ -1069,10 +1108,37 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         return ggml_backend_dev_supports_op(dev, mm);
     };
 
+    // slot-remap flavor, for a device that cannot read pointer tables: a plain MUL_MAT_ID over a slot array (an id of -1
+    // selects no expert), plus an alias of the model's pinned expert tensor as device memory for the zero-copy branch
+    auto device_supports_remap = [&](ggml_backend_dev_t dev, const llama_expert_part & part) {
+        ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx_probe(ggml_init(ip));
+        ggml_context * ctx = ctx_probe.get();
+        ggml_tensor * as  = ggml_new_tensor_3d(ctx, (ggml_type) part.type, part.ne[0], part.ne[1], part.ne[2]);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, part.ne[0], n_used_max, 1);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used_max, 1);
+        return ggml_backend_dev_supports_op(dev, ggml_mul_mat_id(ctx, as, b, ids));
+    };
+    auto dev_proc = [&](ggml_backend_dev_t dev, const char * name) -> void * {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+    };
+    using alias_fn_t = ggml_backend_buffer_t (*)(ggml_backend_dev_t, void *, size_t, void **);
+    bool allow_remap = true;
+    if (const char * env = opts.get("remap", "LLAMA_EXPERT_REMAP")) {
+        allow_remap = atoi(env) != 0;
+    }
+    if (const char * env = opts.get("remap_max_tokens", "LLAMA_EXPERT_REMAP_MAX_TOKENS")) {
+        p.remap_max_tokens = (uint32_t) std::max(1, atoi(env));
+    }
+
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
     // bind the layers
-    std::map<ggml_backend_dev_t, int32_t> dev_index;
+    std::map<std::pair<ggml_backend_dev_t, int32_t>, int32_t> dev_index;
+    // one slot array is one buffer binding: bigger T0 budgets are split over several pools
+    const uint64_t max_pool_bytes = (uint64_t) 0xFFFFFFFFull - T0_TAIL_PAD - ((uint64_t) 64 << 20);
+    const int32_t  n_pools_remap  = (int32_t) std::max<uint64_t>(1, (vram_size + max_pool_bytes - 1)/max_pool_bytes);
     p.layer_of_il.assign(model.hparams.n_layer_all, -1);
 
     for (const auto & cl : cat.layers) {
@@ -1084,13 +1150,20 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
             continue;
         }
         const bool is_cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        bool remap = false;
         if (!is_cpu && (t1_alloc == nullptr || !t1_alloc->device_accessible(dev))) {
-            continue; // the GPU could not read T1
+            // the GPU cannot read T1 through pointers: slot-remap flavor if it can skip ids and alias pinned host memory
+            remap = allow_remap && dev_proc(dev, "ggml_backend_mul_mat_id_skip_ids") != nullptr &&
+                dev_proc(dev, "ggml_backend_alias_pinned_host") != nullptr;
+            if (!remap) {
+                continue; // the GPU could not read T1
+            }
         }
 
         impl::layer_rt L;
         L.il       = cl.il;
         L.n_expert = cl.n_expert;
+        L.remap    = remap;
 
         bool ok = true;
         uint64_t largest = 0;
@@ -1103,12 +1176,28 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
             if (it == by_name.end()) {
                 continue; // not a tensor of this model instance (e.g. MTP layers not loaded)
             }
-            // the device branch, and the CPU miss branch of the stream mode
-            if (!device_supports(dev, part) || (cpu_dev && !device_supports(cpu_dev, part))) {
+            impl::part_binding pb;
+            if (remap) {
+                // the model's expert tensor must sit in pinned host memory the device can alias
+                void * base = nullptr;
+                auto alias = (alias_fn_t) dev_proc(dev, "ggml_backend_alias_pinned_host");
+                ggml_backend_buffer_t ab = it->second->data != nullptr && it->second->buffer != nullptr &&
+                        ggml_backend_buffer_is_host(it->second->buffer) ?
+                    alias(dev, it->second->data, ggml_nbytes(it->second), &base) : nullptr;
+                if (ab == nullptr || !device_supports_remap(dev, part)) {
+                    if (ab != nullptr) {
+                        ggml_backend_buffer_free(ab);
+                    }
+                    ok = false;
+                    break;
+                }
+                pb.alias_buf.reset(ab);
+                pb.alias_base = base;
+            } else if (!device_supports(dev, part) || (cpu_dev && !device_supports(cpu_dev, part))) {
+                // the device branch, and the CPU miss branch of the stream mode
                 ok = false;
                 break;
             }
-            impl::part_binding pb;
             pb.part   = k;
             pb.nbytes = part.expert_nbytes;
             L.expert_bytes += part.expert_nbytes;
@@ -1122,11 +1211,14 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
             continue;
         }
 
-        auto [it, inserted] = dev_index.emplace(dev, (int32_t) p.devices.size());
+        const int32_t pool_idx = remap ? cl.il % n_pools_remap : 0;
+        auto [it, inserted] = dev_index.emplace(std::make_pair(dev, pool_idx), (int32_t) p.devices.size());
         if (inserted) {
             impl::device_rt d;
             d.dev    = dev;
             d.is_cpu = is_cpu;
+            d.remap  = remap;
+            d.n_pools = remap ? n_pools_remap : 1;
             p.devices.push_back(std::move(d));
         }
         L.dev = it->second;
@@ -1185,6 +1277,23 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         }
     }
 
+    // the slot-remap flavor reads every expert of a layer from the model's own pinned memory: resident mode only
+    if (p.stream) {
+        bool any_remap = false;
+        for (const auto & d : p.devices) {
+            any_remap |= d.remap;
+        }
+        if (any_remap) {
+            LLAMA_LOG_WARN("%s: T1 cannot hold every expert and a device cannot read pointer tables: expert residency is "
+                    "not used on it (raise --expert-ram-mib to the expert size, or use --moe-cache-mib)\n", __func__);
+            p.bindings.clear();
+            p.layers.clear();
+            p.layer_of_il.assign(model.hparams.n_layer_all, -1);
+            p.devices.clear();
+            return;
+        }
+    }
+
     // prefetch: only the stream mode has experts to prefetch
     p.pf = llama_expert_prefetch_params::from_opts(opts);
     if (!p.stream) {
@@ -1209,7 +1318,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
     {
         llama_expert_cost_bench_params bp;
         for (const auto & d : p.devices) {
-            if (!d.is_cpu) {
+            if (!d.is_cpu && std::find(bp.devices.begin(), bp.devices.end(), d.dev) == bp.devices.end()) {
                 bp.devices.push_back(d.dev);
             }
         }
@@ -1243,19 +1352,53 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         size_t slot_bytes = 0;
         size_t n_tables   = 0;
         uint64_t part_max = 0;
+        // the slot-remap flavor views the pool as an array of slots, so the slot stride and every part offset must be a
+        // multiple of the block size of each type (the shaders index whole blocks)
+        size_t unit = T0_PART_ALIGN;
+        if (d.remap) {
+            for (int32_t li : d.layers) {
+                const llama_expert_layer * cl = cat.layer(p.layers[li].il);
+                for (auto & pb : p.layers[li].parts) {
+                    const size_t ts = ggml_type_size((ggml_type) cl->parts[pb.part].type);
+                    unit = unit / std::gcd(unit, ts) * ts;
+                }
+            }
+        }
         for (int32_t li : d.layers) {
             auto & L = p.layers[li];
             size_t off = 0;
             for (auto & pb : L.parts) {
                 pb.slot_off = off;
-                off += align_up(pb.nbytes, T0_PART_ALIGN);
+                off += align_up(pb.nbytes, unit);
                 part_max = std::max<uint64_t>(part_max, pb.nbytes);
             }
             slot_bytes = std::max(slot_bytes, off);
             n_tables += L.parts.size() + 1;
         }
+        slot_bytes = align_up(slot_bytes, unit);
         d.slot_bytes = slot_bytes;
-        d.n_slots    = slot_bytes > 0 ? (int32_t) std::min<uint64_t>(vram_size / slot_bytes, INT32_MAX) : 0;
+        d.n_slots    = slot_bytes > 0 ? (int32_t) std::min<uint64_t>(vram_size / d.n_pools / slot_bytes, INT32_MAX) : 0;
+        if (d.remap && d.n_slots > 0) {
+            // the slot array is one tensor read through one descriptor, so it cannot exceed what one binding can address
+            // (4 GiB on common Vulkan drivers); a larger T0 budget is capped here
+            const size_t max_pool = (size_t) 0xFFFFFFFFull - T0_TAIL_PAD - 64u*unit;
+            const size_t cap = max_pool/slot_bytes;
+            if ((size_t) d.n_slots > cap) {
+                LLAMA_LOG_WARN("%s: %s: T0 capped to %zu slots (%.2f MiB): the slot array is one buffer binding\n", __func__,
+                        ggml_backend_dev_name(d.dev), cap, cap*slot_bytes/1024.0/1024.0);
+                d.n_slots = (int32_t) cap;
+            }
+        }
+        if (d.remap && d.n_slots == 0) {
+            // the T0 pool is the slot array of the device branch: without slots there is nothing to remap
+            LLAMA_LOG_WARN("%s: %s: no T0 budget (--moe-cache-mib / --expert-vram-mib), expert residency is not used\n",
+                    __func__, ggml_backend_dev_name(d.dev));
+            p.bindings.clear();
+            p.layers.clear();
+            p.layer_of_il.assign(model.hparams.n_layer_all, -1);
+            p.devices.clear();
+            return;
+        }
 
         // stream mode: a few T0 slots become scratch for the misses that prefill graphs upload in-graph
         if (p.stream && d.n_slots > 0) {
@@ -1268,7 +1411,19 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         }
 
         d.ctx.reset(ggml_init({ (n_tables + 5)*ggml_tensor_overhead(), nullptr, true }));
-        d.pool = ggml_new_tensor_1d(d.ctx.get(), GGML_TYPE_I8, (int64_t) (d.n_slots + d.n_scratch)*d.slot_bytes + T0_TAIL_PAD);
+        if (d.remap) {
+            // own buffer: ggml_backend_alloc_ctx_tensors_from_buft would refuse a tensor above the buffer type's chunk size
+            d.pool_ctx.reset(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+            d.pool = ggml_new_tensor_1d(d.pool_ctx.get(), GGML_TYPE_I8, (int64_t) d.n_slots*d.slot_bytes + T0_TAIL_PAD);
+            d.pool_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(d.dev), ggml_nbytes(d.pool)));
+            if (!d.pool_buf) {
+                throw std::runtime_error(std::string("failed to allocate the expert T0 slot array on ") + ggml_backend_dev_name(d.dev));
+            }
+            ggml_backend_buffer_set_usage(d.pool_buf.get(), GGML_BACKEND_BUFFER_USAGE_ANY);
+            ggml_backend_tensor_alloc(d.pool_buf.get(), d.pool, ggml_backend_buffer_get_base(d.pool_buf.get()));
+        } else {
+            d.pool = ggml_new_tensor_1d(d.ctx.get(), GGML_TYPE_I8, (int64_t) (d.n_slots + d.n_scratch)*d.slot_bytes + T0_TAIL_PAD);
+        }
         ggml_format_name(d.pool, "expert_t0_pool.%s", ggml_backend_dev_name(d.dev));
 
         // stream mode on a GPU: the device branch reads the experts it does not compute from a matrix of zeros (zero
@@ -1280,6 +1435,15 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
 
         for (int32_t li : d.layers) {
             auto & L = p.layers[li];
+            if (L.remap) {
+                L.remap_dev  = ggml_new_tensor_2d(d.ctx.get(), GGML_TYPE_I32, 1, L.n_expert);
+                L.remap_host = ggml_new_tensor_2d(d.ctx.get(), GGML_TYPE_I32, 1, L.n_expert);
+                ggml_format_name(L.remap_dev,  "expert_remap_dev.%d",  L.il);
+                ggml_format_name(L.remap_host, "expert_remap_host.%d", L.il);
+                L.rd_m.assign(L.n_expert, -1);
+                L.rh_m.assign(L.n_expert, -1);
+                continue;
+            }
             for (auto & pb : L.parts) {
                 pb.table = ggml_new_tensor_1d(d.ctx.get(), GGML_TYPE_I64, L.n_expert);
                 ggml_format_name(pb.table, "expert_table.%d.%d", L.il, pb.part);
@@ -1387,7 +1551,18 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
                 t->data   = data;
                 return t;
             };
-            pb.experts = placeholder(d.buf.get(), d.pool->data, "table_placeholder");
+            if (L.remap) {
+                // T0 slot array: the part of every slot of the pool, one expert per slot
+                ggml_tensor * v = placeholder(d.pool_buf.get(), (char *) d.pool->data + pb.slot_off, "t0_slots");
+                v->ne[2] = d.n_slots;
+                v->nb[2] = d.slot_bytes;
+                v->nb[3] = v->nb[2]*v->ne[2];
+                pb.experts = v;
+                // the model's pinned experts, read by the device over PCIe
+                pb.host_experts = placeholder(pb.alias_buf.get(), pb.alias_base, "zero_copy");
+            } else {
+                pb.experts = placeholder(d.buf.get(), d.pool->data, "table_placeholder");
+            }
             if (p.stream) {
                 pb.cpu_experts = placeholder(p.buf_cpu.get(), ggml_backend_buffer_get_base(p.buf_cpu.get()), "cpu_placeholder");
             }
@@ -1506,6 +1681,10 @@ bool llama_expert_runtime::bind(ggml_context * ctx, const ggml_tensor * w, llama
     b = {};
     b.experts = pb.experts;
     b.table   = pb.table;
+    if (L.remap) {
+        b.host_experts = pb.host_experts; // the ids come from remap_ids()
+        return true;
+    }
     if (!p.stream) {
         return true;
     }
@@ -1568,6 +1747,63 @@ bool llama_expert_runtime::bind(ggml_context * ctx, const ggml_tensor * w, llama
     if (L.prefill) {
         b.table = ggml_view_1d(ctx, L.fetch, L.n_expert, (size_t) (L.parts.size() + it->second.second)*L.fetch->nb[1]);
     }
+    return true;
+}
+
+int64_t llama_expert_runtime::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+    auto & p = *pimpl;
+    auto it = p.bindings.find(w);
+    if (it == p.bindings.end()) {
+        return 0;
+    }
+    auto & L  = p.layers[it->second.first];
+    auto & pb = L.parts[it->second.second];
+    if (!L.remap || e < 0 || e > last || last >= L.n_expert || ggml_backend_get_device(backend) != p.devices[L.dev].dev) {
+        return 0;
+    }
+    const int32_t slot = L.slot_of[e];
+    if (slot < 0) {
+        return 0;
+    }
+    // the slots of consecutive experts are not consecutive in memory (a slot holds all parts of an expert), so one at a time;
+    // both views get the expert stride of the destination, which the copy requires to be the same layout
+    if (!p.ctx_views) {
+        p.ctx_views.reset(ggml_init({ 4*ggml_tensor_overhead(), nullptr, true }));
+    }
+    ggml_reset(p.ctx_views.get());
+    const ggml_tensor * slots = pb.experts;
+    ggml_tensor * src_view = ggml_view_3d(p.ctx_views.get(), pb.experts, slots->ne[0], slots->ne[1], 1, slots->nb[1], dst->nb[2], slot*slots->nb[2]);
+    ggml_tensor * dst_view = ggml_view_3d(p.ctx_views.get(), dst, dst->ne[0], dst->ne[1], 1, dst->nb[1], dst->nb[2], e*dst->nb[2]);
+    ggml_backend_view_init(src_view);
+    ggml_backend_view_init(dst_view);
+    ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+    p.st.bytes_copied_t0 += ggml_nbytes(src_view);
+    return 1;
+}
+
+bool llama_expert_runtime::remap_ids(ggml_context * ctx, int il, ggml_tensor * ids, ggml_tensor ** ids_dev, ggml_tensor ** ids_host) {
+    auto & p = *pimpl;
+    if (il < 0 || il >= (int) p.layer_of_il.size() || p.layer_of_il[il] < 0 || ids == nullptr || ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    auto & L = p.layers[p.layer_of_il[il]];
+    if (!L.remap || ids->ne[1] > (int64_t) p.remap_max_tokens) {
+        return false;
+    }
+
+    ggml_tensor * flat = ggml_is_contiguous(ids) ? ids : ggml_cont(ctx, ids);
+    flat = ggml_reshape_1d(ctx, flat, ggml_nelements(ids));
+
+    // router ids -> T0 slot (or -1) for the T0 branch, and router ids -> same id (or -1 if in T0) for the zero-copy branch;
+    // for every (slot, token) exactly one branch computes, the other one writes zeros
+    auto remap = [&](ggml_tensor * table, const char * name) {
+        ggml_tensor * r = ggml_get_rows(ctx, table, flat); // [1, n_ids]
+        r = ggml_reshape_2d(ctx, r, ids->ne[0], ids->ne[1]);
+        ggml_format_name(r, "%s.%d", name, il);
+        return r;
+    };
+    *ids_dev  = remap(L.remap_dev,  "ffn_moe_ids_t0");
+    *ids_host = remap(L.remap_host, "ffn_moe_ids_zc");
     return true;
 }
 
@@ -1781,7 +2017,7 @@ void llama_expert_runtime::begin_batch(uint32_t n_tokens) {
 std::map<ggml_backend_buffer_type_t, size_t> llama_expert_runtime::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {
-        for (const ggml_backend_buffer_t buf : { d.buf.get(), d.ids_host.get() }) {
+        for (const ggml_backend_buffer_t buf : { d.buf.get(), d.pool_buf.get(), d.ids_host.get() }) {
             if (buf != nullptr) {
                 res[ggml_backend_buffer_get_type(buf)] += ggml_backend_buffer_get_size(buf);
             }

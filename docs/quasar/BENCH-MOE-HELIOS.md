@@ -179,3 +179,68 @@ What changed:
 
 Not changed: the CUDA sorted fallback for table nodes still synchronizes, because it needs the per-expert token
 counts on the host anyway; the table readback rides the same synchronize.
+
+## W3: slot-remap residency on Vulkan (branch `fix/w3-vk-residency`)
+
+Finding 1 above (residency never binds on Vulkan) is fixed without pointer tables. The routed experts of a layer are read
+by two plain `MUL_MAT_ID`s whose ids are remapped on the device, so a decode token needs no host synchronization:
+
+```
+router ids ──get_rows(remap_t0)───▶ T0 slot or -1 ─▶ MUL_MAT_ID(T0 slot array)        ─┐
+           └─get_rows(remap_host)─▶ expert or -1   ─▶ MUL_MAT_ID(model's pinned experts) ─┴─ add
+```
+
+- **T0 slot array.** The T0 pool is one device buffer; every part of an expert (up/gate/down) is a view of it with one
+  expert per slot (slot stride and part offsets are multiples of the block size of each type). `remap_t0[e]` is the slot of
+  expert `e`, or -1.
+- **Zero-copy branch.** The model's own expert tensors sit in pinned Vulkan host memory (the pinned load). A new Vulkan proc
+  address `ggml_backend_alias_pinned_host` exposes that range as a device tensor, so the shader reads the experts T0 does
+  not hold over PCIe, without an upload. `remap_host[e]` is `e` for those experts, -1 for the ones T0 holds.
+- **Skipped slots.** An id of -1 selects no expert and its output row is zero (the upstream convention, already in the
+  CPU and the Vulkan `MUL_MAT_ID`). The vector shaders (all 21) now leave before reading any weight for a skipped slot;
+  before, they read expert 0 and zeroed the result afterwards, which cost PCIe bandwidth in the zero-copy branch (decode
+  36.6 → 55.8 tok/s at 4 GiB T0). For every (slot, token) exactly one branch computes, so the sum is exact.
+- **Promotion** is the existing runtime machinery: ids are read back asynchronously, heat decides which experts move into T0
+  between batches (upload backend with its own stream), the remap tensors are rewritten with every backend idle.
+- **Pools.** One slot array is one buffer binding (at most 4 GiB on Vulkan), so a bigger T0 budget is split over several
+  pools; layers are spread over them (`il % n_pools`), each pool has its own slots, uploads and id buffers.
+- **Large graphs** (more than `LLAMA_EXPERT_REMAP_MAX_TOKENS`, default 16) use the model tensors like without residency; the
+  scheduler uploads the used experts, and the ones that sit in T0 are copied device to device instead (`copy_experts`).
+  Running the zero-copy branch for prefill-size graphs was measured at 313/413 t/s (pp512/pp2048), well below the offload.
+- **Eligibility.** Resident mode only (`--expert-ram-mib` at least the expert size, no stream mode), and the expert tensors
+  must be in pinned host memory (the default load when the model fits in RAM, not `-lm mmap`). Otherwise the runtime stays
+  out and the upstream MoE cache serves the layers as before (with a warning that says why). `LLAMA_EXPERT_REMAP=0` turns the
+  flavor off.
+
+Qwen3-30B-A3B IQ4_XS on the 9070 XT, `-ngl 99 -ot exps=CPU`, pinned load, median of 3 (llama-batched-bench, same harness as
+above; the GPU was shared with the desktop, about 3 GiB in use):
+
+| config | T0 / cache | pp512 | pp4096 | tg128 |
+|---|---:|---:|---:|---:|
+| no cache (`-ot exps=CPU`) | none | 515 | 544 | 21.8 |
+| upstream MoE cache (the previous best) | 8 GiB | 758 | 1,234 | 48.3 |
+| upstream MoE cache | 4 GiB | 704 | 763 | 36.5 |
+| **slot-remap residency** | 2 GiB | 516 | 614 | 36.9 |
+| **slot-remap residency** | 3 GiB | 515 | 663 | 47.7 |
+| **slot-remap residency** | 4 GiB | 516 | 728 | **56.8** |
+| **slot-remap residency** | 6 GiB (2 pools) | 515 | 878 | **70.4** |
+| **slot-remap residency** | 8 GiB (3 pools) | 508 | 1,140 | **74.3** |
+| **slot-remap residency** | 10 GiB (3 pools) | 513 | 1,508 | **79.1** |
+
+- **Decode:** at the same 4 GiB the remap flavor is 1.56x the upstream cache, and at 8 GiB it is 1.54x the previous best
+  (74.3 vs 48.3 tok/s). In the KLD run below (batches of 8 tokens only) the T0 hit rate is 95% at 8 GiB.
+- **Prefill:** pp4096 is within 5% of the upstream cache at the same budget and 22% above the previous best at 10 GiB.
+  pp512 is the plain offload (515): the harness runs it as the first batch, when T0 is still empty. The upstream cache
+  looks faster there only because the harness's 16-token warm-up batch fills it with arbitrary experts, which then serve the
+  large batch from VRAM. In steady state (T0 filled by decode heat) the pp4096 column is the comparable one.
+- **Correctness:** against the same model with every expert computed on the GPU through the upstream cache, mean KLD
+  0.000000, max 5.4e-5, same top token 100% (8 chunks of 512 tokens, `-b 8` so that every ubatch takes the remap path;
+  T0 of 8 GiB with a 95% hit rate and T0 of 8 MiB with a 0.7% hit rate both give this). Against the experts-on-CPU run the mean
+  KLD is 0.0021 (98.0% same top token): that is the Vulkan kernels against the CPU kernels, the same number the upstream
+  cache has.
+- **Tests:** `test-backend-ops -b Vulkan0 -o MUL_MAT_ID` 1395 OK (170 with skipped ids, which run the new early exit),
+  `test-llama-archs -r` 44/44, `test-expert-*`, `test-mul-mat-id-table` 118/118, `test-arg-parser`; `build-cuda` compiles.
+
+Not done: stream mode (model larger than T1) on Vulkan still uses the upstream cache, because the CPU branch needs the
+pointer-table CPU matmul and the zero-copy branch needs every expert in pinned memory. A zero-copy `mul_mm_id` for prefill
+sizes would need a shader that reads the host range with better access patterns than the tile loaders do.

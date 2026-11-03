@@ -933,7 +933,8 @@ llama_context::llama_context(
                 // MoE cache, with the same VRAM budget, which is the fastest offload such a device has
                 if (vram_total > 0 && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
                     cparams.moe_cache_size = vram_total;
-                    LLAMA_LOG_WARN("%s: expert residency: no device can read expert pointer tables, using the MoE cache "
+                    LLAMA_LOG_WARN("%s: expert residency: no layer could be bound (a device needs pointer tables, or the slot-remap flavor, "
+                            "which wants the expert weights in pinned host memory that fits T1), using the MoE cache "
                             "(%.2f MiB) for the host experts instead\n", __func__, vram_total/1024.0/1024.0);
                 } else {
                     LLAMA_LOG_WARN("%s: expert residency: no layer could be bound (device without pointer-table support?), "
@@ -1019,6 +1020,10 @@ llama_context::~llama_context() {
     if (moe_offload) {
         llama_moe_offload_log_stats(*moe_offload);
     }
+
+    // the expert runtime synchronizes the context's backends (the id readbacks) when it goes away: it must not outlive them
+    moe_offload.reset();
+    expert_rt.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.hparams.no_alloc && !opt_ctx) {

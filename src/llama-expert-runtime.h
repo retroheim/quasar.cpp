@@ -67,6 +67,7 @@ struct llama_expert_runtime_stats {
     uint64_t promotions     = 0;
     uint64_t demotions      = 0;
     uint64_t bytes_uploaded = 0;
+    uint64_t bytes_copied_t0 = 0; // slot-remap flavor: expert bytes copied from T0 for large graphs instead of crossing PCIe
     uint32_t slots_used     = 0;
     uint32_t slots_total    = 0;
 
@@ -113,6 +114,11 @@ struct llama_expert_binding {
     ggml_tensor * cpu_experts = nullptr; // stream mode: CPU miss branch placeholder, nullptr otherwise
     ggml_tensor * cpu_table   = nullptr; // stream mode: CPU miss branch table (output of the layer's fetch op)
     int           n_waves     = 1;       // stream mode: > 1 = build the CPU branch with cpu_wave_table(), cpu_table is nullptr
+
+    // slot-remap flavor (devices that cannot read pointer tables, e.g. Vulkan): `experts` is the T0 slot array of this
+    // part and `host_experts` the model's own pinned expert tensor, read by the device over PCIe; the ids of the matmul
+    // are remapped per branch with remap_ids() (-1 = this branch does not compute the slot), `table` is nullptr
+    ggml_tensor * host_experts = nullptr;
 };
 
 class llama_expert_runtime {
@@ -148,6 +154,16 @@ public:
     //   gating_op - llama_expert_gating_func_type of the model, for the lookahead scores
     ggml_tensor * observe_ids(ggml_context * ctx, int il, ggml_tensor * ids,
             ggml_tensor * weights = nullptr, ggml_tensor * x = nullptr, int gating_op = 0);
+
+    // slot-remap flavor: the ids of layer il's matmuls for the T0 branch and for the host (zero-copy) branch, built from the
+    // selected expert ids [n_used, n_tokens]; false if the layer is not bound that way or the graph is too large for it
+    // (then use the plain model tensors)
+    bool remap_ids(ggml_context * ctx, int il, ggml_tensor * ids, ggml_tensor ** ids_dev, ggml_tensor ** ids_host);
+
+    // large graphs read the model tensors, offloaded by the scheduler one used expert at a time: the experts that sit in T0
+    // (slot-remap flavor) are copied from the slot array on the device instead of crossing PCIe again. Copies the run of
+    // experts starting at e (up to `last`) and returns its length, 0 if expert e is not in T0
+    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     // the copy node of layer il's router weights made by the last observe_ids (add it to the graph), nullptr if none
     ggml_tensor * weights_node(int il) const;
