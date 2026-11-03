@@ -15,8 +15,11 @@
 //   rot_disable     (llama_model_set_attn_rot)  LLAMA_ATTN_ROT_DISABLE
 //   innerq          -                           TURBO_INNERQ (CUDA calibration)
 //
-// Sparse-V is a backend-side kernel choice (TURBO_SPARSE_V on Metal, GGML_VK_FA_SPARSE_DISABLE on
-// Vulkan) and does not change the graph, so it is not part of this policy.
+// Sparse-V is not part of this policy: it is a backend-side kernel choice that does not change the
+// graph, and the name covers two different mechanisms. CUDA (quantized V) and Metal (TURBO_SPARSE_V,
+// default on) skip the V dequant where every attention weight is below 1e-6, which is approximate.
+// Vulkan (GGML_VK_FA_SPARSE_DISABLE) gathers only the finite mask positions named by the sparse-mask
+// hint, which is exact. See docs/quasar/FA-COVERAGE.md.
 struct llama_kv_policy {
     bool auto_asym      = true;  // turbo K -> q8_0 when K == V type and GQA ratio >= 6 (non-MLA)
     int  layer_adaptive = -1;    // -1: default rule (turbo2 V on >= 8 layers -> mode 7), >= 0: explicit mode

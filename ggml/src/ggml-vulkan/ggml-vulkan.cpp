@@ -16404,7 +16404,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     a = op->src[2];
                     b = op->src[1];
                 }
-                if (a->ne[3] != b->ne[3]) {
+                // MUL_MAT broadcasts src0 over dim 3 (r3 = ne13/ne03 in the push constants); upstream attention
+                // rotation applies one [n, n] Hadamard matrix to [n, groups, heads, tokens] activations.
+                // MUL_MAT_ID has no ne3 broadcast.
+                if (op->op == GGML_OP_MUL_MAT ? (b->ne[3] % a->ne[3] != 0) : (a->ne[3] != b->ne[3])) {
                     return false;
                 }
                 if (!(ggml_vk_dim01_contiguous(op->src[0]) || op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) ||
