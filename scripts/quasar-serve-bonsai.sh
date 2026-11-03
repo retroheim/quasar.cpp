@@ -12,6 +12,7 @@
 #   PORT         listen port                     (default: 8091 for 9b, 8092 for 27b)
 #   NP           parallel slots                  (default: 4 for 9b, 2 for 27b)
 #   CTX          total context, shared by slots  (default: 65536 for 9b, 32768 for 27b)
+#   SPEC_MAX_SLOTS  9b: drafting turns off above this many generating slots (default: NP)
 #   REASONING    on / off: hidden thinking before the answer (default: off for 9b, on for 27b).
 #                With it on, short codegen requests can spend their whole max_tokens on
 #                reasoning and return empty content; clients can still override per request
@@ -54,9 +55,10 @@ case "$variant" in
     9b)
         model="$dir/Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf"
         port="${PORT:-8091}"; np="${NP:-4}"; ctx="${CTX:-65536}"
-        # built-in MTP head + ngram-mod drafting, 2 tokens per step;
-        # drafting turns itself off while more than 2 slots are generating
-        spec=(--spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-max-slots 2)
+        # built-in MTP head + ngram-mod drafting, 2 tokens per step, on every slot: drafting at 4
+        # concurrent requests doubles per-request decode over plain (re-measured 2026-11-03, see
+        # docs/quasar/LOCAL-SERVING.md); the earlier max-slots=2 gate lost ~10% at 4 requests
+        spec=(--spec-type draft-mtp,ngram-mod --spec-draft-n-max 2 --spec-draft-max-slots "${SPEC_MAX_SLOTS:-$np}")
         reasoning="${REASONING:-off}"
         ;;
     27b)

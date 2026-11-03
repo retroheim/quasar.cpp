@@ -348,9 +348,21 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         ctx->almost_ready_fence_pending = false;
     }
 
-    // Spin (w/pause) waiting for the graph to finish executing.
+    // Spin (w/pause) waiting for the graph to finish executing, for at most GGML_VK_FENCE_SPIN_US
+    // microseconds, then block in waitForFences so a long tail does not burn a full core that
+    // CPU-side work (expert miss path, sampling, server) could use. 0 blocks at once, -1 spins
+    // forever (the old behaviour).
+    static const int64_t spin_us = [] {
+        const char * s = getenv("GGML_VK_FENCE_SPIN_US");
+        return s ? (int64_t) atoll(s) : (int64_t) 200;
+    }();
+    const int64_t spin_t0 = ggml_time_us();
     vk::Result result;
     for (;;) {
+        if (spin_us >= 0 && ggml_time_us() - spin_t0 >= spin_us) {
+            VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "fence", ctx->device);
+            break;
+        }
         try {
             result = ctx->device->device.getFenceStatus(ctx->fence);
         } catch (vk::DeviceLostError &) {
