@@ -47,7 +47,16 @@ static __global__ void mul_mat_vec_f(
 
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
 
-    x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x   + row*stride_row;
+    // per-expert pointer table (ggml_mul_mat_id_set_expert_table): expert channel_x lives at its own address
+    const bool use_expert_table = ids != nullptr && fusion.expert_table != nullptr;
+    if (use_expert_table) {
+        if (channel_x < 0) {
+            return; // negative id: no expert, the dst row stays zero (cleared by the host)
+        }
+        x = (const T *) ggml_cuda_mmid_expert_x(x, fusion.expert_table, channel_x) + row*stride_row;
+    } else {
+        x += int64_t(sample_x)*stride_sample_x + channel_x*stride_channel_x + row*stride_row;
+    }
     y   += int64_t(sample_y)  *stride_sample_y   + channel_y  *stride_channel_y;
     dst += int64_t(sample_dst)*stride_sample_dst + channel_dst*stride_channel_dst;
     if constexpr (is_multi_token_id) {
@@ -86,7 +95,11 @@ static __global__ void mul_mat_vec_f(
     }
 
     if (use_gate) {
-        gate_x += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x   + row*stride_row;
+        if (use_expert_table) {
+            gate_x = (const T *) ggml_cuda_mmid_expert_x(gate_x, fusion.gate_table, channel_x) + row*stride_row;
+        } else {
+            gate_x += int64_t(sample_x)*stride_sample_x + channel_x*stride_channel_x + row*stride_row;
+        }
     }
 
     if constexpr (has_fusion) {
@@ -660,6 +673,23 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     float         *  dst_d =       (float         *)  dst->data;
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
+
+    if (ids) {
+        // a fused call receives the GLU output as dst, so the up projection's table comes in the fusion args
+        const ggml_tensor * table_x = fusion ? fusion->x_table : ggml_mul_mat_id_get_expert_table(dst);
+        if (table_x) {
+            GGML_ASSERT(table_x->type == GGML_TYPE_I64 && ggml_nelements(table_x) == src0->ne[2]);
+            fusion_local.expert_table = (const int64_t *) table_x->data;
+            if (fusion) {
+                GGML_ASSERT(!fusion->gate || fusion->gate_table);
+                if (fusion->gate_table) {
+                    fusion_local.gate_table = (const int64_t *) fusion->gate_table->data;
+                }
+            }
+            // negative ids select no expert: the kernel skips them, so their rows must read as zero
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+        }
+    }
 
     if (fusion) {
         GGML_ASSERT( !ids || dst->ne[2] == 1);

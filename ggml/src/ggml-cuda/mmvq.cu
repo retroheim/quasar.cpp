@@ -797,6 +797,9 @@ static __global__ void mul_mat_vec_q(
             return; // negative id: no expert, the dst row stays zero (ggml_cuda_mul_mat_id clears dst for table nodes)
         }
         vx = ggml_cuda_mmid_expert_x(vx, fusion.expert_table, channel_x);
+        if constexpr (has_fusion && has_gate) {
+            vgate = ggml_cuda_mmid_expert_x(vgate, fusion.gate_table, channel_x);
+        }
     }
     const int kbx_offset = sample_x*stride_sample_x + (use_expert_table ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
 
@@ -1319,6 +1322,11 @@ static __global__ void mul_mat_vec_q_moe(
             return; // negative id: no expert, the dst row stays zero (ggml_cuda_mul_mat_id clears dst for table nodes)
         }
         vx = ggml_cuda_mmid_expert_x(vx, fusion.expert_table, channel_x);
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                vgate = ggml_cuda_mmid_expert_x(vgate, fusion.gate_table, channel_x);
+            }
+        }
     }
     const int kbx_offset  = (use_expert_table ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
 
@@ -1998,9 +2006,21 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_mm_fusion_args_device fusion_local{};
 
     if (ids) {
-        if (const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst)) {
-            GGML_ASSERT(!fusion && "fused MUL_MAT_ID does not support a per-expert pointer table");
+        // a fused call receives the GLU output as dst, so the up projection's table comes in the fusion args
+        const ggml_tensor * table_x = fusion ? fusion->x_table : ggml_mul_mat_id_get_expert_table(dst);
+        if (const ggml_tensor * expert_table = table_x) {
             fusion_local.expert_table = (const int64_t *) expert_table->data;
+            if (fusion) {
+                // up and gate must both read through tables (ggml_cuda_should_fuse_mul_mat checks this)
+                GGML_ASSERT(!fusion->shared_up && "shared-expert fusion does not support per-expert pointer tables");
+                GGML_ASSERT(!fusion->gate || fusion->gate_table);
+                if (fusion->gate_table) {
+                    fusion_local.gate_table = (const int64_t *) fusion->gate_table->data;
+                }
+                // negative ids select no expert: the kernels skip them, so the fused output rows must read as zero
+                // (the unfused path clears dst in ggml_cuda_mul_mat_id)
+                CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+            }
         }
     }
 

@@ -8259,12 +8259,39 @@ static bool ggml_is_constant(const struct ggml_tensor * tensor) {
     return tensor->buffer != NULL && ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && (tensor->flags & GGML_TENSOR_FLAG_PARAM) == 0;
 }
 
+static bool ggml_can_fuse_subgraph_impl(const struct ggml_cgraph * cgraph,
+                                        const int *                node_idxs,
+                                        int                        count,
+                                        const enum ggml_op *       ops,
+                                        const int *                outputs,
+                                        int                        num_outputs,
+                                        bool                       allow_expert_tables);
+
 bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
                                 const int *                node_idxs,
                                 int                        count,
                                 const enum ggml_op *       ops,
                                 const int *                outputs,
                                 int                        num_outputs) {
+    return ggml_can_fuse_subgraph_impl(cgraph, node_idxs, count, ops, outputs, num_outputs, false);
+}
+
+bool ggml_can_fuse_subgraph_ext_expert_tables(const struct ggml_cgraph * cgraph,
+                                              const int *                node_idxs,
+                                              int                        count,
+                                              const enum ggml_op *       ops,
+                                              const int *                outputs,
+                                              int                        num_outputs) {
+    return ggml_can_fuse_subgraph_impl(cgraph, node_idxs, count, ops, outputs, num_outputs, true);
+}
+
+static bool ggml_can_fuse_subgraph_impl(const struct ggml_cgraph * cgraph,
+                                        const int *                node_idxs,
+                                        int                        count,
+                                        const enum ggml_op *       ops,
+                                        const int *                outputs,
+                                        int                        num_outputs,
+                                        bool                       allow_expert_tables) {
     GGML_ASSERT(outputs && num_outputs > 0);
 
     for (int i = 0; i < count; ++i) {
@@ -8282,8 +8309,9 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
             return false;
         }
 
-        // fused kernels address experts as slices of src0, not through a per-expert pointer table
-        if (node->op == GGML_OP_MUL_MAT_ID && node->src[3] != NULL) {
+        // fused kernels address experts as slices of src0, not through a per-expert pointer table, unless the
+        // caller's kernels read the table (ggml_can_fuse_subgraph_ext_expert_tables)
+        if (!allow_expert_tables && node->op == GGML_OP_MUL_MAT_ID && node->src[3] != NULL) {
             return false;
         }
 
