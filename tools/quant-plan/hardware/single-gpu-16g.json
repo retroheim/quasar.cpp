@@ -1,0 +1,14 @@
+{
+    "name": "single-gpu-16g",
+    "notes": "Rig class: one 16 GB GPU (NVIDIA or AMD, PCIe 4.0 x16), 64 GB DDR4/DDR5, one NVMe, no extra SSD tier. Link, memory and SSD rates are nominal; replace them with measured values (llama-expert-cost cache, iostat).",
+    "gpus": [
+        { "name": "16 GB GPU", "vram_gib": 16.0, "mem_gbps": 640.0, "link_gbps": 25.0 }
+    ],
+    "gpu_reserve_gib": 2.0,
+    "gpu_mem_efficiency": 0.6,
+    "cpu": { "name": "8-core desktop CPU", "threads": 8, "isa": "avx2", "ddr_gbps": 40.0, "default_gbps_per_4_threads": 12.0 },
+    "ram": { "total_gib": 64.0, "expert_tier_gib": 40.0 },
+    "tiers": [
+        { "name": "nvme", "kind": "source", "capacity_gib": 1800.0, "read_gbps": 3.5 }
+    ]
+}

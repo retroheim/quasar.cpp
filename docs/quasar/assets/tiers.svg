@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Expert tiers on aurora: VRAM 64 GB at about 936 GB per second, pinned RAM about 100 GB at 50, Optane about 110 GB at 2, NVMe 4 TB at 5">
 <rect width="1280" height="400" rx="12" fill="#eff1f5"/>
 <g font-family="'JetBrains Mono','Fira Code','SFMono-Regular',Menlo,Consolas,monospace">
-<text x="40" y="46" font-size="20" font-weight="700" fill="#4c4f69">Where an expert lives on aurora</text>
+<text x="40" y="46" font-size="20" font-weight="700" fill="#4c4f69">Example rig: where an expert lives on a 3-GPU server</text>
 <text x="40" y="72" font-size="13" fill="#7c7f93">read bandwidth per tier, log scale · nominal figures, measured at startup by the cost model</text>
 <line x1="560.0" y1="96" x2="560.0" y2="360" stroke="#ccd0da" stroke-width="1"/>
 <text x="560.0" y="380" font-size="11" fill="#7c7f93" text-anchor="middle">1 GB/s</text>

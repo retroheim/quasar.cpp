@@ -1,0 +1,15 @@
+{
+    "name": "dual-gpu-128g",
+    "notes": "Rig class: two 24 GB NVIDIA GPUs (both x16), 128 GB RAM, one NVMe, no Optane. A multi-GPU example without a blob tier. Rates are nominal; replace with measured values.",
+    "gpus": [
+        { "name": "24 GB GPU", "vram_gib": 24.0, "mem_gbps": 936.0, "link_gbps": 22.0 },
+        { "name": "24 GB GPU", "vram_gib": 24.0, "mem_gbps": 936.0, "link_gbps": 22.0 }
+    ],
+    "gpu_reserve_gib": 1.5,
+    "gpu_mem_efficiency": 0.6,
+    "cpu": { "name": "16-core CPU", "threads": 16, "isa": "avx2", "ddr_gbps": 45.0, "default_gbps_per_4_threads": 12.0 },
+    "ram": { "total_gib": 128.0, "expert_tier_gib": 100.0 },
+    "tiers": [
+        { "name": "nvme", "kind": "source", "capacity_gib": 3700.0, "read_gbps": 5.0 }
+    ]
+}

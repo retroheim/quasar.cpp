@@ -11,21 +11,21 @@
 <br/>
 
 [![Based on llama.cpp](https://img.shields.io/badge/based_on-llama.cpp-cba6f7?style=for-the-badge&labelColor=11111b)](https://github.com/ggml-org/llama.cpp)
-[![CUDA sm_86](https://img.shields.io/badge/CUDA-sm__86-a6e3a1?style=for-the-badge&logo=nvidia&logoColor=white&labelColor=11111b)](docs/quasar/P0-BENCH.md)
-[![Vulkan RDNA4](https://img.shields.io/badge/Vulkan-RDNA4-f38ba8?style=for-the-badge&logo=vulkan&logoColor=white&labelColor=11111b)](docs/quasar/LOCAL-SERVING.md)
-[![CPU AVX2](https://img.shields.io/badge/CPU-AVX2-fab387?style=for-the-badge&labelColor=11111b)](#-key-features)
+[![CUDA compiles](https://img.shields.io/badge/CUDA-compiles-a6e3a1?style=for-the-badge&logo=nvidia&logoColor=white&labelColor=11111b)](docs/quasar/SUPPORT-MATRIX.md)
+[![Vulkan tested](https://img.shields.io/badge/Vulkan-tested-f38ba8?style=for-the-badge&logo=vulkan&logoColor=white&labelColor=11111b)](docs/quasar/SUPPORT-MATRIX.md)
+[![CPU AVX2](https://img.shields.io/badge/CPU-AVX2-fab387?style=for-the-badge&labelColor=11111b)](docs/quasar/SUPPORT-MATRIX.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-89b4fa?style=for-the-badge&labelColor=11111b)](LICENSE)
 [![Status](https://img.shields.io/badge/status-pre--validation-f9e2af?style=for-the-badge&labelColor=11111b)](#-status)
 
 <br/>
 
-**`aurora` · 2× RTX 3090 + RTX A4000 · Ryzen 9 5950X · 128 GB DDR4 · Optane + 4 TB NVMe**
+**Linux first** · **Vulkan, CUDA and CPU** · **one 16 GB GPU to a multi-GPU server**
 <br/>
-**`helios` · Radeon RX 9070 XT (RDNA4, 16 GB) · Ryzen 9 5950X · 80 GB DDR4**
+<sub>Developed on <code>helios</code> (RX 9070 XT, 16 GB, Ryzen 9 5950X) and <code>aurora</code> (2× RTX 3090 + RTX A4000, 128 GB RAM, Optane + NVMe). See <a href="#-reference-rigs">reference rigs</a> for what to expect on yours.</sub>
 
 <br/>
 
-<a href="#-why-quasar">Why</a> · <a href="#-how-it-works">How it works</a> · <a href="#-key-features">Features</a> · <a href="#-numbers">Numbers</a> · <a href="#-quick-start">Quick start</a> · <a href="#-lineage">Lineage</a> · <a href="#-roadmap">Roadmap</a>
+<a href="#-why-quasar">Why</a> · <a href="#-how-it-works">How it works</a> · <a href="#-key-features">Features</a> · <a href="#-numbers">Numbers</a> · <a href="#-reference-rigs">Rigs</a> · <a href="#-quick-start">Quick start</a> · <a href="#-tuning-for-your-rig">Tuning</a> · <a href="#-support-matrix">Support</a> · <a href="#-lineage">Lineage</a> · <a href="#-roadmap">Roadmap</a>
 
 <br/><br/>
 
@@ -51,9 +51,9 @@
 ## ✦ Why Quasar
 
 Frontier-class open models are mixtures of experts, and they are big. DeepSeek-V4.1-Flash is about
-470 GB at a practical quant. A strong home server has maybe 64 GB of VRAM and 128 GB of RAM. Stock
-llama.cpp can run such a model, but the experts end up behind `mmap`, the page cache thrashes,
-and decode crawls at one to three tokens a second.
+470 GB at a practical quant, and even 30B-class MoEs overflow a 16 GB card. A typical enthusiast box
+has 16 to 64 GB of VRAM and 64 to 128 GB of RAM. Stock llama.cpp can run such a model, but the
+experts end up behind `mmap`, the page cache thrashes, and decode crawls.
 
 The fixes exist, scattered across forks that no longer merge with each other. PrismML has the
 ternary formats, TurboQuant has the compressed KV caches, ik_llama has the quant family and CPU
@@ -61,8 +61,9 @@ kernels, InferSSD streams experts from SSD, and open upstream PRs carry the rest
 solves one piece of the problem, and each one drifts further from the others every week.
 
 **Quasar puts them in one tree and adds the missing piece:** a residency system that treats every
-GPU, the host RAM, an Optane drive and the NVMe as one ladder of caches, and keeps each expert on
-the fastest rung that has room for it.
+GPU, the host RAM, an optional fast SSD (Optane or a second NVMe) and the model file as one ladder
+of caches, and keeps each expert on the fastest rung that has room for it. You size the rungs for
+your machine; nothing is tied to one GPU vendor, GPU count or drive.
 
 <br/>
 
@@ -78,7 +79,7 @@ Three ideas, applied everywhere:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/tiers-dark.svg">
-  <img src="docs/quasar/assets/tiers.svg" alt="Expert tiers on aurora: VRAM 64 GB at about 936 GB/s, pinned DDR4 about 100 GB at 50 GB/s, Optane about 110 GB at 2 GB/s, NVMe 4 TB at 5 GB/s" width="100%">
+  <img src="docs/quasar/assets/tiers.svg" alt="Example rig (aurora): VRAM 64 GB at about 936 GB/s, pinned DDR4 about 100 GB at 50 GB/s, Optane about 110 GB at 2 GB/s, NVMe 4 TB at 5 GB/s" width="100%">
 </picture>
 
 For each routed expert, a cost model measured at startup picks the cheapest way to get the work
@@ -203,8 +204,10 @@ tested batch size and with each route forced. The one deliberate exception is th
 | Bonsai 2 27B `PTQ1_0` | decode tg128, tok/s | 46 (stock PrismML) | 49 | parity |
 | Bonsai 2 9B `PQ2_0` + MTP | codegen decode, tok/s | 91 (plain) | 154 (MTP + n-gram), 185 when idle | 1.7× |
 | Bonsai 2 9B | first token, reused 8.4k ctx, s | 2.8 (cold) | 0.31 (prompt cache) | 9× |
+| Qwen3-30B-A3B `IQ4_XS` (16.4 GB, MoE) | prefill pp4096, t/s | 565 (upstream `--moe-cache-mib 8192`, mmap) | 1,225 (residency + cache, pinned load) | 2.2× |
+| Qwen3-30B-A3B `IQ4_XS` (16.4 GB, MoE) | decode, tok/s | 40.4 (upstream `--moe-cache-mib 8192`) | 47.6 | 1.18× |
 
-`llama-bench -fa 1 -r 3..5` on an RX 9070 XT under RADV; codegen numbers from 4.2k-token
+All rows: RX 9070 XT (16 GB, Vulkan/RADV) on Ryzen 9 5950X, desktop sharing the GPU, `llama-bench -fa 1 -r 3..5`; codegen numbers from 4.2k-token
 repo-context prompts with 384-token answers (`scripts/quasar-codegen-bench.py`). KL divergence
 against stock PrismML is ≈ 0 for every quasar change measured here. Details in
 [LOCAL-SERVING.md](docs/quasar/LOCAL-SERVING.md).
@@ -212,10 +215,32 @@ against stock PrismML is ≈ 0 for every quasar change measured here. Details in
 </details>
 
 > [!NOTE]
-> The CUDA paths (expert residency, fused turbo decode, ik MMQ, CUDA-graph prefill) compile for
-> sm_86 and pass every CPU-side bit-exactness test, but **have not run on the 3090s yet**.
-> DeepSeek-V4.1-Flash numbers on aurora come from the [P0 benchmark](docs/quasar/P0-BENCH.md)
-> during server bring-up. Until then, treat CUDA performance as unmeasured.
+> The CUDA paths (expert residency, fused turbo decode, ik MMQ, CUDA-graph prefill) compile and
+> pass every CPU-side bit-exactness test, but **have not run on any NVIDIA GPU yet**. All
+> measured numbers above are from one AMD/Vulkan machine. CUDA numbers will come from the
+> [P0 benchmark](docs/quasar/P0-BENCH.md) during server bring-up. Until then, treat CUDA
+> performance as unmeasured.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/divider-dark.svg">
+  <img src="docs/quasar/assets/divider.svg" alt="" width="100%">
+</picture>
+
+## ✦ Reference rigs
+
+Quasar is tuned on two machines, and the knobs are meant for others. Find the closest class to your
+box; the last column is where to read more. "Expect" is what the design predicts, and only the
+Vulkan single-GPU row has measurements behind it.
+
+| Rig class | Expect | Start with | Read |
+|---|---|---|---|
+| **One 16 GB GPU, 64 GB RAM** (helios class) | Models up to ~16 GB run fully on GPU; 30B-class MoEs run with experts in RAM and a VRAM cache. Measured: Qwen3-30B IQ4_XS 47.6 tok/s decode, 1,225 t/s prefill. | `-ngl 99 -ot exps=CPU --moe-cache-mib <≤ free VRAM>` plus `--expert-ram-mib` | [TUNING.md](docs/quasar/TUNING.md#one-16-gb-gpu-64-gb-ram) |
+| **2 to 4 consumer NVIDIA GPUs, 128 GB RAM, NVMe** (aurora class) | The target of the residency work: experts spread over every GPU's VRAM, then RAM, then NVMe. Compiles; **not yet run**. | `--moe-cache-mib` per device, `--expert-ram-mib`, optional `--expert-blob-dir` | [TUNING.md](docs/quasar/TUNING.md#two-to-four-nvidia-gpus-128-gb-ram), [P0-BENCH.md](docs/quasar/P0-BENCH.md) |
+| **AMD RDNA GPU (Vulkan), 24 GB class** | Same model as the 16 GB case, more VRAM for experts. Vulkan has no expert tables, so VRAM caching goes through the upstream MoE cache; the RAM and SSD tiers still apply. Tested on RDNA4 only. | as above, `--moe-cache-mib` | [TUNING.md](docs/quasar/TUNING.md#amd-rdna-gpu-vulkan), [VULKAN-RDNA4-MATMUL-TUNING.md](docs/quasar/VULKAN-RDNA4-MATMUL-TUNING.md) |
+| **CPU only** | Works through the CPU expert path with AVX2 kernels; decode is set by memory bandwidth. Measured: Qwen3-30B IQ4_XS about 13.7 tok/s with `-ngl 0` plain mmap on a 5950X. | `-ngl 0 -t <physical cores>` | [TUNING.md](docs/quasar/TUNING.md#cpu-only), [CPU-THREADING.md](docs/quasar/CPU-THREADING.md) |
+| **Apple / Metal** | Metal kernels for the turbo and ternary types were ported by hand and **never compiled**. Treat as untested. | n/a | [SUPPORT-MATRIX.md](docs/quasar/SUPPORT-MATRIX.md) |
+
+Backend and feature status for every cell is in the [support matrix](#-support-matrix).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/divider-dark.svg">
@@ -224,17 +249,25 @@ against stock PrismML is ≈ 0 for every quasar change measured here. Details in
 
 ## ✦ Quick start
 
-**Build** (pick a backend):
+**Build**, picking the backend that matches your GPU:
 
 ```bash
-# NVIDIA RTX 30-series (sm_86)
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DLLAMA_IO_URING=ON
-# AMD RDNA4 and other Vulkan GPUs
+# NVIDIA (set the architecture list for your cards; only sm_86 has been compiled and tuned here)
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="86" -DLLAMA_IO_URING=ON
+# AMD, Intel and other Vulkan GPUs (RDNA4 is the tested one)
 cmake -B build -DGGML_VULKAN=ON -DLLAMA_IO_URING=ON
+# CPU only
+cmake -B build -DLLAMA_IO_URING=ON
 cmake --build build -j
 ```
 
-**A local coding worker** on one 16 GB GPU, OpenAI-compatible:
+`LLAMA_IO_URING` needs liburing on Linux. Without it, or on other systems, expert reads fall back to
+`pread` on a thread pool. **Linux is the tested platform.** Windows and macOS are untested: the
+generic CPU and Vulkan builds should work, the io_uring and pinned-memory paths are Linux-oriented,
+and the Metal kernels have never been compiled.
+
+**A local coding worker** on one 16 GB GPU, OpenAI-compatible (Ternary Bonsai 2 models from
+[Hugging Face](https://huggingface.co/collections/prism-ml/bonsai-2)):
 
 ```bash
 scripts/quasar-serve-bonsai.sh 9b      # Bonsai 2 9B, MTP + n-gram drafting, reasoning off  → :8091
@@ -247,22 +280,36 @@ curl -s localhost:8091/v1/chat/completions -H 'Content-Type: application/json' -
 }' | jq -r '.choices[0].message.content'
 ```
 
-**A model far bigger than VRAM**, experts tiered across GPUs, RAM and Optane:
+**A MoE model bigger than your VRAM.** The measured example, a 16.4 GB 30B MoE on one 16 GB GPU
+(see [Numbers](#-numbers)): experts stay in RAM, the GPU keeps a cache of the hot ones.
 
 ```bash
-llama-server -m DeepSeek-V4.1-Flash.gguf -ngl 99 \
-    --moe-cache-mib 18000 \
-    --expert-ram-mib 90000 \
-    --expert-blob-dir /mnt/optane/experts --expert-blob-mib 100000 \
-    --prefetch-experts
+llama-server -m Qwen3-30B-A3B-Instruct-2507-IQ4_XS.gguf -ngl 99 \
+    --moe-cache-mib 8192 \
+    --expert-ram-mib 8000
 ```
 
-**Let the planner size the quant mix and flags for your machine:**
+Size `--moe-cache-mib` to what is actually free on the GPU, not to its nameplate (a desktop on the
+same GPU can make a bigger cache slower; see [Tuning](#-tuning-for-your-rig)).
+
+**A model far bigger than VRAM and RAM**, experts tiered across GPUs, RAM and a fast SSD. This is a
+template, not a measured result; the numbers come from the planner for your hardware:
+
+```bash
+llama-server -m big-moe.gguf -ngl 99 \
+    --moe-cache-mib 18000 \
+    --expert-ram-mib 90000 \
+    --expert-blob-dir /mnt/fast-ssd/experts --expert-blob-mib 100000 \
+    --prefetch-experts router+temporal
+```
+
+**Let the planner size the quant mix and flags for your machine** (describe your rig in a JSON file,
+examples in `tools/quant-plan/hardware/`):
 
 ```bash
 python3 tools/quant-plan/llama-quant-plan.py \
-    --hw tools/quant-plan/hardware/quasar-server.json \
-    --hf-config tools/quant-plan/models/deepseek-v4.1-flash.json --profile balanced
+    --hw tools/quant-plan/hardware/single-gpu-16g.json \
+    --hf-config tools/quant-plan/models/qwen3-30b-a3b.json --profile balanced
 ```
 
 <details>
@@ -280,6 +327,64 @@ python3 tools/quant-plan/llama-quant-plan.py \
 ik_llama GGUFs with `IQ*_K`, `IQ*_KS` or `IQ2_KL` tensors load unchanged.
 
 </details>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/divider-dark.svg">
+  <img src="docs/quasar/assets/divider.svg" alt="" width="100%">
+</picture>
+
+## ✦ Tuning for your rig
+
+The short version. [TUNING.md](docs/quasar/TUNING.md) has worked examples per rig class.
+
+| Knob | What to set | Why |
+|---|---|---|
+| `--moe-cache-mib` | At most the **free** VRAM left after weights, KV and compute buffers (check `nvidia-smi` / `radeontop` with your desktop running). With several GPUs it is split like the layers, or per device when `--expert-ram-mib` is set. | A cache that spills out of VRAM is silently slower. On a shared 16 GB card, 8 GB gave 40 tok/s and 12 GB gave 18. Quasar clamps to measured free VRAM and warns, but leave headroom. |
+| `--expert-ram-mib` | The RAM tier: roughly 60 to 80% of RAM you can spare after the OS, other apps and the model's non-expert weights. | It holds warm experts. Too large and the box swaps; the tier references the model's pages when it can, so it does not double memory. |
+| `--expert-blob-dir`, `--expert-blob-mib` | Only if you have a second fast SSD (Optane or a spare NVMe). Directory on that drive and a capacity you can spare. | Keeps experts evicted from RAM so the next miss reads the SSD cache instead of the model file. Skip it on a single drive. |
+| `-lm` (load mode) | Default `auto`: when the model fits in free RAM with headroom, expert weights load into **pinned** memory so the GPU can DMA from them. Force off with `LLAMA_LOAD_PINNED=0`. | Roughly doubled prefill in our test (565 to 1,163 t/s). Trade-off: slower load (about 23 s for 15.6 GB), and pinned pages cannot be reclaimed or swapped, so they do not show in RSS. |
+| `-t` | Physical core count, not SMT threads, for CPU experts. | Decode on the CPU path is memory-bound; 8 and 16 threads gave the same speed, and 32 SMT threads on 16 cores collapsed decode (fixed by a decode thread cap, `GGML_CPU_DECODE_THREADS` overrides). |
+| `--prefetch-experts` | `router+temporal` once RAM or SSD tiers are in play. | Loads the next layers' likely experts early. Off by default; measure it on your model. |
+| `--expert-opt KEY=VALUE` | Advanced routing and upload tuning (`route`, `upload_mib`, `prefill_min_tokens`, ...). | Defaults come from a startup benchmark. |
+
+**What the cost model measures at startup.** For each GPU the host-to-GPU link rate, and for the CPU
+the per-quant-type expert throughput, plus tier read rates. It uses them to pick, per expert and per
+batch, between a zero-copy read, an upload and CPU compute. Results are cached in
+`$XDG_CACHE_HOME/llama.cpp/expert-cost.txt` (default `~/.cache/llama.cpp/`). Set
+`LLAMA_EXPERT_COST_REFRESH=1` after changing hardware, drivers or BIOS settings, and
+`LLAMA_EXPERT_COST_SKIP=1` to use built-in defaults.
+
+**When to use the planner.** When a model does not fit your fast tiers at the quant you have. It
+turns your rig description and the model into a per-tensor quant plan, a `llama-quantize` command
+and matching server flags. Its speeds are bandwidth-model estimates and run optimistic (they assume
+a dedicated, fully available GPU); confirm with `llama-bench` and `llama-perplexity
+--kl-divergence`. It needs at least one GPU in the hardware file.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/divider-dark.svg">
+  <img src="docs/quasar/assets/divider.svg" alt="" width="100%">
+</picture>
+
+## ✦ Support matrix
+
+Status values mean exactly this. **Tested**: run on real hardware here, or covered by passing
+backend-op tests on that backend. **Compiles**: builds clean here but has never run on a GPU.
+**Untested**: code exists, never built or run here. **No**: not implemented or reported unsupported.
+Everything measured here ran on one AMD RDNA4 + Vulkan machine and one x86 CPU.
+[SUPPORT-MATRIX.md](docs/quasar/SUPPORT-MATRIX.md) has the notes and how to check a cell yourself.
+
+| Feature | CPU | CUDA | Vulkan | HIP/ROCm | Metal | SYCL |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| Expert residency (RAM/SSD tiers, CPU miss path) | Tested | Compiles | Tested ¹ | Untested | Untested | Untested |
+| Expert pointer tables (GPU reads resident experts directly) | Tested | Compiles | No ¹ | Untested | No | No |
+| TurboQuant KV (turbo2 to turbo4) | Tested | Compiles | Tested | Untested ² | Untested ³ | Untested |
+| TurboQuant KV (turbo5, turbo6) | Tested | Compiles | No | Untested | No | No |
+| ik_llama quants (IQ\*\_K, \*\_KS, IQ2\_KL, Q6\_0) | Tested (AVX2) | Compiles | No | Untested | No ⁴ | No |
+| PrismML ternary (PQ2\_0, PTQ1\_0) | Tested | Compiles | Tested | Untested | Untested | Untested |
+| CUDA-graph prefill (opt-in) | n/a | Compiles | n/a | n/a | n/a | n/a |
+| Speculative decoding (MTP, n-gram, draft) | Untested ⁵ | Untested ⁵ | Tested | Untested ⁵ | Untested ⁵ | Untested ⁵ |
+
+<sub>¹ Vulkan has no expert tables: the RAM and SSD tiers run on the CPU and VRAM caching goes through upstream's MoE cache. ² The fused turbo MMA decode kernel is excluded from HIP builds. ³ Metal kernels were ported by hand and never compiled. ⁴ Metal reports these types unsupported instead of failing. ⁵ Host-side logic that should be backend independent; only run on Vulkan and CPU.</sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/divider-dark.svg">
@@ -307,6 +412,8 @@ Quasar stands on other people's work, and keeps their copyright notices in their
 
 | Doc | What it covers |
 |---|---|
+| [TUNING.md](docs/quasar/TUNING.md) | Sizing the cache tiers, load mode and threads for your rig, with worked examples per rig class |
+| [SUPPORT-MATRIX.md](docs/quasar/SUPPORT-MATRIX.md) | Backend and feature status with notes, and how to validate a cell yourself |
 | [LOCAL-SERVING.md](docs/quasar/LOCAL-SERVING.md) | Speculative decoding, slots and prompt cache, with measured configs for Bonsai 2 |
 | [QUANT-PLANNER.md](docs/quasar/QUANT-PLANNER.md) | Sizing a model's quant mix to your tiers |
 | [P0-BENCH.md](docs/quasar/P0-BENCH.md) | Server-day baseline: quasar vs upstream vs ik_llama vs InferSSD |
@@ -325,8 +432,8 @@ Upstream llama.cpp documentation still applies: [build](docs/build.md),
 | Area | State |
 |---|---|
 | CPU + Vulkan | ✅ Built, tested and benchmarked on real models |
-| CUDA sm_86 | 🟡 Compiles clean; first run on aurora pending |
-| Expert residency | 🟡 Bit-exact on test models for every route; first real MoE run pending |
+| CUDA | 🟡 Compiles clean (sm_86 targeted); first run on an NVIDIA GPU pending |
+| Expert residency | 🟡 Bit-exact on test models for every route; verified on a real 30B MoE on Vulkan, CUDA expert tables and multi-GPU not yet run |
 | Upstream sync | ✅ PrismML + TurboQuant merged Nov 2026; ggml/master arrives through PrismML |
 
 ## ✦ Roadmap
