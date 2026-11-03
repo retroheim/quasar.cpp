@@ -8,6 +8,9 @@ deprecated = "warn"
 [src]
 exclude = [
     "./tools/mtmd/legacy-models/**",
+    # TurboQuant fork examples/benchmarks: need sglang/torch stacks that CI does not install
+    "./examples/drama3/**",
+    "./benchmarks/**",
 ]
 
 [[overrides]]
@@ -30,3 +33,20 @@ include = [
 [overrides.rules]
 unsupported-operator = "ignore"
 not-subscriptable = "ignore"
+
+# quasar scripts/tools: plain stdlib/numpy/matplotlib helpers, not part of the converter API
+[[overrides]]
+include = [
+    "./scripts/quasar-*.py",
+    "./tools/quant-plan/**",
+    "./tools/sweep-bench/**",
+]
+
+[overrides.rules]
+not-subscriptable = "ignore"
+unresolved-attribute = "ignore"
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+unsupported-operator = "ignore"
+not-iterable = "ignore"
+unresolved-import = "ignore"
