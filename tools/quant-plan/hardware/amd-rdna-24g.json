@@ -1,0 +1,14 @@
+{
+    "name": "amd-rdna-24g",
+    "notes": "Rig class: one 24 GB AMD RDNA GPU (Vulkan), 64 GB RAM, one NVMe. Experts use the Vulkan MoE-cache path (no expert pointer tables on Vulkan). Rates are nominal; replace with measured values.",
+    "gpus": [
+        { "name": "24 GB RDNA GPU", "vram_gib": 24.0, "mem_gbps": 960.0, "link_gbps": 25.0 }
+    ],
+    "gpu_reserve_gib": 2.0,
+    "gpu_mem_efficiency": 0.55,
+    "cpu": { "name": "12-core CPU", "threads": 12, "isa": "avx2", "ddr_gbps": 45.0, "default_gbps_per_4_threads": 12.0 },
+    "ram": { "total_gib": 64.0, "expert_tier_gib": 40.0 },
+    "tiers": [
+        { "name": "nvme", "kind": "source", "capacity_gib": 1800.0, "read_gbps": 5.0 }
+    ]
+}
