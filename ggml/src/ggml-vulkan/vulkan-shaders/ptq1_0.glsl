@@ -28,10 +28,9 @@ float ptq1_0_trit(uint ib, uint a_offset, uint e) {
         n = t >> 1u;
     }
 
-    uint v = b;
-    for (uint i = 0u; i < n; ++i) {
-        v = (v * 3u) & 0xFFu;
-    }
+    // n steps of v = (v*3) & 0xFF == (b * 3^n) & 0xFF, n <= 4
+    const uint pw = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+    const uint v = (b * pw) & 0xFFu;
     return float(int((v * 3u) >> 8u) - 1);
 }
 

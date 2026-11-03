@@ -74,15 +74,37 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
     const uint ib  = idx / 16;
     const uint grp = idx & 0xfu;      // which 8-element group inside the block
-    const uint e0  = grp * 8u;
 
     const float d = float(data_a[ib].d);
 
     const uint k_pair = row * LOAD_VEC_A / 2;
-    [[unroll]] for (uint l = 0; l < 4; ++l) {
-        store_a(col, k_pair + l, FLOAT_TYPEV2(
-            ptq1_0_trit(ib, 0u, e0 + 2u*l)      * d,
-            ptq1_0_trit(ib, 0u, e0 + 2u*l + 1u) * d));
+    // The 8 elements of a group share one trit position, so read their bytes once and
+    // extract that position in closed form: the n-th base-3 digit of byte b is
+    // (((b * 3^n) & 0xFF) * 3) >> 8 (same recurrence as ptq1_0_trit, unrolled).
+    if (grp < 15u) {
+        // groups 0..9: qs[(grp&1)*8 + j], digit grp>>1; groups 10..14: qs[16 + j], digit grp-10
+        const uint base = grp < 10u ? (grp & 1u) * 8u : 16u;
+        const uint n    = grp < 10u ? grp >> 1u : grp - 10u;
+        const uint pw   = n == 0u ? 1u : n == 1u ? 3u : n == 2u ? 9u : n == 3u ? 27u : 81u;
+        [[unroll]] for (uint l = 0; l < 4; ++l) {
+            const uint b0 = (uint(data_a[ib].qs[base + 2u*l])      * pw) & 0xFFu;
+            const uint b1 = (uint(data_a[ib].qs[base + 2u*l + 1u]) * pw) & 0xFFu;
+            store_a(col, k_pair + l, FLOAT_TYPEV2(
+                float(int((b0 * 3u) >> 8u) - 1) * d,
+                float(int((b1 * 3u) >> 8u) - 1) * d));
+        }
+    } else {
+        // group 15: elements 120+j live in qh[j&1], digit j>>1
+        const uint h0 = uint(data_a[ib].qh[0]);
+        const uint h1 = uint(data_a[ib].qh[1]);
+        [[unroll]] for (uint l = 0; l < 4; ++l) {
+            const uint pw = l == 0u ? 1u : l == 1u ? 3u : l == 2u ? 9u : 27u;
+            const uint b0 = (h0 * pw) & 0xFFu;
+            const uint b1 = (h1 * pw) & 0xFFu;
+            store_a(col, k_pair + l, FLOAT_TYPEV2(
+                float(int((b0 * 3u) >> 8u) - 1) * d,
+                float(int((b1 * 3u) >> 8u) - 1) * d));
+        }
     }
 #elif defined(DATA_A_PQ2_0)
     const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
