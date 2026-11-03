@@ -817,8 +817,7 @@ static kv_stream_native_partial_fn kv_stream_resolve_native_partial_for_v(ggml_t
     // those instantiated pairs, or taking the function's address would be an
     // undefined reference at link time for a pairing nobody built.
     constexpr bool k_is_turbo =
-        type_K == GGML_TYPE_TURBO2_0 || type_K == GGML_TYPE_TURBO3_0 || type_K == GGML_TYPE_TURBO4_0 ||
-        type_K == GGML_TYPE_TURBO5_0 || type_K == GGML_TYPE_TURBO6_0;
+        ggml_cuda_is_turbo_type(type_K);
     switch (type_v) {
         case GGML_TYPE_F16:
             return &ggml_cuda_flash_attn_ext_vec_partial_case<
@@ -1087,8 +1086,7 @@ ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type type) {
 // exactly that.
 static bool kv_stream_direct_attention_pair_supported(ggml_type type_k, ggml_type type_v) {
     const auto is_turbo = [](ggml_type t) {
-        return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
-               t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
+        return ggml_cuda_is_turbo_type(t);
     };
     if (!is_turbo(type_k) && !is_turbo(type_v)) {
         return true;
@@ -1126,8 +1124,7 @@ ggml_backend_cuda_kv_stream_get_attention_mode(ggml_type type_k, ggml_type type_
 // here would be too small for what llama-kv-cache.cpp actually writes.
 static inline uint32_t ggml_cuda_kv_stream_padded_head_dim(ggml_type type, uint32_t head_dim) {
     const bool is_turbo =
-        type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 ||
-        type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0;
+        ggml_cuda_is_turbo_type(type);
     if (!is_turbo) {
         return head_dim;
     }
@@ -1958,8 +1955,7 @@ void ggml_cuda_flash_attn_ext_streamed(
     // encodes the same set, and the VEC dispatch has no BF16/Q4_x/Q5_x
     // x turbo instances.
     const auto turbo_kv = [](ggml_type t) {
-        return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0
-            || t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
+        return ggml_cuda_is_turbo_type(t);
     };
     const auto turbo_fast_side = [&](ggml_type t) {
         return turbo_kv(t) || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_F16;
@@ -3686,8 +3682,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         const bool turbo_matched =
             (K->type == V->type &&
-             (K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0 || K->type == GGML_TYPE_TURBO2_0 ||
-              K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0)) ||
+             (ggml_cuda_is_turbo_type(K->type))) ||
             // turbo6_0 / turbo5_0 K over a turbo3 V: the pair they are meant for, K and V decoded by
             // their own tile loaders into the same GQA-packed tile.
             ((K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0) && V->type == GGML_TYPE_TURBO3_0) ||

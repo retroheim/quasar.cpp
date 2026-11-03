@@ -1582,6 +1582,11 @@ const char * ggml_type_name(enum ggml_type type) {
     return type_traits[type].type_name;
 }
 
+bool ggml_is_turbo_type(enum ggml_type type) {
+    return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 ||
+           type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0;
+}
+
 bool ggml_is_quantized(enum ggml_type type) {
     assert(type >= 0);
     assert(type < GGML_TYPE_COUNT);
