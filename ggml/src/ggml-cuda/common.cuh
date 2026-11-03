@@ -397,6 +397,12 @@ static bool ggml_cuda_is_aligned(const ggml_tensor * tensor, const size_t alignm
            tensor->nb[3] % alignment == 0;
 }
 
+// TurboQuant KV cache types (TURBO2_0 .. TURBO6_0); usable in constexpr/device code
+static constexpr __host__ __device__ bool ggml_cuda_is_turbo_type(ggml_type t) {
+    return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
+           t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
+}
+
 static constexpr __device__ int ggml_cuda_get_physical_warp_size() {
 #if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
     return 64;

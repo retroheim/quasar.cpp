@@ -3107,6 +3107,84 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+ggml_tensor * llm_graph_context::build_turbo_wht(
+        ggml_tensor * x, int group, bool inverse, const llm_turbo_wht & wht) const {
+    GGML_ASSERT(wht.valid() && "TurboQuant KV cache without WHT constants");
+    GGML_ASSERT(group == 64 || group == 128);
+    GGML_ASSERT(x->ne[0] % group == 0);
+
+    ggml_tensor * h  = group == 128 ? wht.h128 : wht.h64;
+    ggml_tensor * s1 = ggml_view_1d(ctx0, wht.signs, group, 0);
+    ggml_tensor * s2 = ggml_view_1d(ctx0, wht.signs, group, wht.signs->nb[1]);
+    ggml_tensor * iq = wht.innerq ? ggml_view_1d(ctx0, wht.innerq, group, 0) : nullptr;
+
+    if (!ggml_is_contiguous(x)) {
+        x = ggml_cont(ctx0, x);
+    }
+
+    // the same transform the turbo SET_ROWS quantizers apply to K/V: signs, Sylvester FWHT through
+    // upstream's Hadamard mul_mat hint (PrismML's signed-FWHT fusions absorb the first sign multiply).
+    // The rotation is per group, so the Hadamard mul_mat runs on a flat [group, n_groups] view: no
+    // batch dims, which every backend's mul_mat supports (Vulkan needs equal ne[3] for src0/src1).
+    const int64_t ne[4] = { x->ne[0], x->ne[1], x->ne[2], x->ne[3] };
+    auto hadamard = [&](ggml_tensor * t) {
+        t = ggml_reshape_2d(ctx0, t, group, ggml_nelements(t)/group);
+        t = ggml_mul_mat(ctx0, h, t);
+        ggml_mul_mat_set_hint(t, GGML_HINT_SRC0_IS_HADAMARD);
+        return ggml_reshape_4d(ctx0, t, ne[0], ne[1], ne[2], ne[3]);
+    };
+
+    if (!inverse) {
+        if (iq) {
+            x = ggml_mul(ctx0, x, iq);
+        }
+        x = ggml_mul(ctx0, x, s1);
+        x = hadamard(x);
+        x = ggml_mul(ctx0, x, s2);
+    } else {
+        x = ggml_mul(ctx0, x, s2);
+        x = hadamard(x);
+        x = ggml_mul(ctx0, x, s1);
+        if (iq) {
+            x = ggml_mul(ctx0, x, iq);
+        }
+    }
+
+    return x;
+}
+
+ggml_tensor * llm_graph_context::build_turbo_rotate_q(
+        ggml_tensor * q, const ggml_tensor * k, const llm_turbo_wht & wht) const {
+    if (!ggml_is_turbo_type(k->type)) {
+        return q;
+    }
+
+    // zero-padded models: pad Q per head to the padded K head_dim (a multiple of 128)
+    if (q->ne[0] % 128 != 0) {
+        const int64_t pad = ((q->ne[0] + 127) / 128) * 128 - q->ne[0];
+        q = ggml_pad(ctx0, q, pad, 0, 0, 0);
+    }
+
+    return build_turbo_wht(q, 128, false, wht);
+}
+
+ggml_tensor * llm_graph_context::build_turbo_unrotate_out(
+        ggml_tensor * cur, const ggml_tensor * k, const ggml_tensor * v, const llm_turbo_wht * wht) const {
+    if (!ggml_is_turbo_type(v->type)) {
+        return cur;
+    }
+
+    // for MLA, V is a view of K with a different ne[0] (e.g. V=512, K=576): the WHT group comes from K
+    const ggml_tensor * group_src = ggml_is_turbo_type(k->type) ? k : v;
+    const int group = (group_src->ne[0] % 128 == 0) ? 128 : 64;
+    if (cur->ne[0] % group != 0) {
+        return cur;
+    }
+
+    GGML_ASSERT(wht != nullptr && "TurboQuant V cache: pass the KV context's WHT constants to build_attn_mha");
+    return build_turbo_wht(cur, group, true, *wht);
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -3117,7 +3195,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+ const llm_turbo_wht * turbo_wht) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3164,19 +3243,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
-        // TurboQuant: inverse WHT on FA output when V values are WHT-rotated.
-        // For MLA, V is a view of K with different ne[0] (e.g. V=512, K=576).
-        // Group size must come from K (which determines the WHT rotation), not V.
-        if (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO5_0 || v->type == GGML_TYPE_TURBO6_0) {
-            const bool k_is_turbo = (k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO5_0 || k->type == GGML_TYPE_TURBO6_0);
-            const ggml_tensor * group_src = k_is_turbo ? k : v;
-            const int turbo_group = (group_src->ne[0] % 128 == 0) ? 128 : 64;
-            if (cur->ne[0] % turbo_group == 0) {
-                if (!ggml_is_contiguous(cur)) { cur = ggml_cont(ctx0, cur); }
-                ggml_tensor * innerq_scale = mctx ? mctx->get_turbo_innerq_scale_inv() : nullptr;
-                cur = ggml_turbo_wht(ctx0, cur, 1, turbo_group, innerq_scale);  // 1 = inverse
-            }
-        }
+        // TurboQuant: inverse WHT on FA output when V values are WHT-rotated
+        cur = build_turbo_unrotate_out(cur, k, v, turbo_wht);
 
         if (v_mla) {
 #if 0
@@ -3245,16 +3313,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         cb(kqv, "kqv", il);
 
         // TurboQuant: inverse WHT on attention output (non-FA path)
-        if (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO5_0 || v->type == GGML_TYPE_TURBO6_0) {
-            const bool k_is_turbo = (k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO5_0 || k->type == GGML_TYPE_TURBO6_0);
-            const ggml_tensor * group_src = k_is_turbo ? k : v;
-            const int turbo_group = (group_src->ne[0] % 128 == 0) ? 128 : 64;
-            if (kqv->ne[0] % turbo_group == 0) {
-                if (!ggml_is_contiguous(kqv)) { kqv = ggml_cont(ctx0, kqv); }
-                ggml_tensor * innerq_scale = mctx ? mctx->get_turbo_innerq_scale_inv() : nullptr;
-                kqv = ggml_turbo_wht(ctx0, kqv, 1, turbo_group, innerq_scale);
-            }
-        }
+        kqv = build_turbo_unrotate_out(kqv, k, v, turbo_wht);
 
         // for MLA with the absorption optimization, we need to "decompress" from MQA back to MHA
         if (v_mla) {
@@ -3465,27 +3524,17 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * kq_mask = inp->get_kq_mask();
 
-    // TurboQuant pre-rotate-queries: O(d log d) WHT rotation via custom op
-    // Q shape: (n_embd_head, n_head, n_tokens)
-    // For zero-padded models (head_dim not 128-aligned), pad Q to match padded K dim first.
-    if (k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO5_0 || k->type == GGML_TYPE_TURBO6_0) {
-        // Pad Q per-head to next multiple of 128 if needed
-        if (q->ne[0] % 128 != 0) {
-            const int64_t pad = ((q->ne[0] + 127) / 128) * 128 - q->ne[0];
-            q = ggml_pad(ctx0, q, pad, 0, 0, 0);
-        }
-        if (!ggml_is_contiguous(q)) { q = ggml_cont(ctx0, q); }
-        ggml_tensor * innerq_scale = mctx_cur->get_turbo_innerq_scale_inv();
-        q = ggml_turbo_wht(ctx0, q, 0, 0, innerq_scale);  // 0 = forward, 0 = auto group size from q->ne[0]
-    }
+    // TurboQuant: pre-rotate Q into the WHT basis of a turbo K cache
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    q = build_turbo_rotate_q(q, k, turbo_wht);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il, &turbo_wht);
     cb(cur, "kqv_out", il);
 
     // TurboQuant: if V was padded, the output has padded dimensions.
     // Extract original V head_dim after inverse WHT (applied inside build_attn_mha).
     // NOTE: gate on v->type (not k->type) for asymmetric configs where K=q8_0 but V=turbo
-    if (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO5_0 || v->type == GGML_TYPE_TURBO6_0) {
+    if (ggml_is_turbo_type(v->type)) {
         const int64_t orig_v_head = hparams.n_embd_head_v(il);
         // cur is 2D: (n_embd_head * n_head, n_tokens) after build_attn_mha
         const int64_t padded_v_head = v->ne[0];
@@ -3599,25 +3648,16 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    // TurboQuant: pre-rotate Q for K-only (MLA) attention
-    // For zero-padded models, pad Q to match padded K dim first.
-    if (k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO5_0 || k->type == GGML_TYPE_TURBO6_0) {
-        // Pad Q per-head to next multiple of 128 if needed
-        if (q->ne[0] % 128 != 0) {
-            const int64_t pad = ((q->ne[0] + 127) / 128) * 128 - q->ne[0];
-            q = ggml_pad(ctx0, q, pad, 0, 0, 0);
-        }
-        if (!ggml_is_contiguous(q)) { q = ggml_cont(ctx0, q); }
-        ggml_tensor * innerq_scale = mctx_cur->get_turbo_innerq_scale_inv();
-        q = ggml_turbo_wht(ctx0, q, 0, 0, innerq_scale);  // 0 = forward, 0 = auto group size
-    }
+    // TurboQuant: pre-rotate Q into the WHT basis of a turbo K cache
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    q = build_turbo_rotate_q(q, k, turbo_wht);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il, &turbo_wht);
     cb(cur, "kqv_out", il);
 
     // TurboQuant: if V was padded (MLA: V is view of K, may have padded dim),
     // extract original V head_dim after inverse WHT.
-    if (k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO5_0 || k->type == GGML_TYPE_TURBO6_0) {
+    if (ggml_is_turbo_type(k->type)) {
         const int64_t orig_v_head = v_cur->ne[0];  // original V head_dim from model
         const int64_t padded_v_head = v->ne[0];     // padded V head_dim in cache
         if (padded_v_head != orig_v_head) {
@@ -3750,7 +3790,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask_top_k, sinks, v_mla, top_k->ne[0], kq_scale, il);
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask_top_k, sinks, v_mla, top_k->ne[0], kq_scale, il, &turbo_wht);
     cb(cur, "kqv_out", il);
 
     if (wo) {
@@ -3837,23 +3878,16 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    // TurboQuant: pre-rotate Q for ISWA attention (pad to 128-aligned if needed)
-    if (k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO5_0 || k->type == GGML_TYPE_TURBO6_0) {
-        if (q->ne[0] % 128 != 0) {
-            const int64_t pad = ((q->ne[0] + 127) / 128) * 128 - q->ne[0];
-            q = ggml_pad(ctx0, q, pad, 0, 0, 0);
-        }
-        if (!ggml_is_contiguous(q)) { q = ggml_cont(ctx0, q); }
-        ggml_tensor * innerq_scale = mctx_cur->get_turbo_innerq_scale_inv();
-        q = ggml_turbo_wht(ctx0, q, 0, 0, innerq_scale);
-    }
+    // TurboQuant: pre-rotate Q into the WHT basis of a turbo K cache
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    q = build_turbo_rotate_q(q, k, turbo_wht);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il, &turbo_wht);
     cb(cur, "kqv_out", il);
 
     // TurboQuant: if V was padded, extract original V head_dim after inverse WHT
     // NOTE: gate on v->type (not k->type) for asymmetric configs where K=q8_0 but V=turbo
-    if (v->type == GGML_TYPE_TURBO3_0 || v->type == GGML_TYPE_TURBO4_0 || v->type == GGML_TYPE_TURBO2_0 || v->type == GGML_TYPE_TURBO5_0 || v->type == GGML_TYPE_TURBO6_0) {
+    if (ggml_is_turbo_type(v->type)) {
         const int64_t orig_v_head = hparams.n_embd_head_v(il);
         const int64_t padded_v_head = v->ne[0];
         if (padded_v_head != orig_v_head) {
@@ -3944,7 +3978,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il, &turbo_wht);
     cb(cur, "kqv_out", il);
 
     if (k_rot) {

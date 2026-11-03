@@ -626,6 +626,11 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
     uint32_t kv_stream_arena_mib = 0;        // shared CUDA KV + compute arena, 0 = disabled [EXPERIMENTAL]
+    int32_t  kv_layer_adaptive   = -1;       // KV policy (see src/llama-kv-policy.h), -1 = env / default
+    int32_t  kv_auto_asym        = -1;
+    int32_t  kv_rot_k            = -1;
+    int32_t  kv_rot_v            = -1;
+    int32_t  kv_rot_k_nrot       = -1;
 
     // path to a K-cache mean-centering bias file (GGUF), or empty to disable.
     // only takes effect when cache_type_k == GGML_TYPE_Q4_0; see docs/kv-mean-center.md

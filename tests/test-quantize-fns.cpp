@@ -185,11 +185,10 @@ static int test_vec_dot_q(bool verbose) {
 
         // TurboQuant KV-cache types (TURBO2_0/TURBO3_0/TURBO4_0/TURBO6_0/TURBO5_0) intentionally keep
         // their dequantized output in the WHT-rotated domain; the inverse WHT is
-        // applied separately via GGML_OP_TURBO_WHT in the attention graph. They do
+        // applied separately by the attention graph (llm_graph_context::build_turbo_wht). They do
         // not round-trip through float space, so the total/reference/dot-product
         // error tests in this harness are not applicable.
-        if (type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 ||
-            type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0) {
+        if (ggml_is_turbo_type(type)) {
             printf("Testing %s (skipped: rotated-domain KV quant)\n", ggml_type_name(type));
             continue;
         }

@@ -249,6 +249,9 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.kv_stream_arena_mib     = params.kv_stream_arena_mib;
+
+    kv_policy = llama_kv_policy_resolve(
+            params.kv_layer_adaptive, params.kv_auto_asym, params.kv_rot_k, params.kv_rot_v, params.kv_rot_k_nrot);
     cparams.no_perf                 = params.no_perf;
     cparams.warmup                  = false;
 
@@ -633,7 +636,7 @@ llama_context::llama_context(
             // streaming runtime's internal page-count arithmetic can end up
             // inconsistent with what gets allocated.
             const ggml_type stream_type_k =
-                llama_kv_cache_resolve_stream_type_k(model, hparams, params.type_k, params.type_v);
+                llama_kv_cache_resolve_stream_type_k(model, hparams, params.type_k, params.type_v, kv_policy);
 
             // TURBO_LAYER_ADAPTIVE (see llama-kv-cache.cpp) can give individual
             // layers a different K/V precision than the rest of the cache -
@@ -644,7 +647,7 @@ llama_context::llama_context(
             // be refused here, before ever touching the CUDA runtime, rather
             // than silently packing wrongly-shaped rows into shared pages.
             const int kv_stream_adaptive_mode =
-                llama_kv_cache_turbo_layer_adaptive_mode(params.type_v, hparams.n_layer());
+                llama_kv_cache_turbo_layer_adaptive_mode(params.type_v, hparams.n_layer(), kv_policy);
             if (kv_stream_adaptive_mode != 0) {
                 for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
                     if (!hparams.has_kv(il) || hparams.is_recr(il) || (hparams.is_swa(il) && !params.swa_full)) {
@@ -829,7 +832,11 @@ llama_context::llama_context(
             /*.mem_other             =*/llama_get_memory(cparams.ctx_other),
         };
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        {
+            // memory modules copy the KV policy at construction
+            llama_kv_policy_scope policy_scope(kv_policy);
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
 
         if (params.path_kv_mean_center != nullptr) {
             // collect every standard llama_kv_cache the memory module keeps for attention
@@ -5517,6 +5524,11 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.kv_stream_arena_mib         =*/ 0,
+        /*.kv_layer_adaptive           =*/ -1,
+        /*.kv_auto_asym                =*/ -1,
+        /*.kv_rot_k                    =*/ -1,
+        /*.kv_rot_v                    =*/ -1,
+        /*.kv_rot_k_nrot               =*/ -1,
     };
 
     return result;
@@ -5564,11 +5576,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
 
     // TurboQuant cache types require flash attention — auto-enable if disabled
     if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED &&
-        (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 ||
-         params.type_k == GGML_TYPE_TURBO4_0 || params.type_k == GGML_TYPE_TURBO6_0 ||
-         params.type_k == GGML_TYPE_TURBO5_0 || params.type_v == GGML_TYPE_TURBO2_0 ||
-         params.type_v == GGML_TYPE_TURBO3_0 || params.type_v == GGML_TYPE_TURBO4_0 ||
-         params.type_v == GGML_TYPE_TURBO6_0 || params.type_v == GGML_TYPE_TURBO5_0)) {
+        (ggml_is_turbo_type(params.type_k) || ggml_is_turbo_type(params.type_v))) {
         LLAMA_LOG_WARN("%s: turbo cache types require flash_attn — enabling automatically\n", __func__);
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     }
@@ -5586,9 +5594,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size  = ggml_blck_size(params.type_k);
-        const bool     k_is_turbo = (params.type_k == GGML_TYPE_TURBO2_0 || params.type_k == GGML_TYPE_TURBO3_0 ||
-                                 params.type_k == GGML_TYPE_TURBO4_0 || params.type_k == GGML_TYPE_TURBO6_0 ||
-                                 params.type_k == GGML_TYPE_TURBO5_0);
+        const bool     k_is_turbo = (ggml_is_turbo_type(params.type_k));
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             uint32_t head_k = model->hparams.n_embd_head_k(il);
             // Turbo types zero-pad heads to next multiple of 128 in llama-kv-cache.cpp
@@ -5605,9 +5611,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
         const uint32_t blck_size  = ggml_blck_size(params.type_v);
-        const bool     v_is_turbo = (params.type_v == GGML_TYPE_TURBO2_0 || params.type_v == GGML_TYPE_TURBO3_0 ||
-                                 params.type_v == GGML_TYPE_TURBO4_0 || params.type_v == GGML_TYPE_TURBO6_0 ||
-                                 params.type_v == GGML_TYPE_TURBO5_0);
+        const bool     v_is_turbo = (ggml_is_turbo_type(params.type_v));
         const bool     is_mla     = model->hparams.is_mla();
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             uint32_t head_v = model->hparams.n_embd_head_v(il);

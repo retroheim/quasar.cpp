@@ -474,6 +474,14 @@ extern "C" {
         // a caller built against a pre-streaming header keeps the same
         // offsets for every field before it.
         uint32_t kv_stream_arena_mib;
+
+        // KV policy for TurboQuant types and attention rotation (see src/llama-kv-policy.h).
+        // -1 = not set: fall back to the legacy env var, then the built-in default.
+        int32_t kv_layer_adaptive; // layer-adaptive KV precision mode (env TURBO_LAYER_ADAPTIVE)
+        int32_t kv_auto_asym;      // 1/0: turbo K -> q8_0 on high-GQA models (env TURBO_AUTO_ASYMMETRIC)
+        int32_t kv_rot_k;          // 1/0: force attention rotation of K on/off (env LLAMA_ATTN_ROT_K_OVERRIDE)
+        int32_t kv_rot_v;          // 1/0: same for V (env LLAMA_ATTN_ROT_V_OVERRIDE)
+        int32_t kv_rot_k_nrot;     // K rotation size, 0 = largest power of 2 dividing head_dim (env LLAMA_ATTN_ROT_K_NROT)
     };
 
     struct llama_model_tensor_override {

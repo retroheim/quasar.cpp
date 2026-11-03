@@ -6251,3 +6251,11 @@ size_t quantize_q6_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     }
     return nrow * row_size;
 }
+
+// TurboQuant WHT sign vectors (canonical list GGML_TURBO_WHT_SIGNS1/2 in ggml-common.h)
+static const float ggml_turbo_wht_s1[128] = { GGML_TURBO_WHT_SIGNS1 };
+static const float ggml_turbo_wht_s2[128] = { GGML_TURBO_WHT_SIGNS2 };
+
+const float * ggml_turbo_wht_signs(int which) {
+    return which == 0 ? ggml_turbo_wht_s1 : ggml_turbo_wht_s2;
+}

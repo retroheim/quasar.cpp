@@ -147,7 +147,6 @@
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
-#define FC_TURBO_WHT                   2400
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1046,11 +1045,6 @@ typedef struct {
     uint64_t nb3;
     uint64_t nb_out; // 0 => snapshots are appended after the attn scores (unfused)
 } ggml_metal_kargs_gated_delta_net;
-
-typedef struct {
-    int64_t  n_elements;  // total elements in tensor
-    int32_t  direction;   // 0 = forward, 1 = inverse
-} ggml_metal_kargs_turbo_wht;
 
 typedef struct {
     int32_t  n_kv;

@@ -1815,6 +1815,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
     cparams.kv_stream_arena_mib = params.kv_stream_arena_mib;
+    cparams.kv_layer_adaptive   = params.kv_layer_adaptive;
+    cparams.kv_auto_asym        = params.kv_auto_asym;
+    cparams.kv_rot_k            = params.kv_rot_k;
+    cparams.kv_rot_v            = params.kv_rot_v;
+    cparams.kv_rot_k_nrot       = params.kv_rot_k_nrot;
 
     // note: params (and therefore params.kv_mean_center_path) is kept alive by the caller for
     // at least as long as it takes to call llama_init_from_model() with the returned cparams

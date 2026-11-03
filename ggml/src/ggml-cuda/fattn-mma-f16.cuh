@@ -391,8 +391,7 @@ static constexpr __host__ __device__ bool ggml_cuda_fattn_mma_kv_native(const gg
 // TurboQuant K/V decoded in place by the turbo tile loaders below (fused turbo MMA decode, fattn-mma-turbo.cuh).
 // Q is already rotated at the graph level and the output inverse-rotated there, so the kernel only dequantizes.
 static constexpr __host__ __device__ bool ggml_cuda_fattn_mma_kv_turbo(const ggml_type type_KV) {
-    return type_KV == GGML_TYPE_TURBO2_0 || type_KV == GGML_TYPE_TURBO3_0 || type_KV == GGML_TYPE_TURBO4_0 ||
-           type_KV == GGML_TYPE_TURBO5_0 || type_KV == GGML_TYPE_TURBO6_0;
+    return ggml_cuda_is_turbo_type(type_KV);
 }
 
 static __host__ int ggml_cuda_fattn_mma_get_nstages_kv(const int DKQ, const int DV, const int ncols1, const int ncols2, const int cc, const ggml_type type_KV) {

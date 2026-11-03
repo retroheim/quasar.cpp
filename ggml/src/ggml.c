@@ -1315,10 +1315,9 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 
     "GATED_DELTA_NET_REPLAY",
-    "TURBO_WHT",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1434,10 +1433,9 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 
     "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
-    "turbo_wht(a)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1580,6 +1578,11 @@ const char * ggml_type_name(enum ggml_type type) {
     assert(type >= 0);
     assert(type < GGML_TYPE_COUNT);
     return type_traits[type].type_name;
+}
+
+bool ggml_is_turbo_type(enum ggml_type type) {
+    return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 ||
+           type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0;
 }
 
 bool ggml_is_quantized(enum ggml_type type) {
@@ -6842,38 +6845,6 @@ struct ggml_tensor * ggml_gated_delta_net_replay(
     result->src[5] = state;
     result->src[6] = rec;
     result->src[7] = ctrl;
-
-    return result;
-}
-
-// ggml_turbo_wht
-
-struct ggml_tensor * ggml_turbo_wht(
-        struct ggml_context * ctx,
-        struct ggml_tensor  * a,
-        int                   direction,
-        int                   group_size,
-        struct ggml_tensor  * scale) {
-    GGML_ASSERT(ggml_is_contiguous(a));
-    GGML_ASSERT(a->type == GGML_TYPE_F32);
-    GGML_ASSERT(direction == 0 || direction == 1);
-
-    // Auto-detect group size from tensor dimension if not specified
-    if (group_size == 0) {
-        group_size = (a->ne[0] % 128 == 0) ? 128 : 64;
-    }
-    GGML_ASSERT(group_size == 32 || group_size == 64 || group_size == 128);
-    GGML_ASSERT(a->ne[0] % group_size == 0);
-
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, a->ne);
-
-    result->op = GGML_OP_TURBO_WHT;
-    result->src[0] = a;
-    result->src[1] = scale;  // InnerQ scale_inv (NULL = no scaling)
-
-    // Store direction and group_size in op_params
-    memcpy(result->op_params + 0, &direction, sizeof(int));
-    memcpy(result->op_params + sizeof(int), &group_size, sizeof(int));
 
     return result;
 }

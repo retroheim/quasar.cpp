@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "llama-kv-policy.h"
 
 #include <unordered_map>
 #include <vector>
@@ -23,7 +24,7 @@ struct llama_context;
 // sized for the wrong page geometry.
 ggml_type llama_kv_cache_resolve_stream_type_k(
         const llama_model & model, const llama_hparams & hparams,
-        ggml_type type_k, ggml_type type_v);
+        ggml_type type_k, ggml_type type_v, const llama_kv_policy & policy);
 
 // Layer-adaptive per-layer KV precision override (TURBO_LAYER_ADAPTIVE env
 // var - see llama-kv-cache.cpp for the mode legend). Exposed, like the
@@ -33,7 +34,7 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
 // buffer type for the whole arena, so mixed q8_0/turbo2/turbo4 layers would
 // otherwise pack differently-shaped rows into pages sized for a layer that
 // isn't theirs.
-int llama_kv_cache_turbo_layer_adaptive_mode(ggml_type type_v, uint32_t n_layer);
+int llama_kv_cache_turbo_layer_adaptive_mode(ggml_type type_v, uint32_t n_layer, const llama_kv_policy & policy);
 
 ggml_type llama_kv_cache_turbo_layer_adaptive_type_k(
         int mode, ggml_type type_k, ggml_type type_v, uint32_t il, uint32_t n_layer);
@@ -238,11 +239,8 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
-    // TurboQuant: get rotation matrices (stored as row-major C arrays)
-    // turbo_rotation = R (forward rotation, for Q pre-rotate-queries)
-    // turbo_rotation_inv = R^T = R^{-1} (inverse rotation, for V output un-rotation)
-    ggml_tensor * get_turbo_rotation() const { return turbo_rotation; }
-    ggml_tensor * get_turbo_rotation_inv() const { return turbo_rotation_inv; }
+    // TurboQuant: WHT rotation constants for the graph (all null when no layer is turbo)
+    llm_turbo_wht get_turbo_wht() const;
 
     // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization
     ggml_tensor * get_turbo_innerq_scale_inv() const { return turbo_innerq_scale_inv; }
@@ -432,9 +430,15 @@ private:
 
     std::vector<kv_layer> layers;
 
-    // TurboQuant rotation matrices (128x128, row-major stored)
-    ggml_tensor * turbo_rotation = nullptr;      // R (forward rotation)
-    ggml_tensor * turbo_rotation_inv = nullptr;   // R^T = R^{-1} (inverse rotation)
+    // TurboQuant WHT constants: normalized Sylvester Hadamard matrices and the sign vectors
+    ggml_tensor * turbo_wht_h64   = nullptr;  // 64x64
+    ggml_tensor * turbo_wht_h128  = nullptr;  // 128x128
+    ggml_tensor * turbo_wht_signs = nullptr;  // [128, 2]: row 0 = s1, row 1 = s2
+
+    void init_turbo_wht();
+
+    // TurboQuant / attention-rotation policy, copied from the constructing context
+    const llama_kv_policy policy = llama_kv_policy_current();
 
     // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization (128 floats)
     ggml_tensor * turbo_innerq_scale_inv = nullptr;
@@ -548,16 +552,11 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
-    // TurboQuant rotation accessors
-    ggml_tensor * get_turbo_rotation() const;
-    ggml_tensor * get_turbo_rotation_inv() const;
-
-    // Override virtual methods from llama_memory_context_i
-    ggml_tensor * get_turbo_rot_forward() const override;
-    ggml_tensor * get_turbo_rot_inverse() const override;
+    // TurboQuant WHT rotation constants
+    llm_turbo_wht get_turbo_wht() const;
 
     // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization
-    ggml_tensor * get_turbo_innerq_scale_inv() const override;
+    ggml_tensor * get_turbo_innerq_scale_inv() const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory

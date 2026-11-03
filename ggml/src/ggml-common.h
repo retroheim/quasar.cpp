@@ -725,6 +725,33 @@ static_assert(sizeof(block_iq5_ks) == QK_K/32 + QK_K/2 + QK_K/8, "wrong iq5_ks b
 
 #ifndef GGML_COMMON_IMPL
 
+// TurboQuant WHT sign vectors: the rotation is s2 * (H/sqrt(g)) * s1 over groups of g = 64 or 128
+// elements (64-groups use the first 64 entries). Single source of truth for the CUDA and SYCL kernels
+// and the llama graph (ggml_turbo_wht_signs). Literal copies remain where this header cannot be used
+// or must not be edited: the Metal (kernels/turbo.h) and Vulkan (copy_to_quant.comp) shaders, and the
+// CPU codec ggml-turbo-quant.c (kept byte-identical to TheTom's tip, see AGENTS.md). The turbo
+// SET_ROWS / FLASH_ATTN_EXT cases in test-backend-ops check the shader copies against the CPU codec.
+#ifndef GGML_TURBO_WHT_SIGNS1
+#define GGML_TURBO_WHT_SIGNS1 \
+    -1,  1,  1, -1, -1,  1, -1,  1, -1, -1,  1,  1,  1,  1,  1,  1, \
+     1, -1,  1, -1,  1, -1, -1,  1,  1,  1, -1,  1,  1, -1, -1, -1, \
+    -1,  1,  1, -1,  1,  1, -1,  1, -1,  1,  1, -1, -1,  1, -1,  1, \
+     1,  1,  1, -1, -1, -1, -1, -1,  1, -1,  1,  1,  1,  1, -1,  1, \
+    -1, -1,  1, -1, -1, -1,  1, -1, -1, -1,  1, -1, -1, -1,  1,  1, \
+     1, -1, -1,  1,  1,  1, -1, -1,  1,  1, -1,  1,  1, -1,  1, -1, \
+    -1,  1,  1, -1,  1, -1,  1, -1,  1,  1,  1,  1, -1,  1, -1,  1, \
+     1, -1,  1,  1, -1, -1, -1, -1, -1,  1,  1, -1,  1,  1, -1,  1
+#define GGML_TURBO_WHT_SIGNS2 \
+     1,  1,  1,  1, -1,  1,  1, -1,  1, -1, -1, -1,  1, -1, -1, -1, \
+     1,  1, -1, -1,  1, -1,  1, -1,  1, -1, -1,  1, -1,  1,  1,  1, \
+     1,  1, -1, -1, -1,  1, -1, -1, -1, -1, -1, -1,  1,  1,  1, -1, \
+     1, -1,  1,  1,  1, -1, -1,  1, -1, -1, -1, -1, -1, -1,  1,  1, \
+     1, -1,  1, -1, -1, -1, -1,  1, -1,  1, -1,  1, -1, -1,  1,  1, \
+    -1,  1, -1,  1,  1, -1,  1, -1, -1, -1, -1,  1, -1, -1,  1, -1, \
+     1, -1,  1,  1,  1, -1, -1,  1, -1,  1, -1,  1,  1, -1, -1,  1, \
+    -1,  1, -1,  1,  1, -1,  1, -1,  1, -1, -1, -1, -1, -1,  1, -1
+#endif
+
 #if defined(GGML_COMMON_IMPL_C)
 #include <stdint.h>
 
