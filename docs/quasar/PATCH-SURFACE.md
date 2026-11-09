@@ -131,8 +131,10 @@ from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
 | 145 | IQ2_KS | ik_llama (planned) | yes |
 | 146 | IQ4_KSS | ik_llama (planned) | yes |
 | 152 | IQ5_KS | ik_llama (planned) | yes |
+| 153-155 | IQ2_KT, IQ3_KT, IQ4_KT (trellis) | ik_llama | yes |
 | 156 | IQ3_KS | ik_llama (planned) | yes |
 | 157 | IQ2_KL | ik_llama (planned) | yes |
+| 158 | IQ1_KT (trellis) | ik_llama | yes |
 | | COUNT 144 today → 159 with the ik types | | |
 
 ik_llama runtime-only types (97–99, 136, 147–151) and repacked `_R*` types are never written to or
@@ -142,6 +144,8 @@ Other enums:
 
 - `ggml_ftype`: PrismML PQ2_0 = 128, PTQ1_0 = 129; ConvRot Q8_CR/Q5_CR/Q6_CR = 130–132
   (29 reserved for upstream F8_E4M3).
+- `llama_ftype` for the ik trellis types: IQ1_KT = 156 (ik's value), IQ2_KT/IQ3_KT/IQ4_KT = 164-166 (ik's 151-153 are
+  taken by TQ3_1S/TQ4_1S/Q8_CR here; `general.file_type` is display-only).
 - `llama_ftype`: PrismML PQ2_0 = 141, PQ2_0_LEGACY = 142, PTQ1_0 = 143; TheTom TQ3_1S = 150,
   TQ4_1S = 151, Q8_CR = 152, Q5_CR = 153, Q6_CR = 154 (42 reserved for upstream F8_E4M3).
 - `ggml_op`: TheTom `GGML_OP_TURBO_WHT` is the last op, after PrismML's

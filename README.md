@@ -126,7 +126,7 @@ tested batch size and with each route forced. The one deliberate exception is th
 
 ### 🧊 Quantization
 - **PrismML ternary / 2-bit**: `PTQ1_0`, `PQ2_0` (group-128), upstream `Q1_0`, `Q2_0`
-- **ik_llama family**: `Q6_0`, `IQ2_K`…`IQ6_K`, `IQ*_KS`, `IQ4_KSS`, `IQ2_KL` at ik's type IDs,
+- **ik_llama family**: `Q6_0`, `IQ2_K`…`IQ6_K`, `IQ*_KS`, `IQ4_KSS`, `IQ2_KL`, trellis `IQ1_KT`…`IQ4_KT` at ik's type IDs,
   so ik GGUFs load unchanged; checked byte-for-byte against an ik build
 - **TurboQuant weights**: `TQ3_1S`, `TQ4_1S`, ConvRot `Q8/Q5/Q6_CR`
 - **Quant-mix planner**: machine + model → per-tensor plan, `llama-quantize` command and server
@@ -324,7 +324,7 @@ python3 tools/quant-plan/llama-quant-plan.py \
 | `*-Q2_0.gguf` (group-64) | 42 | Official upstream format; loads here and on mainline |
 | legacy `*-Q2_0.gguf` (group-128 at id 42) | — | Older model repos; detected and rejected with a hint |
 
-ik_llama GGUFs with `IQ*_K`, `IQ*_KS` or `IQ2_KL` tensors load unchanged.
+ik_llama GGUFs with `IQ*_K`, `IQ*_KS`, `IQ2_KL` or `IQ*_KT` tensors load unchanged (trellis rows must be a multiple of 256).
 
 </details>
 

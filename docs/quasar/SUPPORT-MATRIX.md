@@ -25,6 +25,7 @@ everything we touched (built for `sm_86`; the ik MMQ kernels also for `sm_61`/`7
 | Fused turbo MMA flash-attention decode | n/a | Compiles | n/a | No ³ | n/a | n/a |
 | TQ3\_1S / TQ4\_1S weights | Tested | Compiles ⁵ | Tested | Untested | Untested | Untested |
 | ik\_llama quants: IQ2\_K to IQ6\_K, IQ\*\_KS, IQ4\_KSS, IQ2\_KL, Q6\_0 | Tested (AVX2 kernels) | Compiles (mat-vec, MMQ, dequant) | No | Untested | No ⁶ | No |
+| ik\_llama trellis quants: IQ1\_KT to IQ4\_KT | Tested (AVX2 kernels) | Compiles (mat-vec, MMQ, dequant; device code host-emulated) | No | Untested | No ⁶ | No |
 | PrismML ternary / 2-bit: PQ2\_0, PTQ1\_0 | Tested | Compiles | Tested | Untested | Untested | Untested |
 | TQ1\_0 / TQ2\_0 on GPU (load-time repack to PTQ1\_0 / PQ2\_0) | Tested (repack bit-exact) | Compiles | native kernels | Untested | Untested | Untested |
 | CUDA-graph prefill (`GGML_CUDA_PREFILL_GRAPHS`, opt-in) | n/a | Compiles | n/a | n/a | n/a | n/a |
@@ -83,7 +84,7 @@ build/bin/test-backend-ops -b <dev> -o SET_ROWS
 
 # ik quants (CPU/CUDA)
 build/bin/test-quantize-fns
-build/bin/test-backend-ops -b <dev> -o MUL_MAT -p "type_a=(q6_0|iq[2-6]_k|iq[2-5]_ks|iq4_kss|iq2_kl)"
+build/bin/test-backend-ops -b <dev> -o MUL_MAT -p "type_a=(q6_0|iq[2-6]_k|iq[2-5]_ks|iq4_kss|iq2_kl|iq[1-4]_kt)"
 
 # PrismML ternary
 build/bin/test-backend-ops -b <dev> -o MUL_MAT -p "type_a=(pq2_0|ptq1_0)"
