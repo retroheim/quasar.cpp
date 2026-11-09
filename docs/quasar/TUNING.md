@@ -170,7 +170,9 @@ No planner file (it needs a GPU), so size by hand. Run with `-ngl 0 -t <physical
 expert path decode is memory-bandwidth bound: measured on a 5950X, Qwen3-30B-A3B IQ4_XS gave about
 13.7 tok/s with plain mmap, and `MUL_MAT_ID` ran at roughly 27 GB/s. Faster RAM and fewer, larger
 quantized experts help; more threads past the memory-bandwidth limit do not. For ik quant types the AVX2
-tile kernels apply (`GGML_CPU_IQK=0` turns them off for comparison).
+tile kernels apply (`GGML_CPU_IQK=0` turns them off for comparison). Q3_K, Q5_K, Q6_K, IQ4_XS and the
+IQ1/IQ2/IQ3 i-quants use the tiles for batches of 2-7 tokens (per expert for MoE; thresholds in
+`iqk-quants.h`). Single-token decode keeps the upstream vec_dot kernels, and 8+ go to the tiled path.
 
 `--expert-ram-mib` on a CPU-only box was slower than plain mmap in our test (9.7 against 13.7 tok/s), so
 leave it off unless the model exceeds RAM.

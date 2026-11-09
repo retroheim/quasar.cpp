@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -30,13 +31,15 @@ static_assert(QK_K == 256, "iqk AVX2 kernels assume QK_K == 256");
 constexpr int k_max_cols = 16;
 
 // one decoded super-block: 8 chunks of 32 int8 values, each with a pair of int16 scales (one per 16-value half,
-// broadcast across that 128-bit lane), the super-block scale and, for the k-quants with mins, the 8 mins
+// broadcast across that 128-bit lane), the super-block scale and, for the k-quants with mins, the 16 mins (one per
+// 16 values, matching the Q8_K bsums)
 struct decoded_sb {
     __m256i q[8];
+    __m256i a[8]; // |q| for signed types (filled once per super-block by mul_mat_tile)
     __m256i s[8];
+    int16_t m[16];
     float   d;
     float   dmin;
-    int16_t m[8];
 };
 
 inline __m256i scale_pair(int s_lo, int s_hi) {
@@ -64,6 +67,7 @@ struct iqk_tables {
     __m128i t4nl;      // kvalues_iq4nl (IQ4_XS)
     __m128i kl_lo[2];  // iq2kl value pairs, first value of the pair  [index < 16, index >= 16]
     __m128i kl_hi[2];  // iq2kl value pairs, second value of the pair
+    uint64_t ksigns64[128]; // ksigns_iq2xs expanded to 8 bytes of +1/-1 (for _mm256_sign_epi8)
 
     iqk_tables() {
         int8_t buf[16];
@@ -91,6 +95,13 @@ struct iqk_tables {
             }
             kl_lo[h] = _mm_loadu_si128((const __m128i *) lo);
             kl_hi[h] = _mm_loadu_si128((const __m128i *) hi);
+        }
+        for (int i = 0; i < 128; ++i) {
+            uint64_t v = 0;
+            for (int j = 0; j < 8; ++j) {
+                v |= uint64_t((ksigns_iq2xs[i] >> j) & 1 ? 0xff : 0x01) << 8*j;
+            }
+            ksigns64[i] = v;
         }
     }
 };
@@ -430,6 +441,7 @@ struct dec_q4_K {
     using block = block_q4_K;
     static constexpr size_t meta = 0;
     static constexpr bool has_min = true;
+    static constexpr bool is_unsigned = true;
     static float row_d(const char *) { return 1.0f; }
     static void decode(const block * b, float, decoded_sb & o) {
         const __m256i m4 = _mm256_set1_epi8(0xf);
@@ -443,11 +455,11 @@ struct dec_q4_K {
             get_scale_min_k4(2*j+0, b->scales, sc, m);
             o.q[2*j+0] = _mm256_and_si256(v, m4);
             o.s[2*j+0] = scale_pair(sc, sc);
-            o.m[2*j+0] = (int16_t) m;
+            o.m[4*j+0] = o.m[4*j+1] = (int16_t) m;
             get_scale_min_k4(2*j+1, b->scales, sc, m);
             o.q[2*j+1] = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
             o.s[2*j+1] = scale_pair(sc, sc);
-            o.m[2*j+1] = (int16_t) m;
+            o.m[4*j+2] = o.m[4*j+3] = (int16_t) m;
         }
     }
 };
@@ -456,6 +468,7 @@ struct dec_q5_K {
     using block = block_q5_K;
     static constexpr size_t meta = 0;
     static constexpr bool has_min = true;
+    static constexpr bool is_unsigned = true;
     static float row_d(const char *) { return 1.0f; }
     static void decode(const block * b, float, decoded_sb & o) {
         const __m256i m4  = _mm256_set1_epi8(0xf);
@@ -474,7 +487,7 @@ struct dec_q5_K {
                 get_scale_min_k4(2*j + half, b->scales, sc, m);
                 o.q[2*j + half] = _mm256_or_si256(lo, hb);
                 o.s[2*j + half] = scale_pair(sc, sc);
-                o.m[2*j + half] = (int16_t) m;
+                o.m[4*j + 2*half] = o.m[4*j + 2*half + 1] = (int16_t) m;
             }
         }
     }
@@ -532,27 +545,267 @@ struct dec_iq4_xs {
     }
 };
 
+// q = lo + 4*h - 4 is decoded as the unsigned lo + 4*h, and the -4 goes into the mins (4*scale, with dmin = d)
+struct dec_q3_K {
+    using block = block_q3_K;
+    static constexpr size_t meta = 0;
+    static constexpr bool has_min = true;
+    static constexpr bool is_unsigned = true;
+    static float row_d(const char *) { return 1.0f; }
+    static void decode(const block * b, float, decoded_sb & o) {
+        const __m256i m3 = _mm256_set1_epi8(3);
+        const __m256i m1 = _mm256_set1_epi8(1);
+        o.d = o.dmin = GGML_CPU_FP16_TO_FP32(b->d);
+        uint32_t aux[4];
+        std::memcpy(aux, b->scales, 12);
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & 0x0f0f0f0f) | (((tmp >> 4) & 0x03030303) << 4);
+        aux[3] = ((aux[1] >> 4) & 0x0f0f0f0f) | (((tmp >> 6) & 0x03030303) << 4);
+        aux[0] = ( aux[0]       & 0x0f0f0f0f) | (((tmp >> 0) & 0x03030303) << 4);
+        aux[1] = ( aux[1]       & 0x0f0f0f0f) | (((tmp >> 2) & 0x03030303) << 4);
+        const int8_t * sc = (const int8_t *) aux;
+        const __m256i h = _mm256_loadu_si256((const __m256i *) b->hmask);
+        for (int j = 0; j < 2; ++j) {
+            const __m256i v = _mm256_loadu_si256((const __m256i *) (b->qs + 32*j));
+            for (int s = 0; s < 4; ++s) {
+                const int k = 4*j + s;
+                const __m256i lo = _mm256_and_si256(_mm256_srli_epi16(v, 2*s), m3);
+                const __m256i hb = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, k), m1), 2);
+                o.q[k] = _mm256_or_si256(lo, hb);
+                o.s[k] = scale_pair(sc[2*k+0] - 32, sc[2*k+1] - 32);
+                o.m[2*k+0] = (int16_t) (4*(sc[2*k+0] - 32));
+                o.m[2*k+1] = (int16_t) (4*(sc[2*k+1] - 32));
+            }
+        }
+    }
+};
+
+//
+// i-quants (upstream grid types). Grid values are positive, the signs are applied with _mm256_sign_epi8. The
+// fractional scales (0.5 + ls)/4 etc. are folded into odd integer scales and a smaller super-block scale.
+//
+
+// 32 sign bits (one per value of a 32-value chunk) -> +1/-1 bytes
+inline __m256i make_signs(uint32_t bits) {
+    const __m256i shuf = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0x0000000000000000);
+    const __m256i bit  = _mm256_set1_epi64x(0x8040201008040201ull);
+    const __m256i v    = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) bits), shuf), bit);
+    return _mm256_or_si256(_mm256_cmpeq_epi8(v, bit), _mm256_set1_epi8(1));
+}
+
+// four 7-bit sign indices (ksigns_iq2xs) -> +1/-1 bytes
+inline __m256i make_signs7(const uint64_t * S, uint32_t a) {
+    return _mm256_set_epi64x(S[(a >> 21) & 127], S[(a >> 14) & 127], S[(a >> 7) & 127], S[a & 127]);
+}
+
+struct dec_iq2_xxs {
+    using block = block_iq2_xxs;
+    static constexpr size_t meta = 0;
+    static constexpr bool has_min = false;
+    static float row_d(const char *) { return 1.0f; }
+    static void decode(const block * b, float, decoded_sb & o) {
+        const uint64_t * S = tables().ksigns64;
+        o.d = 0.125f*GGML_CPU_FP16_TO_FP32(b->d);
+        for (int ib = 0; ib < 8; ++ib) {
+            uint32_t aux[2];
+            std::memcpy(aux, b->qs + 4*ib, sizeof(aux));
+            const uint8_t * a8 = (const uint8_t *) aux;
+            const __m256i g = _mm256_set_epi64x(iq2xxs_grid[a8[3]], iq2xxs_grid[a8[2]], iq2xxs_grid[a8[1]], iq2xxs_grid[a8[0]]);
+            o.q[ib] = _mm256_sign_epi8(g, make_signs7(S, aux[1]));
+            const int ls = 2*(aux[1] >> 28) + 1;
+            o.s[ib] = scale_pair(ls, ls);
+        }
+    }
+};
+
+struct dec_iq2_xs {
+    using block = block_iq2_xs;
+    static constexpr size_t meta = 0;
+    static constexpr bool has_min = false;
+    static float row_d(const char *) { return 1.0f; }
+    static void decode(const block * b, float, decoded_sb & o) {
+        const uint64_t * S = tables().ksigns64;
+        o.d = 0.125f*GGML_CPU_FP16_TO_FP32(b->d);
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t * q = b->qs + 4*ib;
+            const __m256i g = _mm256_set_epi64x(iq2xs_grid[q[3] & 511], iq2xs_grid[q[2] & 511], iq2xs_grid[q[1] & 511], iq2xs_grid[q[0] & 511]);
+            const __m256i s = _mm256_set_epi64x(S[q[3] >> 9], S[q[2] >> 9], S[q[1] >> 9], S[q[0] >> 9]);
+            o.q[ib] = _mm256_sign_epi8(g, s);
+            o.s[ib] = scale_pair(2*(b->scales[ib] & 0xf) + 1, 2*(b->scales[ib] >> 4) + 1);
+        }
+    }
+};
+
+struct dec_iq2_s {
+    using block = block_iq2_s;
+    static constexpr size_t meta = 0;
+    static constexpr bool has_min = false;
+    static float row_d(const char *) { return 1.0f; }
+    static void decode(const block * b, float, decoded_sb & o) {
+        o.d = 0.125f*GGML_CPU_FP16_TO_FP32(b->d);
+        const uint8_t * signs = b->qs + QK_K/8;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * q = b->qs + 4*ib;
+            const int h = b->qh[ib];
+            const __m256i g = _mm256_set_epi64x(iq2s_grid[q[3] | ((h << 2) & 0x300)], iq2s_grid[q[2] | ((h << 4) & 0x300)],
+                                                iq2s_grid[q[1] | ((h << 6) & 0x300)], iq2s_grid[q[0] | ((h << 8) & 0x300)]);
+            uint32_t sb;
+            std::memcpy(&sb, signs + 4*ib, sizeof(sb));
+            o.q[ib] = _mm256_sign_epi8(g, make_signs(sb));
+            o.s[ib] = scale_pair(2*(b->scales[ib] & 0xf) + 1, 2*(b->scales[ib] >> 4) + 1);
+        }
+    }
+};
+
+struct dec_iq3_xxs {
+    using block = block_iq3_xxs;
+    static constexpr size_t meta = 0;
+    static constexpr bool has_min = false;
+    static float row_d(const char *) { return 1.0f; }
+    static void decode(const block * b, float, decoded_sb & o) {
+        const uint64_t * S = tables().ksigns64;
+        o.d = 0.25f*GGML_CPU_FP16_TO_FP32(b->d);
+        const uint8_t * ss = b->qs + QK_K/4;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * q = b->qs + 8*ib;
+            const __m256i g = _mm256_set_epi32(iq3xxs_grid[q[7]], iq3xxs_grid[q[6]], iq3xxs_grid[q[5]], iq3xxs_grid[q[4]],
+                                               iq3xxs_grid[q[3]], iq3xxs_grid[q[2]], iq3xxs_grid[q[1]], iq3xxs_grid[q[0]]);
+            uint32_t aux;
+            std::memcpy(&aux, ss + 4*ib, sizeof(aux));
+            o.q[ib] = _mm256_sign_epi8(g, make_signs7(S, aux));
+            const int ls = 2*(aux >> 28) + 1;
+            o.s[ib] = scale_pair(ls, ls);
+        }
+    }
+};
+
+struct dec_iq3_s {
+    using block = block_iq3_s;
+    static constexpr size_t meta = 0;
+    static constexpr bool has_min = false;
+    static float row_d(const char *) { return 1.0f; }
+    static void decode(const block * b, float, decoded_sb & o) {
+        o.d = GGML_CPU_FP16_TO_FP32(b->d);
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * q = b->qs + 8*ib;
+            const int h = b->qh[ib];
+            const __m256i g = _mm256_set_epi32(
+                iq3s_grid[q[7] | ((h << 1) & 256)], iq3s_grid[q[6] | ((h << 2) & 256)],
+                iq3s_grid[q[5] | ((h << 3) & 256)], iq3s_grid[q[4] | ((h << 4) & 256)],
+                iq3s_grid[q[3] | ((h << 5) & 256)], iq3s_grid[q[2] | ((h << 6) & 256)],
+                iq3s_grid[q[1] | ((h << 7) & 256)], iq3s_grid[q[0] | ((h << 8) & 256)]);
+            uint32_t sb;
+            std::memcpy(&sb, b->signs + 4*ib, sizeof(sb));
+            o.q[ib] = _mm256_sign_epi8(g, make_signs(sb));
+            const int ls = 2*((b->scales[ib/2] >> 4*(ib%2)) & 0xf) + 1;
+            o.s[ib] = scale_pair(ls, ls);
+        }
+    }
+};
+
+// IQ1_S / IQ1_M: x = dl*(g + delta) with g in {-1,0,1} and delta = +-1/8, decoded as 8*g +- 1 with d/8
+inline __m256i iq1_values(__m256i g, __m256i delta) {
+    return _mm256_add_epi8(_mm256_sign_epi8(_mm256_set1_epi8(8), g), delta);
+}
+
+struct dec_iq1_s {
+    using block = block_iq1_s;
+    static constexpr size_t meta = 0;
+    static constexpr bool has_min = false;
+    static float row_d(const char *) { return 1.0f; }
+    static void decode(const block * b, float, decoded_sb & o) {
+        o.d = 0.125f*GGML_CPU_FP16_TO_FP32(b->d);
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * q = b->qs + 4*ib;
+            const int h = b->qh[ib];
+            const __m256i g = _mm256_set_epi64x(iq1s_grid[q[3] | ((h >> 1) & 0x700)], iq1s_grid[q[2] | ((h << 2) & 0x700)],
+                                                iq1s_grid[q[1] | ((h << 5) & 0x700)], iq1s_grid[q[0] | ((h << 8) & 0x700)]);
+            o.q[ib] = iq1_values(g, _mm256_set1_epi8(h & 0x8000 ? -1 : 1));
+            const int ls = 2*((h >> 12) & 7) + 1;
+            o.s[ib] = scale_pair(ls, ls);
+        }
+    }
+};
+
+struct dec_iq1_m {
+    using block = block_iq1_m;
+    static constexpr size_t meta = 0;
+    static constexpr bool has_min = false;
+    static float row_d(const char *) { return 1.0f; }
+    static void decode(const block * b, float, decoded_sb & o) {
+        uint16_t sc[4];
+        std::memcpy(sc, b->scales, sizeof(sc));
+        const uint16_t d16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+        o.d = 0.125f*GGML_CPU_FP16_TO_FP32((ggml_half) d16);
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint8_t * q = b->qs + 4*ib;
+            const int h0 = b->qh[2*ib+0];
+            const int h1 = b->qh[2*ib+1];
+            const __m256i g = _mm256_set_epi64x(iq1s_grid[q[3] | ((h1 << 4) & 0x700)], iq1s_grid[q[2] | ((h1 << 8) & 0x700)],
+                                                iq1s_grid[q[1] | ((h0 << 4) & 0x700)], iq1s_grid[q[0] | ((h0 << 8) & 0x700)]);
+            const int64_t p = 0x0101010101010101ll;
+            const __m256i delta = _mm256_set_epi64x(h1 & 0x80 ? -1 : p, h1 & 0x08 ? -1 : p, h0 & 0x80 ? -1 : p, h0 & 0x08 ? -1 : p);
+            o.q[ib] = iq1_values(g, delta);
+            const int s = sc[ib/2] >> 6*(ib%2);
+            o.s[ib] = scale_pair(2*(s & 7) + 1, 2*((s >> 3) & 7) + 1);
+        }
+    }
+};
+
 //
 // dot of one decoded super-block with one Q8_K block: sum_k scale_k * <q_k, y_k> (exact int32)
 //
 
-inline __m256i sb_dot(const decoded_sb & x, const int8_t * yq) {
-    __m256i acc = _mm256_setzero_si256();
-    for (int k = 0; k < 8; ++k) {
-        const __m256i y  = _mm256_loadu_si256((const __m256i *) (yq + 32*k));
-        const __m256i ax = _mm256_sign_epi8(x.q[k], x.q[k]);
-        const __m256i sy = _mm256_sign_epi8(y, x.q[k]);
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), x.s[k]));
+// decoders with q in [0, 127] set is_unsigned: their q goes into maddubs as is, without the sign trick
+template <typename D, typename = void> struct dec_unsigned : std::false_type {};
+template <typename D> struct dec_unsigned<D, std::void_t<decltype(D::is_unsigned)>> : std::bool_constant<D::is_unsigned> {};
+
+// dot of one decoded super-block with NY Q8_K columns; each x chunk is loaded once and used for all NY columns
+template <bool is_unsigned, int NY>
+inline void sb_dot(const decoded_sb & x, const block_q8_K * const * yb, __m256i * acc) {
+    for (int j = 0; j < NY; ++j) {
+        acc[j] = _mm256_setzero_si256();
     }
-    return acc;
+    for (int k = 0; k < 8; ++k) {
+        const __m256i q = x.q[k];
+        const __m256i s = x.s[k];
+        if constexpr (is_unsigned) {
+            for (int j = 0; j < NY; ++j) {
+                const __m256i y = _mm256_loadu_si256((const __m256i *) (yb[j]->qs + 32*k));
+                acc[j] = _mm256_add_epi32(acc[j], _mm256_madd_epi16(_mm256_maddubs_epi16(q, y), s));
+            }
+        } else {
+            const __m256i a = x.a[k];
+            for (int j = 0; j < NY; ++j) {
+                const __m256i y = _mm256_loadu_si256((const __m256i *) (yb[j]->qs + 32*k));
+                acc[j] = _mm256_add_epi32(acc[j], _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_sign_epi8(y, q)), s));
+            }
+        }
+    }
 }
 
 inline int sb_min_dot(const decoded_sb & x, const int16_t * bsums) {
-    int s = 0;
-    for (int g = 0; g < 8; ++g) {
-        s += x.m[g] * (bsums[2*g] + bsums[2*g+1]);
+    const __m256i p = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *) x.m), _mm256_loadu_si256((const __m256i *) bsums));
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
+    return _mm_cvtsi128_si32(s);
+}
+
+template <typename Dec, int NY>
+inline void cols(const decoded_sb & sb, const void * const * y, int ib, __m256 * accf, float * accm) {
+    const block_q8_K * yb[NY];
+    for (int j = 0; j < NY; ++j) {
+        yb[j] = (const block_q8_K *) y[j] + ib;
     }
-    return s;
+    __m256i sumi[NY];
+    sb_dot<dec_unsigned<Dec>::value, NY>(sb, yb, sumi);
+    for (int j = 0; j < NY; ++j) {
+        accf[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi[j]), _mm256_set1_ps(sb.d*yb[j]->d), accf[j]);
+        if constexpr (Dec::has_min) {
+            accm[j] += sb.dmin*yb[j]->d*(float) sb_min_dot(sb, yb[j]->bsums);
+        }
+    }
 }
 
 // x: first row of the tile (rows of bx bytes), y[c]: Q8_K activations of column c, dst[c][r]: output
@@ -573,13 +826,20 @@ void mul_mat_tile(int n, const char * x, size_t bx, int nrows, int ncols, const 
         }
         for (int ib = 0; ib < nb; ++ib) {
             Dec::decode(xb + ib, rd, sb);
-            for (int c = 0; c < ncols; ++c) {
-                const block_q8_K * yb = (const block_q8_K *) y[c] + ib;
-                const __m256i sumi = sb_dot(sb, yb->qs);
-                accf[c] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sumi), _mm256_set1_ps(sb.d*yb->d), accf[c]);
-                if constexpr (Dec::has_min) {
-                    accm[c] += sb.dmin*yb->d*(float) sb_min_dot(sb, yb->bsums);
+            if constexpr (!dec_unsigned<Dec>::value) {
+                for (int k = 0; k < 8; ++k) {
+                    sb.a[k] = _mm256_sign_epi8(sb.q[k], sb.q[k]);
                 }
+            }
+            int c = 0;
+            for (; c + 4 <= ncols; c += 4) {
+                cols<Dec, 4>(sb, y + c, ib, accf + c, accm + c);
+            }
+            switch (ncols - c) {
+                case 3: cols<Dec, 3>(sb, y + c, ib, accf + c, accm + c); break;
+                case 2: cols<Dec, 2>(sb, y + c, ib, accf + c, accm + c); break;
+                case 1: cols<Dec, 1>(sb, y + c, ib, accf + c, accm + c); break;
+                default: break;
             }
         }
         for (int c = 0; c < ncols; ++c) {
@@ -654,6 +914,14 @@ tile_entry get_tile(enum ggml_type type) {
         case GGML_TYPE_Q5_K:    return { mul_mat_tile<dec_q5_K>,      IQK_MIN_COLS_Q5_K };
         case GGML_TYPE_Q6_K:    return { mul_mat_tile<dec_q6_K>,      IQK_MIN_COLS_Q6_K };
         case GGML_TYPE_IQ4_XS:  return { mul_mat_tile<dec_iq4_xs>,    IQK_MIN_COLS_IQ4_XS };
+        case GGML_TYPE_Q3_K:    return { mul_mat_tile<dec_q3_K>,      IQK_MIN_COLS_Q3_K };
+        case GGML_TYPE_IQ2_XXS: return { mul_mat_tile<dec_iq2_xxs>,   IQK_MIN_COLS_IQ2_XXS };
+        case GGML_TYPE_IQ2_XS:  return { mul_mat_tile<dec_iq2_xs>,    IQK_MIN_COLS_IQ2_XS };
+        case GGML_TYPE_IQ2_S:   return { mul_mat_tile<dec_iq2_s>,     IQK_MIN_COLS_IQ2_S };
+        case GGML_TYPE_IQ3_XXS: return { mul_mat_tile<dec_iq3_xxs>,   IQK_MIN_COLS_IQ3_XXS };
+        case GGML_TYPE_IQ3_S:   return { mul_mat_tile<dec_iq3_s>,     IQK_MIN_COLS_IQ3_S };
+        case GGML_TYPE_IQ1_S:   return { mul_mat_tile<dec_iq1_s>,     IQK_MIN_COLS_IQ1_S };
+        case GGML_TYPE_IQ1_M:   return { mul_mat_tile<dec_iq1_m>,     IQK_MIN_COLS_IQ1_M };
         default:                return { nullptr, 0 };
     }
 }
