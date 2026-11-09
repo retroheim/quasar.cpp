@@ -50,6 +50,7 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_FUSE_CHAIN`      | unset    | `0` disables the elementwise chain fusion (SILU/GELU/ADD/MUL/SCALE/CLAMP runs into one kernel, `ggml_cuda_fuse_elem_chain`) |
 | `GGML_CUDA_Q8CACHE`         | unset    | `0` disables the per-graph shared-quantize cache in mmvq (gate and up projections reuse one q8_1 copy of the activation) |
 | `GGML_CUDA_MMQ_REQUANT`     | unset (off) | `1` enables the MMQ requant loaders (ik_llama.cpp PR 2574) for Q3_K, IQ2_XS, IQ2_S, IQ2_K, IQ3_K, IQ4_K, IQ5_K: pairs of 16-value blocks become one int8 block of 32 for the q8_0 MMA vec_dot, at tile widths J >= 24..64 per type. NVIDIA Turing+ only; not yet measured here, see `docs/quasar/MMQ-REQUANT.md` |
+| `GGML_CUDA_IQK_FUSION`      | unset (on) | `0` disables the fused gate/up/GLU (one launch instead of two matmuls + a GLU) for the ik_llama.cpp quant types: the iqk mat-vec for 1-8 columns on every CUDA/HIP build, the MMQ kernel on NVIDIA Turing+ (`GGML_CUDA_IQK_MMQ=0` also turns the latter off). Other fusions are untouched; `GGML_CUDA_DISABLE_FUSION=1` turns off all of them. See `docs/quasar/IK-TRIAGE.md` B6 |
 | `LLAMA_ATTN_ROT_K/V_OVERRIDE` | off   | Optional upstream attention rotation (TurboQuant manages its own rotation) |
 
 ### Test gates (all must pass before touching quant/backend code)
