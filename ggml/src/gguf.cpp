@@ -725,6 +725,12 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         }
     }
 
+    // ik_llama.cpp Agention trellis GGUFs (TQ2_T/TQK6/TQK7/TQP5-7) store their types under ids
+    // 144-149, which are IQ4_KS/IQ2_KS/IQ4_KSS/Q8_K16/Q8_K32/Q8_KR8 here; ik_llama.cpp remaps them
+    // when this key is present. We have no trellis decoders, so refuse such tensors instead of
+    // silently decoding them as the wrong type.
+    const bool agention_trellis = gguf_find_key(ctx, "agention.trellis.state_bits") != -1;
+
     // read the tensor info
     std::unordered_set<std::string> seen_tensor_names;
 
@@ -816,6 +822,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             int32_t type_id = -1;
             ok = ok && gr.read(type_id);
             if (!ok) {
+                break;
+            }
+            if (agention_trellis && type_id >= 144 && type_id <= 149) {
+                GGML_LOG_ERROR("%s: tensor '%s' has ggml type %d, which this file (agention.trellis.state_bits set) uses for an "
+                    "ik_llama.cpp trellis type (TQ2_T/TQK6/TQK7/TQP5-7) that is not supported by this build\n",
+                    __func__, info.t.name, type_id);
+                ok = false;
                 break;
             }
             type_id = gguf_remap_type(quant_dialect, type_id);

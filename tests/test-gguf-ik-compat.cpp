@@ -27,7 +27,7 @@ static std::string tmp_dir() {
 }
 
 // write a one-tensor GGUF, then patch the stored tensor type id to `type_id`
-static bool write_gguf_with_type(const std::string & path, int32_t type_id) {
+static bool write_gguf_with_type(const std::string & path, int32_t type_id, bool agention_trellis = false) {
     ggml_init_params ip = { 1024*1024, nullptr, false };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
@@ -36,6 +36,9 @@ static bool write_gguf_with_type(const std::string & path, int32_t type_id) {
 
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "llama");
+    if (agention_trellis) {
+        gguf_set_val_u32(g, "agention.trellis.state_bits", 15);
+    }
     gguf_add_tensor(g, t);
     const bool ok = gguf_write_to_file(g, path.c_str(), false);
     gguf_free(g);
@@ -95,6 +98,28 @@ static void test_unknown_type_guard() {
             gguf_free(g);
         }
         std::filesystem::remove(path);
+    }
+}
+
+// ik_llama.cpp Agention trellis files store TQ2_T/TQK6/TQK7/TQP5-7 under ids 144-149 (= IQ4_KS/IQ2_KS/IQ4_KSS/... here);
+// with agention.trellis.state_bits present they must be refused, without it 144 is our IQ4_KS and must load
+static void test_agention_trellis_guard() {
+    for (int32_t type_id : { 144, 145, 146 }) {
+        for (bool trellis : { true, false }) {
+            const std::string path = tmp_dir() + "/test-gguf-ik-compat-trellis-" + std::to_string(type_id) + (trellis ? "-t" : "-n") + ".gguf";
+            CHECK(write_gguf_with_type(path, type_id, trellis), "could not write test gguf for type %d", type_id);
+            gguf_init_params gp = { true, nullptr };
+            gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+            if (trellis) {
+                CHECK(g == nullptr, "agention trellis gguf with type %d was accepted", type_id);
+            } else {
+                CHECK(g != nullptr, "plain gguf with ik type %d was rejected", type_id);
+            }
+            if (g) {
+                gguf_free(g);
+            }
+            std::filesystem::remove(path);
+        }
     }
 }
 
@@ -239,6 +264,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     test_unknown_type_guard();
+    test_agention_trellis_guard();
     if (!models_dir.empty()) {
         test_deepseek41_ik_keys(models_dir);
     }
