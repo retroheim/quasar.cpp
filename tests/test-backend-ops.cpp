@@ -14079,6 +14079,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // CUDA MMQ requant loaders (GGML_CUDA_MMQ_REQUANT=1): J below and above the per-type thresholds (24..64)
+    for (ggml_type type_a : {GGML_TYPE_Q3_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        for (int n : {16, 40, 64, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, n, 1024, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  96, 64,  512, {2, 1}, {1, 1}));
+        for (int n : {16, 128, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, false, 128, n, 512));
+        }
+    }
+    for (ggml_type type_a : {GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, 40, 1024, {1, 1}, {1, 1}));
+    }
+
     // Test IQP panel path for all grid IQ types
     for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS}) {
