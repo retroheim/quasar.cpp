@@ -15484,6 +15484,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_Q8_0,   GGML_GLU_OP_SWIGLU_CLAMP, 150,  6912, 256, false, 1, 1, false, false, true, false, { 2, 3 }));
     test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU,       150, 40960, 512, false, 1, 1, false, false, true, false, { 1, 1 }));
 
+    // ik_llama.cpp types: fused gate/up + GLU on the iqk mat-vec (dense 1-8 tokens, MUL_MAT_ID one token per slot,
+    // any backend) and on the MMQ path (NVIDIA Turing+ only, same tile-efficiency condition as above).
+    {
+        const ggml_type iqk_types[] = {
+            GGML_TYPE_Q6_0,   GGML_TYPE_IQ2_K,  GGML_TYPE_IQ3_K,  GGML_TYPE_IQ4_K,   GGML_TYPE_IQ5_K,  GGML_TYPE_IQ6_K,
+            GGML_TYPE_IQ4_KS, GGML_TYPE_IQ2_KS, GGML_TYPE_IQ4_KSS, GGML_TYPE_IQ5_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ2_KL,
+        };
+        const ggml_glu_op iqk_glu_ops[] = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP };
+        int it = 0;
+        for (ggml_type type : iqk_types) {
+            const ggml_glu_op glu_op = iqk_glu_ops[it++ % 4];
+            for (int64_t m_batch : {1, 3, 8}) {
+                test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, m_batch, 64, 512,
+                    false, 1, 1, false, false, true, false, { 1, 1 }));
+            }
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 1, 64, 512, false, 1, 1, false, false, true, false, { 2, 3 }));
+            for (bool b : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 3, 64, 512, true, 8, 4, b, false, true));
+            }
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
+    }
+
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
         for (bool with_norm : {false, true}) {
             for (bool bias_probs : {false, true}) {
