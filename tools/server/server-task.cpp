@@ -9,6 +9,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+#include "server-quasar-cache.h"
 
 #include <sstream>
 
@@ -1760,6 +1761,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         checkpoints_size += ckpt.size();
     }
 
+    // quasar: drop checkpoints of an over-limit state instead of skipping the state (ik_llama.cpp #2641)
+    std::vector<bool> ckpt_drop;
+    if (limit_size > 0 && state_size_tgt + state_size_dft + checkpoints_size > limit_size) {
+        checkpoints_size -= server_prompt_checkpoints_pick_drop(prompt.checkpoints, state_size_tgt + state_size_dft + checkpoints_size - limit_size, false, ckpt_drop);
+    }
+
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
     // skip over-limit entries to avoid disturbing the cache
@@ -1783,6 +1790,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     if (limit_size > 0) {
+        // quasar: trim checkpoints of cached prompts before evicting whole prompts (ik_llama.cpp #2641)
+        server_prompt_cache_trim_checkpoints(*this, state_size_new);
+
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
@@ -1814,7 +1824,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
+            /*.checkpoints =*/ server_prompt_checkpoints_copy_kept(prompt.checkpoints, ckpt_drop), // quasar
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
@@ -1904,6 +1914,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
+        // quasar: trim checkpoints of cached prompts before evicting whole prompts (ik_llama.cpp #2641)
+        server_prompt_cache_trim_checkpoints(*this, 0);
+
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 

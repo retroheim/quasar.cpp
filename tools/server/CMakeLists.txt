@@ -25,6 +25,8 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    server-quasar-cache.cpp
+    server-quasar-cache.h
 )
 
 if (BUILD_SHARED_LIBS)
