@@ -458,10 +458,12 @@ extern "C" {
         GGML_TYPE_IQ4_KSS = 146, // 4.0 bpw, row scale (f32)
         // 147-151: ik_llama.cpp runtime-only activation types, not implemented
         GGML_TYPE_IQ5_KS  = 152, // 5.25 bpw, row scale (f32)
-        // 153-155: ik_llama.cpp IQ2_KT/IQ3_KT/IQ4_KT, not implemented
+        GGML_TYPE_IQ2_KT  = 153, // trellis 2-bit, 2.125 bpw, row scale (f32)
+        GGML_TYPE_IQ3_KT  = 154, // trellis 3-bit, 3.125 bpw, row scale (f32)
+        GGML_TYPE_IQ4_KT  = 155, // trellis 4-bit, 4.0 bpw, row scale (f32)
         GGML_TYPE_IQ3_KS  = 156, // 3.1875 bpw, row scale (f16)
         GGML_TYPE_IQ2_KL  = 157, // 2.6875 bpw, row scale (f16)
-        // 158: ik_llama.cpp IQ1_KT, not implemented
+        GGML_TYPE_IQ1_KT  = 158, // trellis 1-bit, 1.75 bpw, row scale (f32)
         GGML_TYPE_COUNT   = 159,
     };
 

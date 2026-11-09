@@ -24,6 +24,10 @@ void quantize_row_iq4_kss(const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
 void quantize_row_iq5_ks(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void quantize_row_iq3_ks(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void quantize_row_iq2_kl(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
+void quantize_row_iq1_kt(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
+void quantize_row_iq2_kt(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
+void quantize_row_iq3_kt(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
+void quantize_row_iq4_kt(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 
 void ggml_vec_dot_q6_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq2_k_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
@@ -37,6 +41,10 @@ void ggml_vec_dot_iq4_kss_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
 void ggml_vec_dot_iq5_ks_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq3_ks_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq2_kl_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+void ggml_vec_dot_iq1_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+void ggml_vec_dot_iq2_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+void ggml_vec_dot_iq3_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+void ggml_vec_dot_iq4_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
 // AVX2 kernels ported from ik_llama.cpp (iqk-quants-avx2.cpp). The CPU backend variants are compiled per ISA and
 // selected at runtime, so the AVX2+FMA build is only loaded on CPUs that have both; other builds use the scalar paths.
@@ -122,6 +130,10 @@ bool iqk_vec_dot_iq4_kss_q8_K_avx2(int n, float * s, const void * vx, const void
 bool iqk_vec_dot_iq5_ks_q8_K_avx2(int n, float * s, const void * vx, const void * vy);
 bool iqk_vec_dot_iq3_ks_q8_K_avx2(int n, float * s, const void * vx, const void * vy);
 bool iqk_vec_dot_iq2_kl_q8_K_avx2(int n, float * s, const void * vx, const void * vy);
+bool iqk_vec_dot_iq1_kt_q8_K_avx2(int n, float * s, const void * vx, const void * vy);
+bool iqk_vec_dot_iq2_kt_q8_K_avx2(int n, float * s, const void * vx, const void * vy);
+bool iqk_vec_dot_iq3_kt_q8_K_avx2(int n, float * s, const void * vx, const void * vy);
+bool iqk_vec_dot_iq4_kt_q8_K_avx2(int n, float * s, const void * vx, const void * vy);
 
 bool iqk_mul_mat_moe(enum ggml_type type, int n, size_t nb1, int ir0, int ir1,
         const void * const * as, int n_expert,
