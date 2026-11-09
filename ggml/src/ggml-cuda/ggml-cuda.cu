@@ -3051,6 +3051,17 @@ static bool ggml_cuda_iqk_fusion_enabled() {
     return enabled;
 }
 
+// GGML_CUDA_IQK_MMQ_FUSION=1 opts in to the fused up/gate MMQ kernels of the ik_llama.cpp quant types. Default off: those
+// kernels have compiled for sm_86 but never run on a GPU (docs/quasar/IK-FUSED-UPGATE.md); the mat-vec fusion is not
+// affected by this knob. Flip the default once the run-book on the A4000 passes.
+static bool ggml_cuda_iqk_mmq_fusion_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_IQK_MMQ_FUSION");
+        return s != nullptr && atoi(s) != 0;
+    }();
+    return enabled;
+}
+
 // Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
@@ -3061,7 +3072,8 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     }
 
     // ik_llama.cpp types: no MMQ (fused or not) when it is switched off, see ggml_cuda_mul_mat
-    if (ggml_cuda_is_iqk_type(x_up->type) && (!ggml_cuda_iqk_mmq_enabled() || !ggml_cuda_iqk_fusion_enabled())) {
+    if (ggml_cuda_is_iqk_type(x_up->type) &&
+        (!ggml_cuda_iqk_mmq_enabled() || !ggml_cuda_iqk_fusion_enabled() || !ggml_cuda_iqk_mmq_fusion_enabled())) {
         return false;
     }
 

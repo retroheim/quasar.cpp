@@ -31,7 +31,9 @@ Deliberate exclusions plus missing loader plumbing, not a missing template insta
    up/gate mat-vec). It is taken exactly where the unfused up and gate would both have used the iqk mat-vec.
 3. `ggml_cuda_should_fuse_mul_mat` is split into a type-agnostic shape check (`..._any_type`) and a wrapper that still
    rejects the iqk types for the generic mat-vec / bias / scale fusions.
-4. Knob `GGML_CUDA_IQK_FUSION=0` turns off only the iqk fused paths (A/B). `GGML_CUDA_IQK_MMQ=0` also turns off the fused
+4. Knob `GGML_CUDA_IQK_FUSION=0` turns off only the iqk fused paths (A/B). `GGML_CUDA_IQK_MMQ_FUSION=1` opts in to the fused
+   MMQ kernels, which are OFF by default because they have never executed on a GPU; the run-book exports it. The mat-vec
+   fusion (verified on ROCm) stays on by default. `GGML_CUDA_IQK_MMQ=0` also turns off the fused
    MMQ. `GGML_CUDA_DISABLE_FUSION=1` turns off every fusion.
 5. The fused MMQ branch now bumps the `mul_mat_glu` fusion counter like the mat-vec branches do. Without it the
    `required_fusion()` guard in test-backend-ops reported "did not fire" for every MMQ-sized fused case, existing ones
@@ -82,6 +84,8 @@ Keep every run short.
 cmake -B build-cuda -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cuda -j 8 --target test-backend-ops llama-bench llama-perplexity llama-quantize
 export CUDA_VISIBLE_DEVICES=0
+# the fused MMQ kernels are opt-in until this run-book passes (the mat-vec fusion is on by default)
+export GGML_CUDA_IQK_MMQ_FUSION=1
 T='type=(q6_0|iq[2-6]_k|iq[2-5]_ks|iq4_kss|iq2_kl),'
 ```
 
