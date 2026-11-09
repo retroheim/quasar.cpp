@@ -4,7 +4,7 @@
 // - mat-vec (MUL_MAT and MUL_MAT_ID with up to MMVQ_MAX_BATCH_SIZE columns) against q8_1 activations
 // - dequantization to f16/bf16/f32, used by the cuBLAS path for larger batches
 // - GET_ROWS
-// There is no MMQ path for these types yet.
+// MMQ (NVIDIA only) lives in iqk-mmq.cuh.
 
 #pragma once
 
@@ -56,14 +56,21 @@ struct ggml_cuda_iqk_mmvq_args {
     int64_t         y_row_bytes;
     int64_t         dst_s1;          // elements between expert slots
     int64_t         dst_s2;          // elements between tokens
+    // fused gate/up/GLU (vx is the up weight): dst = glu(gate, up); vx_gate == nullptr = plain mat-vec
+    const void    * vx_gate;         // gate weight, same layout as vx
+    const int64_t * gate_table;      // MUL_MAT_ID per-expert pointer table of the gate weight, or nullptr
+    ggml_glu_op     glu_op;
+    float           glu_limit;
 };
 
 void ggml_cuda_iqk_mul_mat_vec_q_type(ggml_type type, const ggml_cuda_iqk_mmvq_args & args, cudaStream_t stream);
 
 // MUL_MAT (ids == nullptr) or MUL_MAT_ID with src0 of an ik_llama.cpp type; src1 f32 with at most
-// MMVQ_MAX_BATCH_SIZE columns (MUL_MAT) or one token per expert column (MUL_MAT_ID)
+// MMVQ_MAX_BATCH_SIZE columns (MUL_MAT) or one token per expert column (MUL_MAT_ID).
+// fusion: src0 is the up weight, fusion->gate the gate weight and dst the GLU output (fusion->glu_op/glu_limit);
+// no bias or scale fusion.
 void ggml_cuda_iqk_mul_mat_vec_q(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                                 const ggml_tensor * ids, ggml_tensor * dst);
+                                 const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
 // contiguous dequantization of k elements; nullptr for the row-scaled types, which need the row length
 to_fp16_cuda_t ggml_cuda_iqk_get_to_fp16(ggml_type type);

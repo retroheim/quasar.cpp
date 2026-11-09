@@ -2685,7 +2685,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
-static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+// Graph-shape checks shared by every fused gate/up/GLU path, for any weight type. The ik_llama.cpp types fuse only in
+// their own mat-vec (ggml_cuda_should_fuse_iqk_mul_mat_vec_q) and in the MMQ kernel (ggml_cuda_should_fuse_mul_mat_q);
+// the generic mat-vec / bias / scale fusions go through ggml_cuda_should_fuse_mul_mat, which rejects them.
+static bool ggml_cuda_should_fuse_mul_mat_any_type(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,
                                           const ggml_tensor * ffn_up_bias = nullptr,
@@ -2695,10 +2698,6 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
     const bool has_scale = ffn_up_scale != nullptr || ffn_gate_scale != nullptr;
 
-    // the ik_llama.cpp types have their own unfused mat-vec path
-    if (ggml_cuda_is_iqk_type(ffn_up->src[0]->type) || ggml_cuda_is_iqk_type(ffn_gate->src[0]->type)) {
-        return false;
-    }
     // per-expert pointer tables fuse only when both projections read through one (MMVQ/MMVF read both on device)
     if ((ggml_mul_mat_id_get_expert_table(ffn_up) != nullptr) != (ggml_mul_mat_id_get_expert_table(ffn_gate) != nullptr)) {
         return false;
@@ -2793,6 +2792,20 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     }
 
     return true;
+}
+
+static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
+                                          const ggml_tensor * ffn_gate,
+                                          const ggml_tensor * glu,
+                                          const ggml_tensor * ffn_up_bias = nullptr,
+                                          const ggml_tensor * ffn_gate_bias = nullptr,
+                                          const ggml_tensor * ffn_up_scale = nullptr,
+                                          const ggml_tensor * ffn_gate_scale = nullptr) {
+    // the ik_llama.cpp types have their own unfused mat-vec path; their MMQ fusion is checked by ggml_cuda_should_fuse_mul_mat_q
+    if (ggml_cuda_is_iqk_type(ffn_up->src[0]->type) || ggml_cuda_is_iqk_type(ffn_gate->src[0]->type)) {
+        return false;
+    }
+    return ggml_cuda_should_fuse_mul_mat_any_type(ffn_up, ffn_gate, glu, ffn_up_bias, ffn_gate_bias, ffn_up_scale, ffn_gate_scale);
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
@@ -3019,6 +3032,36 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     return true;
 }
 
+// GGML_CUDA_IQK_MMQ=0 sends prefill on the ik_llama.cpp quant types back to dequantize + cuBLAS (A/B knob).
+static bool ggml_cuda_iqk_mmq_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_IQK_MMQ");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+// GGML_CUDA_IQK_FUSION=0 turns off the fused gate/up/GLU paths of the ik_llama.cpp quant types (mat-vec and MMQ) and
+// leaves every other fusion alone (A/B knob; GGML_CUDA_DISABLE_FUSION=1 turns off all of them).
+static bool ggml_cuda_iqk_fusion_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_IQK_FUSION");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+// GGML_CUDA_IQK_MMQ_FUSION=1 opts in to the fused up/gate MMQ kernels of the ik_llama.cpp quant types. Default off: those
+// kernels have compiled for sm_86 but never run on a GPU (docs/quasar/IK-FUSED-UPGATE.md); the mat-vec fusion is not
+// affected by this knob. Flip the default once the run-book on the A4000 passes.
+static bool ggml_cuda_iqk_mmq_fusion_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_IQK_MMQ_FUSION");
+        return s != nullptr && atoi(s) != 0;
+    }();
+    return enabled;
+}
+
 // Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
@@ -3028,12 +3071,19 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
+    // ik_llama.cpp types: no MMQ (fused or not) when it is switched off, see ggml_cuda_mul_mat
+    if (ggml_cuda_is_iqk_type(x_up->type) &&
+        (!ggml_cuda_iqk_mmq_enabled() || !ggml_cuda_iqk_fusion_enabled() || !ggml_cuda_iqk_mmq_fusion_enabled())) {
+        return false;
+    }
+
     // The fused kernel is only compiled for weights whose rows fill whole tiles (no fallback).
     if (ggml_cuda_mmq_needs_fallback(x_up->ne[1])) {
         return false;
     }
 
-    if (!ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+    // ggml_cuda_mmq_fusion_supported above already limits the weight types (ik_llama.cpp types included).
+    if (!ggml_cuda_should_fuse_mul_mat_any_type(up, gate, glu)) {
         return false;
     }
 
@@ -3047,9 +3097,6 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
-    if (ggml_cuda_is_iqk_type(up->src[0]->type) || ggml_cuda_is_iqk_type(gate->src[0]->type)) {
-        return false;
-    }
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
         return false;
@@ -3077,13 +3124,34 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, x_up->ne[1], y->ne[1], y->ne[2]*y->ne[3], device);
 }
 
-// GGML_CUDA_IQK_MMQ=0 sends prefill on the ik_llama.cpp quant types back to dequantize + cuBLAS (A/B knob).
-static bool ggml_cuda_iqk_mmq_enabled() {
-    static const bool enabled = [] {
-        const char * s = getenv("GGML_CUDA_IQK_MMQ");
-        return s == nullptr || atoi(s) != 0;
-    }();
-    return enabled;
+// Fused gate/up/GLU mat-vec for the ik_llama.cpp types (ik_llama.cpp's fused up/gate mat-vec, see
+// ggml_cuda_iqk_mul_mat_vec_q): taken exactly where the unfused up and gate would both use the iqk mat-vec,
+// i.e. same batch conditions as the iqk branches of ggml_cuda_mul_mat and ggml_cuda_mul_mat_id.
+static bool ggml_cuda_should_fuse_iqk_mul_mat_vec_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    const ggml_tensor * x = up->src[0];
+    const ggml_tensor * y = up->src[1];
+    if (!ggml_cuda_is_iqk_type(x->type) || !ggml_cuda_iqk_fusion_enabled() ||
+            y->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_cuda_should_fuse_mul_mat_any_type(up, gate, glu)) {
+        return false;
+    }
+    // the fused write-back applies SWIGLU_OAI with the default alpha and limit of ggml_cuda_op_swiglu_oai_single
+    if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI && (ggml_get_op_params_f32(glu, 2) != 1.702f || ggml_get_op_params_f32(glu, 3) != 7.0f)) {
+        return false;
+    }
+    // the kernel addresses rows by the row size (asserted in ggml_cuda_iqk_mul_mat_vec_q)
+    if (x->nb[1] != ggml_row_size(x->type, x->ne[0]) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    if (up->op == GGML_OP_MUL_MAT) {
+        return y->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+    }
+    GGML_ASSERT(up->op == GGML_OP_MUL_MAT_ID);
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return !(ggml_cuda_iqk_mmq_enabled() && up->ne[2] > MMVQ_MAX_BATCH_SIZE &&
+             ggml_cuda_should_use_mmq(x->type, cc, y->ne[2], /*n_experts=*/x->ne[2]));
 }
 
 // GGML_TQ_MMQ gates the native TQ MMQ prefill path. Read it once: getenv() is short-circuited
@@ -6038,7 +6106,10 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 
-        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
+        // ik_llama.cpp types: ggml_cuda_try_fuse picks the iqk mat-vec or the MMQ kernel (the generic mat-vec checks reject them)
+        const bool iqk = ggml_cuda_is_iqk_type(ffn_up->src[0]->type);
+        if (iqk ? (ggml_cuda_iqk_fusion_enabled() && ggml_cuda_should_fuse_mul_mat_any_type(ffn_up, ffn_gate, glu)) :
+                  ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
@@ -7881,6 +7952,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
+            if (ggml_cuda_should_fuse_iqk_mul_mat_vec_q(up, gate, glu)) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate       = gate->src[0];
+                fusion_data.x_table    = ggml_mul_mat_id_get_expert_table(up);
+                fusion_data.gate_table = ggml_mul_mat_id_get_expert_table(gate);
+                fusion_data.glu_op     = ggml_get_glu_op(glu);
+                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+
+                cuda_ctx->fusion_stats.mul_mat_glu++;
+                ggml_cuda_iqk_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
@@ -7889,6 +7975,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
 
+                cuda_ctx->fusion_stats.mul_mat_glu++;
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
