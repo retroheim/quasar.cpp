@@ -1820,6 +1820,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_rot_k            = params.kv_rot_k;
     cparams.kv_rot_v            = params.kv_rot_v;
     cparams.kv_rot_k_nrot       = params.kv_rot_k_nrot;
+    cparams.ser_min_experts     = params.ser_min_experts;
+    cparams.ser_thresh          = params.ser_thresh;
 
     // note: params (and therefore params.kv_mean_center_path) is kept alive by the caller for
     // at least as long as it takes to call llama_init_from_model() with the returned cparams

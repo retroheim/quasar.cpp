@@ -631,6 +631,8 @@ struct common_params {
     int32_t  kv_rot_k            = -1;
     int32_t  kv_rot_v            = -1;
     int32_t  kv_rot_k_nrot       = -1;
+    int32_t  ser_min_experts     = -1;       // smart expert reduction (-ser Kmin,t), -1 = off
+    float    ser_thresh          = 0.0f;
 
     // path to a K-cache mean-centering bias file (GGUF), or empty to disable.
     // only takes effect when cache_type_k == GGML_TYPE_Q4_0; see docs/kv-mean-center.md

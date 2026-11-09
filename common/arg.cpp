@@ -2878,6 +2878,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
+        {"-ser", "--smart-expert-reduction"}, "Kmin,t",
+        "smart expert reduction for MoE models (lossy): keep the Kmin top routed experts and each other selected expert "
+        "whose router score is >= t * the top score (ik_llama.cpp -ser; e.g. 4,0.2) (default: off)",
+        [](common_params & params, const std::string & value) {
+            const auto parts = string_split<std::string>(value, ',');
+            if (parts.size() != 2) {
+                throw std::invalid_argument("-ser expects Kmin,t");
+            }
+            const int   kmin   = std::stoi(parts[0]);
+            const float thresh = std::stof(parts[1]);
+            if (kmin < 0 || thresh < 0.0f) {
+                throw std::invalid_argument("-ser: Kmin and t must be >= 0");
+            }
+            params.ser_min_experts = thresh > 0.0f ? kmin : -1;
+            params.ser_thresh      = thresh;
+        }
+    ).set_env("LLAMA_ARG_SER"));
+    add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled). "
         "with --expert-ram-mib, this is the expert residency VRAM tier per device unless --expert-vram-mib is set",
