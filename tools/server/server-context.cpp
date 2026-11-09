@@ -9,6 +9,7 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-schema.h"
+#include "server-quasar-cache.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -1118,6 +1119,9 @@ private:
     // Necessary similarity of prompt for slot selection
     float slot_prompt_similarity = 0.0f;
 
+    // quasar: reasoning-aware prompt matching [TAG_QUASAR_REASONING_STRIP]
+    server_reasoning_strip reasoning_strip;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1621,10 +1625,21 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->reasoning_strip = &reasoning_strip; // quasar
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
+
+        // quasar: reasoning-aware prompt matching [TAG_QUASAR_REASONING_STRIP]
+        {
+            std::string err;
+            if (!reasoning_strip.init(vocab, params_base.reasoning_tokens, err)) {
+                SRV_WRN("--reasoning-tokens %s: %s - matching raw tokens\n", params_base.reasoning_tokens.c_str(), err.c_str());
+            } else if (reasoning_strip.enabled()) {
+                SRV_INF("excluding reasoning spans (tokens %d .. %d) when matching prompts to slots and the prompt cache\n", reasoning_strip.beg, reasoning_strip.end);
+            }
+        }
 
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
@@ -1832,6 +1847,7 @@ private:
         // find the slot that has at least n% prompt similarity
         if (slot_prompt_similarity != 0.0f) {
             float f_sim_best = 0;
+            float f_keep     = 0;
 
             for (server_slot & slot : slots) {
                 if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -1852,23 +1868,25 @@ private:
                     continue;
                 }
 
-                // fraction of the Longest Common Prefix length with respect to the input prompt length
-                const size_t lcp_len = tokens.get_common_prefix(task.tokens);
-                const float f_sim_cur = float(lcp_len) / task.tokens.size();
+                // quasar: LCP and lengths without reasoning spans when enabled [TAG_QUASAR_REASONING_STRIP]
+                const auto m = server_prompt_match_tokens(&reasoning_strip, tokens, task.tokens);
 
-                SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
+                // fraction of the Longest Common Prefix length with respect to the input prompt length
+                const size_t lcp_len = m.lcp;
+                const float f_sim_cur = float(lcp_len) / std::max<size_t>(1, m.n_b);
+
+                SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, m.n_b, slot_prompt_similarity);
 
                 // select the current slot if the criteria match
                 if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                     f_sim_best = f_sim_cur;
+                    f_keep     = float(lcp_len) / std::max<size_t>(1, m.n_a);
 
                     ret = &slot;
                 }
             }
 
             if (ret != nullptr) {
-                const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt.tokens.size();
-
                 if (task.id_slot == -1) {
                     SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
                             f_sim_best, slot_prompt_similarity, f_keep);

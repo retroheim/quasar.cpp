@@ -761,6 +761,7 @@ struct common_params {
     std::string media_path; // path to directory for loading media files
 
     float slot_prompt_similarity = 0.1f;
+    std::string reasoning_tokens = "none"; // quasar: reasoning span excluded from slot/prompt cache matching (none, auto, BEGIN,END)
 
     // batched-bench params
     bool is_pp_shared   = false;

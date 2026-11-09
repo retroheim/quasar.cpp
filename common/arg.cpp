@@ -4067,6 +4067,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.slot_prompt_similarity = std::stof(value);
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    // quasar: idea from ik_llama.cpp #1079
+    add_opt(common_arg(
+        {"--reasoning-tokens"}, "FORMAT",
+        string_format("exclude reasoning spans when matching a prompt against slots and the prompt cache: none, auto (<think>,</think>) or BEGIN,END single tokens (default: %s)", params.reasoning_tokens.c_str()),
+        [](common_params & params, const std::string & value) {
+            params.reasoning_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_TOKENS"));
     add_opt(common_arg(
         {"--lora-init-without-apply"},
         string_format("load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: %s)", params.lora_init_without_apply ? "enabled" : "disabled"),
