@@ -1,4 +1,4 @@
-// MMQ tile loaders for the ik_llama.cpp quant types (Q6_0, IQ2_K..IQ6_K, IQ*_KS, IQ4_KSS, IQ2_KL).
+// MMQ tile loaders for the ik_llama.cpp quant types (Q6_0, IQ2_K..IQ6_K, IQ*_KS, IQ4_KSS, IQ2_KL, IQ1_KT..IQ4_KT).
 //
 // Copyright (C) 2024 Iwan Kawrakow
 // MIT license
@@ -1178,5 +1178,153 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 
 }
+
+// ---- trellis types IQ1_KT..IQ4_KT (ik_llama.cpp mmq.cuh load_tiles_iq{2,3,4}_kt, mmq-instance-iq1_kt.cu)
+// Each thread decodes one group of 8 values (32 groups per super-block) into two ints of the Q8_0 tile; the
+// scale of each 32-block is the f32 row scale times the block scale.
+
+struct ggml_cuda_mmq_kt_iq1 {
+    using block = block_iq1_kt;
+    static __device__ __forceinline__ int2 group(const block * b, const int g) {
+        uint32_t val = b->ql[g] + ((b->qh[g%16] << (8 - 4*(g/16))) & 0xf00) + ((b->sh[g/4] << (8 - (g%4))) & 0x1000) + 4096;
+        int2 v;
+        v.x = kt_values4(val);
+        v.y = kt_values4(val);
+        return v;
+    }
+    static __device__ __forceinline__ float scale(const float d, const block * b, const int ib32) {
+        return d * iq4k_values[b->sh[ib32] & 0xf];
+    }
+};
+
+struct ggml_cuda_mmq_kt_iq2 {
+    using block = block_iq2_kt;
+    static __device__ __forceinline__ int2 group(const block * b, const int g) {
+        uint32_t val = ((const uint16_t *) b->ql)[g] + 4096;
+        int2 v;
+        v.x = kt_values4(val);
+        v.y = kt_values4(val);
+        return v;
+    }
+    static __device__ __forceinline__ float scale(const float d, const block * b, const int ib32) {
+        return d * 1.05f * iq4k_values[(b->scales[ib32%4] >> 4*(ib32/4)) & 0xf];
+    }
+};
+
+struct ggml_cuda_mmq_kt_iq3 {
+    using block = block_iq3_kt;
+    static __device__ __forceinline__ int2 group(const block * b, const int g) {
+        const int ib32 = g/4;
+        const int j    = g%4;
+        const uint32_t * qh = (const uint32_t *) b->qh;
+        const uint32_t mask = 0x01010101 << ib32;
+        uint32_t val = ((const uint16_t *) b->ql)[g] + 4096;
+        int2 v;
+        v.x = kt_values4_signed(val, __vcmpne4(qh[2*j+0] & mask, 0));
+        v.y = kt_values4_signed(val, __vcmpne4(qh[2*j+1] & mask, 0));
+        return v;
+    }
+    static __device__ __forceinline__ float scale(const float d, const block * b, const int ib32) {
+        return d * 1.01f * ((b->scales[ib32%4] >> 4*(ib32/4)) & 0xf);
+    }
+};
+
+struct ggml_cuda_mmq_kt_iq4 {
+    using block = block_iq4_kt;
+    static __device__ __forceinline__ int2 group(const block * b, const int g) {
+        const int ib32 = g/4;
+        const int j    = g%4;
+        const uint32_t * shb = b->qs;
+        const uint8_t  * ql  = (const uint8_t *)(shb + 8);
+        const uint8_t  * qh  = ql + 64;
+        const uint32_t sh = shb[ib32] >> (8 + 6*j);
+        const uint32_t offset = 4096 + ((shb[ib32] & 1) << 15);
+        uint32_t val1 = offset + ql[8*ib32+2*j+0] + ((qh[8*(ib32%4)+2*j+0] << (8 - 4*(ib32/4))) & 0xf00) + ((sh &  7) << 12);
+        uint32_t val2 = offset + ql[8*ib32+2*j+1] + ((qh[8*(ib32%4)+2*j+1] << (8 - 4*(ib32/4))) & 0xf00) + ((sh & 56) <<  9);
+        int2 v;
+        v.x = kt_values4(val1);
+        v.y = kt_values4(val2);
+        return v;
+    }
+    static __device__ __forceinline__ float scale(const float d, const block * b, const int ib32) {
+        return d * (int((b->qs[ib32] & 0xff) >> 1) - 64);
+    }
+};
+
+template <ggml_type type, int J, bool fallback, typename K> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_kt(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+    constexpr int  nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / ggml_cuda_get_physical_warp_size();
+    constexpr int  I          = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int  mmq_y      = I;
+    constexpr bool need_check = fallback;
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int  sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+#endif
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_IQ4_XS, mmq_y);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif
+
+    const int kqsx = threadIdx.x; // group of 8 values: 32-block kqsx/4, group kqsx%4 in it
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const typename K::block * bxi = (const typename K::block *)(x + i*stride + sizeof(float)) + kbx0;
+        const int2 v = K::group(bxi, kqsx);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i*sram_stride               + 2*kqsx + 0] = v.x;
+        x_qs[i*sram_stride               + 2*kqsx + 1] = v.y;
+#else
+        x_qs[i*(2*MMQ_TILE_NE_K + 1)     + 2*kqsx + 0] = v.x;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1)     + 2*kqsx + 1] = v.y;
+#endif
+    }
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nwarps * 4) {
+        int i = i0 + threadIdx.y * 4 + threadIdx.x / (MMQ_TILE_NE_K/4);
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const float * dptr = (const float *)(x + i*stride);
+        const typename K::block * bxi = (const typename K::block *)(dptr + 1) + kbx0;
+        const int ib32 = threadIdx.x % 8;
+        const float dl = K::scale(dptr[0], bxi, ib32);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*sram_stride + ib32] = dl;
+#else
+        x_df[i*(MMQ_TILE_NE_K/4) + i/4   + ib32] = dl;
+#endif
+    }
+}
+
+#define GGML_CUDA_MMQ_KT_LOADER(name, K) \
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_##name( \
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) { \
+    ggml_cuda_mmq_load_tiles_kt<type, J, fallback, K>(x, x_gate, x_tile, kbx0, i_max, stride); \
+}
+
+GGML_CUDA_MMQ_KT_LOADER(iq1_kt, ggml_cuda_mmq_kt_iq1)
+GGML_CUDA_MMQ_KT_LOADER(iq2_kt, ggml_cuda_mmq_kt_iq2)
+GGML_CUDA_MMQ_KT_LOADER(iq3_kt, ggml_cuda_mmq_kt_iq3)
+GGML_CUDA_MMQ_KT_LOADER(iq4_kt, ggml_cuda_mmq_kt_iq4)
+
+#undef GGML_CUDA_MMQ_KT_LOADER
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

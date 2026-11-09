@@ -29,6 +29,37 @@ template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ4_KSS> { static constexpr in
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ5_KS>  { static constexpr int qk = QK_K;  static constexpr int qr = QR5_XS; static constexpr int qi = QI5_XS; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ3_KS>  { static constexpr int qk = QK_K;  static constexpr int qr = QR4_XS; static constexpr int qi = QI4_XS; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ2_KL>  { static constexpr int qk = QK_K;  static constexpr int qr = QR4_XS; static constexpr int qi = QI4_XS; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ1_KT>  { static constexpr int qk = QK_K;  static constexpr int qr = QR4_XS; static constexpr int qi = QI4_XS; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ2_KT>  { static constexpr int qk = QK_K;  static constexpr int qr = QR4_XS; static constexpr int qi = QI4_XS; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ3_KT>  { static constexpr int qk = QK_K;  static constexpr int qr = QR4_XS; static constexpr int qi = QI4_XS; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ4_KT>  { static constexpr int qk = QK_K;  static constexpr int qr = QR4_XS; static constexpr int qi = QI4_XS; };
+
+// ---- trellis types IQ1_KT..IQ4_KT: x = ka*x, value = (sum of the bytes of x & 0x3f3f3f3f) - 126
+
+// 4 trellis values of the sequence started by val, packed into int8
+static __device__ __forceinline__ int kt_values4(uint32_t & val) {
+    constexpr uint32_t ka = 0xCBAC1FED;
+    constexpr uint32_t km = 0x3f3f3f3f;
+    int v4 = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        val *= ka;
+        v4 |= (ggml_cuda_dp4a(val & km, 0x01010101, -126) & 0xff) << 8*k;
+    }
+    return v4;
+}
+
+static __device__ __forceinline__ int kt_values4_signed(uint32_t & val, uint32_t signs) {
+    constexpr uint32_t ka = 0xCBAC1FED;
+    constexpr uint32_t km = 0x3f3f3f3f;
+    int v4 = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        val *= ka;
+        v4 |= abs(ggml_cuda_dp4a(val & km, 0x01010101, -126)) << 8*k;
+    }
+    return __vsub4(v4 ^ signs, signs);
+}
 
 #define VDR_Q6_0_Q8_1_MMVQ 2
 

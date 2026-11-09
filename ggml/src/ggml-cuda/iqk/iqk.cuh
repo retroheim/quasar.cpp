@@ -1,4 +1,4 @@
-// CUDA support for the ik_llama.cpp quant types Q6_0, IQ2_K..IQ6_K, IQ*_KS, IQ4_KSS and IQ2_KL
+// CUDA support for the ik_llama.cpp quant types Q6_0, IQ2_K..IQ6_K, IQ*_KS, IQ4_KSS, IQ2_KL and IQ1_KT..IQ4_KT
 // (ported from ik_llama.cpp, MIT, Copyright (C) 2024 Iwan Kawrakow)
 //
 // - mat-vec (MUL_MAT and MUL_MAT_ID with up to MMVQ_MAX_BATCH_SIZE columns) against q8_1 activations
@@ -25,6 +25,10 @@ static inline bool ggml_cuda_is_iqk_type(ggml_type type) {
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ3_KS:
         case GGML_TYPE_IQ2_KL:
+        case GGML_TYPE_IQ1_KT:
+        case GGML_TYPE_IQ2_KT:
+        case GGML_TYPE_IQ3_KT:
+        case GGML_TYPE_IQ4_KT:
             return true;
         default:
             return false;
