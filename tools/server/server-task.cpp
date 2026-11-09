@@ -1836,10 +1836,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
+    // quasar: lengths and LCP without reasoning spans when enabled [TAG_QUASAR_REASONING_STRIP]
+    const auto m_best = server_prompt_match_tokens(reasoning_strip, prompt.tokens, tokens_new);
+    const int lcp_best = m_best.lcp;
 
-    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp_best) / tokens_new.size();
+    float f_keep_best = m_best.n_a > 0 ? float(lcp_best) / m_best.n_a : -1.0f; // empty slot: any cache entry wins
+    float f_sim_best  = float(lcp_best) / std::max<size_t>(1, m_best.n_b);
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -1847,10 +1849,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const auto m_cur = server_prompt_match_tokens(reasoning_strip, it->prompt.tokens, tokens_new);
+        const int lcp_cur = m_cur.lcp;
 
-        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
+        const float f_keep_cur = float(lcp_cur) / std::max<size_t>(1, m_cur.n_a);
+        const float f_sim_cur  = float(lcp_cur) / std::max<size_t>(1, m_cur.n_b);
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 

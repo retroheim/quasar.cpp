@@ -708,6 +708,9 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // quasar: reasoning-aware prompt matching, nullptr = raw tokens [TAG_QUASAR_REASONING_STRIP]
+    const struct server_reasoning_strip * reasoning_strip = nullptr;
+
     size_t size() const;
 
     size_t n_tokens() const;

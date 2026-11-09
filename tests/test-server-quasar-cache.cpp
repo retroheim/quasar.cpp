@@ -37,6 +37,42 @@ static std::vector<int64_t> ckpt_tokens(const server_prompt_cache_state & s) {
     return res;
 }
 
+static void test_reasoning_strip(testing & t) {
+    server_reasoning_strip rs;
+    rs.beg = 100;
+    rs.end = 101;
+    rs.ws_after_end.insert(10);
+
+    t.test("strip", [&](testing & t) {
+        t.assert_true("closed span and trailing ws", rs.strip({1, 2, 100, 5, 6, 101, 10, 10, 7, 8}) == llama_tokens({1, 2, 7, 8}));
+        t.assert_true("ws inside text kept", rs.strip({1, 10, 2}) == llama_tokens({1, 10, 2}));
+        t.assert_true("two spans", rs.strip({1, 100, 5, 101, 2, 100, 6, 101, 3}) == llama_tokens({1, 2, 3}));
+        t.assert_true("unclosed span runs to the end", rs.strip({1, 2, 100, 5}) == llama_tokens({1, 2}));
+        t.assert_true("stray end kept", rs.strip({1, 101, 2}) == llama_tokens({1, 101, 2}));
+    });
+
+    t.test("disabled", [&](testing & t) {
+        server_reasoning_strip off;
+        t.assert_true("not enabled", !off.enabled());
+        t.assert_true("unchanged", off.strip({1, 100, 5, 101}) == llama_tokens({1, 100, 5, 101}));
+    });
+
+    t.test("match", [&](testing & t) {
+        // slot: system + user + generated "<think>...</think>\n\nanswer"; client resends the answer without reasoning
+        const server_tokens cache (llama_tokens{1, 2, 3, 100, 50, 51, 52, 53, 54, 55, 101, 10, 7, 8}, false);
+        const server_tokens prompt(llama_tokens{1, 2, 3, 7, 8, 4, 5}, false);
+
+        const auto raw = server_prompt_match_tokens(nullptr, cache, prompt);
+        t.assert_equal("raw lcp", (size_t) 3, raw.lcp);
+        t.assert_equal("raw n_a", (size_t) 14, raw.n_a);
+
+        const auto m = server_prompt_match_tokens(&rs, cache, prompt);
+        t.assert_equal("lcp", (size_t) 5, m.lcp);
+        t.assert_equal("n_a", (size_t) 5, m.n_a);
+        t.assert_equal("n_b", (size_t) 7, m.n_b);
+    });
+}
+
 static void test_trim_checkpoints(testing & t) {
     t.test("single state keeps data and prompt-end checkpoint", [](testing & t) {
         server_prompt_cache cache(2, 0);
@@ -120,6 +156,7 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("reasoning_strip",  test_reasoning_strip);
     t.test("trim_checkpoints", test_trim_checkpoints);
 
     return t.summary();
