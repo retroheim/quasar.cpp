@@ -45,7 +45,8 @@ void ggml_vec_dot_iq2_kl_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 
 // the k-quants and IQ4_XS go through the multi-column tile only from this many columns; below it the upstream
-// per-column vec_dot kernels are as fast or faster. Single-thread Zen 3 (5950X) GF/s, vec_dot vs tile at n = 1/2/4/8/16:
+// per-column vec_dot kernels are as fast or faster. Single-thread Zen 3 (5950X) GF/s, vec_dot vs tile at n = 1/2/4/8/16
+// (measured before the tile got 4-column register blocking and the unsigned dot; not re-tuned):
 //   Q4_K   91 vs 38/53/65/70/68  -> never (upstream vec_dot wins)
 //   Q5_K   58 vs 30/43/56/62/63  -> from 8
 //   Q6_K   77 vs 36/57/79/93/95  -> from 4
@@ -61,6 +62,42 @@ void ggml_vec_dot_iq2_kl_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 #ifndef IQK_MIN_COLS_IQ4_XS
 #define IQK_MIN_COLS_IQ4_XS 2
+#endif
+
+// upstream k-quants / i-quants with Q8_K activations. Single-thread 5950X GF/s, vec_dot vs tile at n = 1/2/3/4/8/16
+// (tilebench, best of 25, under load from other jobs, so +-15%). Batches of 8+ rows go to the tiled path first
+// (tiled/tiled.cpp), so these tiles serve 2..7 columns. Q2_K has no tile: it only beat vec_dot from 8 columns.
+//   Q3_K    37 vs 17/29/39/45/63/72   -> from 4
+//   IQ2_XXS 19 vs 15/26/34/39/53/94   -> from 2
+//   IQ2_XS  26 vs 15/27/35/44/60/66   -> from 3
+//   IQ2_S   20 vs 14/23/28/34/46/59   -> from 2
+//   IQ3_XXS 12 vs 10/18/25/29/44/58   -> from 2
+//   IQ3_S   14 vs 10/16/22/27/41/52   -> from 2
+//   IQ1_S   19 vs 14/28/39/37/54/64   -> from 2
+//   IQ1_M   18 vs  8/15/20/23/33/47   -> from 4
+#ifndef IQK_MIN_COLS_Q3_K
+#define IQK_MIN_COLS_Q3_K     4
+#endif
+#ifndef IQK_MIN_COLS_IQ2_XXS
+#define IQK_MIN_COLS_IQ2_XXS  2
+#endif
+#ifndef IQK_MIN_COLS_IQ2_XS
+#define IQK_MIN_COLS_IQ2_XS   3
+#endif
+#ifndef IQK_MIN_COLS_IQ2_S
+#define IQK_MIN_COLS_IQ2_S    2
+#endif
+#ifndef IQK_MIN_COLS_IQ3_XXS
+#define IQK_MIN_COLS_IQ3_XXS  2
+#endif
+#ifndef IQK_MIN_COLS_IQ3_S
+#define IQK_MIN_COLS_IQ3_S    2
+#endif
+#ifndef IQK_MIN_COLS_IQ1_S
+#define IQK_MIN_COLS_IQ1_S    2
+#endif
+#ifndef IQK_MIN_COLS_IQ1_M
+#define IQK_MIN_COLS_IQ1_M    4
 #endif
 
 #if defined(GGML_IQK_AVX2)
