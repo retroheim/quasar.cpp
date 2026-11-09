@@ -762,6 +762,8 @@ struct common_params {
 
     float slot_prompt_similarity = 0.1f;
     std::string reasoning_tokens = "none"; // quasar: reasoning span excluded from slot/prompt cache matching (none, auto, BEGIN,END)
+    std::string cache_spill_dir;              // quasar: spill evicted context checkpoints to this directory, empty = off
+    int32_t     cache_spill_max_mib = 8192;   // quasar: size limit of the spill directory in MiB, 0 = no limit
 
     // batched-bench params
     bool is_pp_shared   = false;

@@ -711,6 +711,9 @@ struct server_prompt_cache {
     // quasar: reasoning-aware prompt matching, nullptr = raw tokens [TAG_QUASAR_REASONING_STRIP]
     const struct server_reasoning_strip * reasoning_strip = nullptr;
 
+    // quasar: dropped checkpoints are spilled to disk, nullptr = dropped [TAG_QUASAR_CKPT_SPILL]
+    struct server_ckpt_spill * spill = nullptr;
+
     size_t size() const;
 
     size_t n_tokens() const;
