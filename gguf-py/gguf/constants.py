@@ -6452,8 +6452,12 @@ class GGMLQuantizationType(IntEnum):
     IQ2_KS  = 145
     IQ4_KSS = 146
     IQ5_KS  = 152
+    IQ2_KT  = 153
+    IQ3_KT  = 154
+    IQ4_KT  = 155
     IQ3_KS  = 156
     IQ2_KL  = 157
+    IQ1_KT  = 158
     TQ3_1S  = 45
     TQ4_1S  = 46
     Q8_CR   = 48
@@ -6537,6 +6541,10 @@ class LlamaFileType(IntEnum):
     MOSTLY_IQ5_KS        = 162  # except 1d tensors
     MOSTLY_IQ3_KS        = 163  # except 1d tensors
     MOSTLY_IQ2_KL        = 155  # except 1d tensors
+    MOSTLY_IQ1_KT        = 156  # except 1d tensors
+    MOSTLY_IQ2_KT        = 164  # except 1d tensors (ik_llama.cpp: 151)
+    MOSTLY_IQ3_KT        = 165  # except 1d tensors (ik_llama.cpp: 152)
+    MOSTLY_IQ4_KT        = 166  # except 1d tensors (ik_llama.cpp: 153)
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -6725,6 +6733,10 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.IQ5_KS:  (256, 168),
     GGMLQuantizationType.IQ3_KS:  (256, 102),
     GGMLQuantizationType.IQ2_KL:  (256, 86),
+    GGMLQuantizationType.IQ1_KT:  (256, 56),
+    GGMLQuantizationType.IQ2_KT:  (256, 68),
+    GGMLQuantizationType.IQ3_KT:  (256, 100),
+    GGMLQuantizationType.IQ4_KT:  (256, 128),
 }
 
 # row_meta_size from the ggml.c type traits; ggml_row_size() adds it once per row
@@ -6735,6 +6747,10 @@ GGML_ROW_META_SIZES: dict[GGMLQuantizationType, int] = {
     GGMLQuantizationType.IQ4_KS:  4,
     GGMLQuantizationType.IQ4_KSS: 4,
     GGMLQuantizationType.IQ5_KS:  4,
+    GGMLQuantizationType.IQ1_KT:  4,
+    GGMLQuantizationType.IQ2_KT:  4,
+    GGMLQuantizationType.IQ3_KT:  4,
+    GGMLQuantizationType.IQ4_KT:  4,
 }
 
 

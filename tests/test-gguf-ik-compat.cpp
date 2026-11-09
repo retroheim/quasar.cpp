@@ -75,8 +75,8 @@ static bool write_gguf_with_type(const std::string & path, int32_t type_id, bool
 }
 
 static void test_unknown_type_guard() {
-    // ik_llama.cpp ids this build does not implement (IQ2_KT, a row-interleaved type) and an id nobody uses
-    for (int32_t type_id : { 153, 337, 9999 }) {
+    // ik_llama.cpp ids this build does not implement (runtime-only Q8_K128, a row-interleaved type) and an id nobody uses
+    for (int32_t type_id : { 150, 337, 9999 }) {
         const std::string path = tmp_dir() + "/test-gguf-ik-compat-type-" + std::to_string(type_id) + ".gguf";
         CHECK(write_gguf_with_type(path, type_id), "could not write test gguf for type %d", type_id);
         gguf_init_params gp = { true, nullptr };
