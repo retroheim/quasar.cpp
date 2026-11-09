@@ -46,7 +46,7 @@ runs when `ggml_cuda_mmq_fusion_is_efficient` says the tiling is at least 90% ef
 
 | check | result |
 |---|---|
-| nvcc sm_86 compile of the whole `ggml-cuda` target (all `mmq-instance-*.cu`, `iqk-mmvq.cu`, `ggml-cuda.cu`) | see the commit message / report for the final run |
+| nvcc 12.4 sm_86 compile of the whole `ggml-cuda` target at `1472628e8` (every TU that includes `mmq.cuh` / `iqk*.cuh`, `ggml-cuda.cu`, the rest of the target, and the link; no GPU, no driver) | OK, 0 errors, 0 warnings. `nm` on the objects: all 12 iqk types have `launch_mul_mat_q<type, J, false, prec, has_fusion = true, false>` for every J = 8..128, the same set as the IQ4_XS control, so the fused kernels are instantiated |
 | HIP gfx1201 compile (`-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1201`, targets `test-backend-ops llama-bench llama-perplexity`) | OK, 0 errors |
 | fused iqk **mat-vec**, ROCm on the RX 9070 XT, test-backend-ops `MUL_MAT_VEC_FUSION`, 12 iqk types, run on `baa13daec` before GPU use was suspended | 72 of 84 cases pass: dense 1/3/8 columns, channels x samples, `MUL_MAT_ID` with and without broadcast, for all 12 types, fusion counter fired, output matches CPU. The other 12 are the MMQ-sized cases, which cannot fire on HIP (no iqk MMQ there), so the "did not fire" guard trips as expected. With `GGML_CUDA_DISABLE_FUSION=1` (guard skipped) 84/84 pass |
 | same build, `MUL_MAT` / `MUL_MAT_ID` with the iqk types (unfused regression) | 209/209 and 140/140 |
@@ -70,7 +70,8 @@ Two GPU resets happened while measuring this change, both on `llama-bench -p 512
 the compositor (`Hyprland`), then `Failed to evict queue`, `MODE1 reset`, `VRAM is lost due to GPU reset`; the bench
 process is only collateral. Since the second hang had the new paths switched off and a 512-token prefill never takes the
 fused kernel (it needs 1-8 columns), this is not caused by the fused up/gate. It was not root-caused (no further GPU runs
-were allowed). Do not repeat that command on that card without a reason; both resets also took out other jobs on it.
+were allowed). Do not repeat that command on that card without a reason: a MODE1 reset loses the VRAM of every process
+on the card, and the card is shared with the desktop and other agents' jobs.
 
 ## Run-book for the pending gate (A4000, sm_86)
 
