@@ -91,6 +91,12 @@ Every line we change in a file owned by a source fork is a potential conflict on
   `server-context.cpp` the `ckpt_spill` member, `spill_checkpoint()` calls in `create_checkpoint()`
   and the disk lookup in the checkpoint search of `update_slots()` (the `it` -> `ckpt` pointer
   rewrite). Default off; with the flag unset every hook is a no-op.
+- **MoE cache replacement policy** (`--moe-cache-policy`, ik_llama.cpp #2861 ported): the SLRU of the upstream
+  `llama_moe_cache` now lives in `src/llama-moe-cache-policy.h` (moved unchanged, plus the opt-in `classlru`) so
+  `tests/test-moe-cache-policy.cpp` drives the production code. Hooks in `src/llama-moe-cache.cpp` (the `group`
+  members, the `plan` call in `copy`, the constructor argument), `src/llama-context.cpp` (reads
+  `moe_cache_policy` from `expert_opts`) and `common/arg.cpp`. If a sync conflicts in `llama-moe-cache.cpp` on the
+  old `moe_cache_slru` struct, take PrismML's body and apply it to the header instead.
 - **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
   per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
   side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).

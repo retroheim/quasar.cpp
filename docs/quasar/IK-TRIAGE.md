@@ -162,3 +162,10 @@ agrees with the CPU dequantize (loader and dequantize exactly, vec_dot to 3e-8 r
 | `GGML_OP_FMA` sigmoid fusions (#2823) | SKIP | +1–2% on one ik-only model; `GGML_CUDA_FUSE_CHAIN` covers most of it |
 | AVX-512/VNNI paths | SKIP | Zen3 has neither |
 | Gyro/Agention trellis types | SKIP (guard only, A2) | no quantizer, no PPL/KLD data, license UNVERIFIED |
+
+## E. Wave 2 (ik 35e0be560..308fb08df)
+
+MoE cache policy (#2861), the fused up/gate work buffer (#2871), the iqk top-k and FA fixes, threading (#2829), MoE MMQ launch
+(#2831) and the DeepSeek-V4/4.1 fixes are triaged in [IK-TRIAGE-W2-MOE.md](IK-TRIAGE-W2-MOE.md): ClassLRU ported as an opt-in with
+a trace-simulation table, MoE MMQ launch ported as a default-off knob (compile-only), the rest not applicable to our tree with the
+evidence.
