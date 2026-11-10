@@ -753,6 +753,146 @@ struct dec_iq1_m {
 };
 
 //
+// IQ1_KT..IQ4_KT (trellis): every group of 8 (IQ4_KT: 4) int8 values comes from a seed x by x_k = ka^k * x,
+// value = (sum of the 4 bytes of x_k & 0x3f3f3f3f) - 126, in [-126, 126]. Port of ik_llama.cpp iqk_gemm_ktquants.cpp
+// (Trellis3), decoded into the same int8 super-block as the other types.
+//
+
+struct kt_consts {
+    static constexpr uint32_t ka  = 0xCBAC1FED;
+    static constexpr uint32_t ka2 = ka*ka;
+    static constexpr uint32_t ka3 = ka2*ka;
+    static constexpr uint32_t ka4 = ka3*ka;
+    static constexpr uint32_t ka5 = ka4*ka;
+    static constexpr uint32_t ka6 = ka5*ka;
+    static constexpr uint32_t ka7 = ka6*ka;
+    static constexpr uint32_t ka8 = ka7*ka;
+};
+
+// 8 int32 trellis values from 8 lanes of seeds already multiplied out (seed_k * ka^k)
+inline __m256i kt_values8(__m256i x) {
+    const __m256i v   = _mm256_and_si256(x, _mm256_set1_epi32(0x3f3f3f3f));
+    const __m256i dot = _mm256_maddubs_epi16(v, _mm256_set1_epi8(1));
+    return _mm256_add_epi32(_mm256_madd_epi16(dot, _mm256_set1_epi16(1)), _mm256_set1_epi32(-126));
+}
+
+// one group of 8 values from one seed
+inline __m256i kt_group8(uint32_t seed) {
+    using K = kt_consts;
+    const __m256i mka = _mm256_setr_epi32(K::ka, K::ka2, K::ka3, K::ka4, K::ka5, K::ka6, K::ka7, K::ka8);
+    return kt_values8(_mm256_mullo_epi32(_mm256_set1_epi32(seed), mka));
+}
+
+// two groups of 4 values from two seeds
+inline __m256i kt_group4x2(uint32_t seed0, uint32_t seed1) {
+    using K = kt_consts;
+    const __m256i mka = _mm256_setr_epi32(K::ka, K::ka2, K::ka3, K::ka4, K::ka, K::ka2, K::ka3, K::ka4);
+    const __m256i x = _mm256_set_m128i(_mm_set1_epi32(seed1), _mm_set1_epi32(seed0));
+    return kt_values8(_mm256_mullo_epi32(x, mka));
+}
+
+// 4 x 8 int32 -> 32 int8 in element order
+inline __m256i kt_pack32(__m256i g0, __m256i g1, __m256i g2, __m256i g3) {
+    const __m256i a = _mm256_packs_epi32(g0, g1);
+    const __m256i b = _mm256_packs_epi32(g2, g3);
+    return _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+}
+
+inline float kt_row_scale(const char * row) {
+    float d;
+    std::memcpy(&d, row, sizeof(float));
+    return d;
+}
+
+struct dec_iq1_kt {
+    using block = block_iq1_kt;
+    static constexpr size_t meta = sizeof(float);
+    static constexpr bool has_min = false;
+    static float row_d(const char * row) { return kt_row_scale(row); }
+    static void decode(const block * b, float rd, decoded_sb & o) {
+        o.d = rd;
+        for (int ib = 0; ib < 8; ++ib) {
+            __m256i g[4];
+            for (int ig = 0; ig < 4; ++ig) {
+                uint32_t idx = b->ql[4*ib + ig] | ((b->qh[(ib%4)*4 + ig] << (8 - 4*(ib/4))) & 0xf00);
+                idx |= (b->sh[ib] << (8 - ig)) & 0x1000;
+                g[ig] = kt_group8(idx + 4096);
+            }
+            o.q[ib] = kt_pack32(g[0], g[1], g[2], g[3]);
+            const int ls = iq4k_values[b->sh[ib] & 0xf];
+            o.s[ib] = scale_pair(ls, ls);
+        }
+    }
+};
+
+struct dec_iq2_kt {
+    using block = block_iq2_kt;
+    static constexpr size_t meta = sizeof(float);
+    static constexpr bool has_min = false;
+    static float row_d(const char * row) { return 1.05f*kt_row_scale(row); }
+    static void decode(const block * b, float rd, decoded_sb & o) {
+        o.d = rd;
+        uint16_t ql[QK_K/8];
+        std::memcpy(ql, b->ql, sizeof(ql));
+        for (int c = 0; c < 8; ++c) {
+            const int half = c/4, ib = c%4;
+            const uint16_t * q = ql + 16*half + 4*ib;
+            o.q[c] = kt_pack32(kt_group8(q[0] + 4096u), kt_group8(q[1] + 4096u), kt_group8(q[2] + 4096u), kt_group8(q[3] + 4096u));
+            const int ls = iq4k_values[(b->scales[ib] >> 4*half) & 0xf];
+            o.s[c] = scale_pair(ls, ls);
+        }
+    }
+};
+
+struct dec_iq3_kt {
+    using block = block_iq3_kt;
+    static constexpr size_t meta = sizeof(float);
+    static constexpr bool has_min = false;
+    static float row_d(const char * row) { return 1.01f*kt_row_scale(row); }
+    static void decode(const block * b, float rd, decoded_sb & o) {
+        o.d = rd;
+        uint16_t ql[QK_K/8];
+        std::memcpy(ql, b->ql, sizeof(ql));
+        const __m256i qh = _mm256_loadu_si256((const __m256i *) b->qh);
+        for (int c = 0; c < 8; ++c) {
+            const int half = c/4, ib = c%4;
+            const uint16_t * q = ql + 16*half + 4*ib;
+            const __m256i v = kt_pack32(kt_group8(q[0] + 4096u), kt_group8(q[1] + 4096u), kt_group8(q[2] + 4096u), kt_group8(q[3] + 4096u));
+            const __m256i bit  = _mm256_set1_epi8((char) (1 << c));
+            const __m256i sign = _mm256_cmpeq_epi8(_mm256_and_si256(qh, bit), bit);
+            o.q[c] = _mm256_sub_epi8(_mm256_xor_si256(_mm256_abs_epi8(v), sign), sign);
+            const int ls = (b->scales[ib] >> 4*half) & 0xf;
+            o.s[c] = scale_pair(ls, ls);
+        }
+    }
+};
+
+struct dec_iq4_kt {
+    using block = block_iq4_kt;
+    static constexpr size_t meta = sizeof(float);
+    static constexpr bool has_min = false;
+    static float row_d(const char * row) { return kt_row_scale(row); }
+    static void decode(const block * b, float rd, decoded_sb & o) {
+        o.d = rd;
+        const uint32_t * shb = b->qs;
+        const uint8_t  * ql  = (const uint8_t *) (shb + 8);
+        const uint8_t  * qh  = ql + 64;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint32_t offset = shb[ib] & 1 ? 32768 + 4096 : 4096;
+            uint32_t seed[8];
+            for (int ig = 0; ig < 8; ++ig) {
+                const int jj = 8*ib + ig;
+                seed[ig] = offset + (ql[jj] | ((qh[jj%32] << (8 - 4*(jj/32))) & 0xf00) | (((shb[ib] >> (8 + 3*ig)) & 7) << 12));
+            }
+            o.q[ib] = kt_pack32(kt_group4x2(seed[0], seed[1]), kt_group4x2(seed[2], seed[3]),
+                                kt_group4x2(seed[4], seed[5]), kt_group4x2(seed[6], seed[7]));
+            const int ls = int((shb[ib] & 0xff) >> 1) - 64;
+            o.s[ib] = scale_pair(ls, ls);
+        }
+    }
+};
+
+//
 // dot of one decoded super-block with one Q8_K block: sum_k scale_k * <q_k, y_k> (exact int32)
 //
 
@@ -910,6 +1050,10 @@ tile_entry get_tile(enum ggml_type type) {
         case GGML_TYPE_IQ5_KS:  return { mul_mat_tile<dec_iq5_ks>,    1 };
         case GGML_TYPE_IQ3_KS:  return { mul_mat_tile<dec_iq3_ks>,    1 };
         case GGML_TYPE_IQ2_KL:  return { mul_mat_tile<dec_iq2_kl>,    1 };
+        case GGML_TYPE_IQ1_KT:  return { mul_mat_tile<dec_iq1_kt>,    1 };
+        case GGML_TYPE_IQ2_KT:  return { mul_mat_tile<dec_iq2_kt>,    1 };
+        case GGML_TYPE_IQ3_KT:  return { mul_mat_tile<dec_iq3_kt>,    1 };
+        case GGML_TYPE_IQ4_KT:  return { mul_mat_tile<dec_iq4_kt>,    1 };
         case GGML_TYPE_Q4_K:    return { mul_mat_tile<dec_q4_K>,      IQK_MIN_COLS_Q4_K };   // see iqk-quants.h
         case GGML_TYPE_Q5_K:    return { mul_mat_tile<dec_q5_K>,      IQK_MIN_COLS_Q5_K };
         case GGML_TYPE_Q6_K:    return { mul_mat_tile<dec_q6_K>,      IQK_MIN_COLS_Q6_K };
@@ -987,6 +1131,10 @@ IQK_VEC_DOT_AVX2_DEF(iq4_kss, GGML_TYPE_IQ4_KSS)
 IQK_VEC_DOT_AVX2_DEF(iq5_ks,  GGML_TYPE_IQ5_KS)
 IQK_VEC_DOT_AVX2_DEF(iq3_ks,  GGML_TYPE_IQ3_KS)
 IQK_VEC_DOT_AVX2_DEF(iq2_kl,  GGML_TYPE_IQ2_KL)
+IQK_VEC_DOT_AVX2_DEF(iq1_kt,  GGML_TYPE_IQ1_KT)
+IQK_VEC_DOT_AVX2_DEF(iq2_kt,  GGML_TYPE_IQ2_KT)
+IQK_VEC_DOT_AVX2_DEF(iq3_kt,  GGML_TYPE_IQ3_KT)
+IQK_VEC_DOT_AVX2_DEF(iq4_kt,  GGML_TYPE_IQ4_KT)
 
 #undef IQK_VEC_DOT_AVX2_DEF
 

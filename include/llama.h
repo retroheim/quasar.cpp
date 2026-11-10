@@ -181,6 +181,11 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_IQ5_KS   = 162, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ3_KS   = 163, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ2_KL   = 155, // except 1d tensors
+        // trellis types: ik uses 151-153 for IQ2_KT..IQ4_KT (taken here), so those take 164-166; IQ1_KT keeps ik's 156
+        LLAMA_FTYPE_MOSTLY_IQ1_KT   = 156, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_KT   = 164, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_KT   = 165, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ4_KT   = 166, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

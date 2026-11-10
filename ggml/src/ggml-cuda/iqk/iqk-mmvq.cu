@@ -517,6 +517,97 @@ __device__ __forceinline__ void vec_dot_iq2_kl_q8_1(
 
 }
 
+// ---- trellis types IQ1_KT..IQ4_KT (ik_llama.cpp template-instances/mmvq-instance-iq*_kt.cu); iqs/4 is the 32-block
+
+__device__ __forceinline__ void vec_dot_iq1_kt_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
+
+    const float scale = *(const float *)vbq;
+    const block_iq1_kt * bq1 = (const block_iq1_kt *)((const char *)vbq + sizeof(float)) + kbx;
+    const uint8_t * sh = bq1->sh;
+    const uint8_t * ql = bq1->ql;
+    const uint8_t * qh = bq1->qh;
+
+    const int ib32 = iqs/4;
+    const int32_t * q8 = (const int *)bq8_1[ib32].qs;
+    const float dl = scale * iq4k_values[sh[ib32] & 0xf];
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t val = ql[4*ib32+j] + 4096 + ((qh[4*(ib32%4)+j] << (8 - 4*(ib32/4))) & 0xf00) + ((sh[ib32] << (8 - j)) & 0x1000);
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[2*j+0], sumi);
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[2*j+1], sumi);
+    }
+    *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+__device__ __forceinline__ void vec_dot_iq2_kt_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
+
+    const float scale = *(const float *)vbq;
+    const block_iq2_kt * bq2 = (const block_iq2_kt *)((const char *)vbq + sizeof(float)) + kbx;
+
+    const int ib32 = iqs/4;
+    const int32_t * q8 = (const int *)bq8_1[ib32].qs;
+    const int ls = iq4k_values[(bq2->scales[ib32%4] >> 4*(ib32/4)) & 0xf];
+    const float dl = scale * ls * 1.05f;
+    const uint16_t * ql = (const uint16_t *)bq2->ql;
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t val = ql[4*ib32+j] + 4096;
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[2*j+0], sumi);
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[2*j+1], sumi);
+    }
+    *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+__device__ __forceinline__ void vec_dot_iq3_kt_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
+
+    const float scale = *(const float *)vbq;
+    const block_iq3_kt * bq3 = (const block_iq3_kt *)((const char *)vbq + sizeof(float)) + kbx;
+
+    const int ib32 = iqs/4;
+    const int32_t * q8 = (const int *)bq8_1[ib32].qs;
+    const int ls = (bq3->scales[ib32%4] >> 4*(ib32/4)) & 0xf;
+    const float dl = scale * ls * 1.01f;
+    const uint16_t * ql = (const uint16_t *)bq3->ql;
+    const uint32_t * qh = (const uint32_t *)bq3->qh;
+    const uint32_t mask = 0x01010101 << ib32;
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t val = ql[4*ib32+j] + 4096;
+        sumi = ggml_cuda_dp4a(kt_values4_signed(val, __vcmpne4(qh[2*j+0] & mask, 0)), q8[2*j+0], sumi);
+        sumi = ggml_cuda_dp4a(kt_values4_signed(val, __vcmpne4(qh[2*j+1] & mask, 0)), q8[2*j+1], sumi);
+    }
+    *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+__device__ __forceinline__ void vec_dot_iq4_kt_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
+
+    const float scale = *(const float *)vbq;
+    const block_iq4_kt * bq4 = (const block_iq4_kt *)((const char *)vbq + sizeof(float)) + kbx;
+
+    const int ib32 = iqs/4;
+    const int32_t * q8 = (const int *)bq8_1[ib32].qs;
+    const uint32_t shb = bq4->qs[ib32];
+    const float dl = scale * (int((shb & 0xff) >> 1) - 64);
+    const uint32_t idx0 = ((shb & 1) << 15) + 4096;
+    const uint8_t * ql = (const uint8_t *)(bq4->qs + 8) + 8*ib32;
+    const uint8_t * qh = (const uint8_t *)(bq4->qs + 8) + 64 + 8*(ib32%4);
+    const int shift1 = 8 - 4*(ib32/4);
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint32_t val = ql[j] + ((qh[j] << shift1) & 0xf00) + (((shb >> (8 + 3*j)) & 7) << 12) + idx0;
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[j], sumi);
+    }
+    *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
 // Q6_0 uses the standard vec_dot form
 static __device__ __forceinline__ void vec_dot_q6_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
@@ -743,6 +834,10 @@ void ggml_cuda_iqk_mul_mat_vec_q_type(ggml_type type, const ggml_cuda_iqk_mmvq_a
         case GGML_TYPE_IQ5_KS: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ5_KS, VDR_IQ5_K_Q8_1_MMVQ, vec_dot_iq5_ks_q8_1>(args, stream); break;
         case GGML_TYPE_IQ3_KS: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ3_KS, VDR_IQ3_K_Q8_1_MMVQ, vec_dot_iq3_ks_q8_1>(args, stream); break;
         case GGML_TYPE_IQ2_KL: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ2_KL, VDR_IQ3_K_Q8_1_MMVQ, vec_dot_iq2_kl_q8_1>(args, stream); break;
+        case GGML_TYPE_IQ1_KT: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ1_KT, VDR_IQ4_KS_Q8_1_MMVQ, vec_dot_iq1_kt_q8_1>(args, stream); break;
+        case GGML_TYPE_IQ2_KT: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ2_KT, VDR_IQ4_KS_Q8_1_MMVQ, vec_dot_iq2_kt_q8_1>(args, stream); break;
+        case GGML_TYPE_IQ3_KT: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ3_KT, VDR_IQ4_KS_Q8_1_MMVQ, vec_dot_iq3_kt_q8_1>(args, stream); break;
+        case GGML_TYPE_IQ4_KT: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ4_KT, VDR_IQ4_KS_Q8_1_MMVQ, vec_dot_iq4_kt_q8_1>(args, stream); break;
         default: GGML_ABORT("%s: unsupported type %s", __func__, ggml_type_name(type));
     }
 }
