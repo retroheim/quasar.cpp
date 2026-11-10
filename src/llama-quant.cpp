@@ -2,6 +2,7 @@
 #include "llama-model.h"
 #include "llama-model-loader.h"
 #include "llama-ext.h"
+#include "llama-quant-estimate.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -973,6 +974,13 @@ static bool tensor_requires_imatrix(const char * tensor_name, const ggml_type ds
     }
 }
 
+// Types whose output is very poor without an imatrix (docs/quasar/IK-TRIAGE-W2-QUANT.md: Qwen3-1.7B --pure, mean KLD
+// without / with an estimated / with a real imatrix: IQ2_KS 9.8 / 7.2 / 2.0, IQ2_KL 5.0 / 2.2 / 0.75, IQ3_KS 1.84 / 0.56 / 0.32,
+// IQ4_KSS 2.98 / 0.26 / 0.12). Listed: mean KLD above 1 without one. The quantizer still runs, so only warn.
+static bool type_collapses_without_imatrix(const ggml_type type) {
+    return type == GGML_TYPE_IQ2_KS || type == GGML_TYPE_IQ2_KL || type == GGML_TYPE_IQ3_KS || type == GGML_TYPE_IQ4_KSS;
+}
+
 //
 // given a file type, get the default tensor type
 //
@@ -1063,6 +1071,86 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
 }
 
 //
+// estimated imatrix (ik_llama.cpp PR 2862): importance per column from the weights alone
+//
+// Runs on its own model loader, so that the mappings it releases are not missing in the main pass. The result
+// is keyed by the tensor names of the input file, like a real imatrix.
+//
+
+static std::unordered_map<std::string, std::vector<float>> llama_quant_estimate_from_weights(
+        const std::string & fname_inp, const llama_model_quantize_params * params, llm_arch arch, int nthread, size_t max_buf_size) {
+    const int64_t t_start_us = ggml_time_us();
+
+#if defined(__linux__) || defined(_WIN32)
+    constexpr llama_load_mode load_mode = LLAMA_LOAD_MODE_MMAP;
+#else
+    constexpr llama_load_mode load_mode = LLAMA_LOAD_MODE_NONE;
+#endif
+
+    std::vector<std::string> splits = {};
+    llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
+        fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true,
+        params->kv_overrides, nullptr);
+    ml.init_mappings(false); // no prefetching
+
+    std::unordered_map<std::string, llama_quant_estimate_sums> sums;
+    std::vector<std::thread> workers;
+    workers.reserve(nthread);
+    std::vector<no_init<uint8_t>> read_data;
+    std::vector<no_init<float>>   f32_conv_buf;
+
+    for (const auto & it : ml.weights_map) {
+        const auto & weight = it.second;
+        const ggml_tensor * tensor = weight.tensor;
+        if (!tensor_allows_quantization(params, arch, tensor)) {
+            continue;
+        }
+        if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
+            continue; // the main pass refuses to requantize this tensor, or copies it
+        }
+
+        const int64_t n_per_row        = tensor->ne[0];
+        const int64_t nrows_per_expert = tensor->ne[1];
+        const int64_t nrows_total      = ggml_nrows(tensor);
+
+        const size_t row_size_src   = ggml_row_size(tensor->type, n_per_row);
+        const size_t bytes_per_row  = row_size_src + (tensor->type == GGML_TYPE_F32 ? 0 : n_per_row*sizeof(float));
+        const int64_t nrows_slab    = std::max<int64_t>(1, std::min<int64_t>(nrows_total, max_buf_size/bytes_per_row));
+
+        auto & s = sums[it.first];
+        s.init(n_per_row, nrows_per_expert, nrows_total/nrows_per_expert);
+
+        for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
+            const int64_t nrows_cur = std::min(nrows_slab, nrows_total - ir);
+            if (!ml.use_mmap && read_data.size() < (size_t) nrows_cur*row_size_src) {
+                read_data.resize(nrows_cur*row_size_src);
+            }
+            const void * src = ml.load_data_range(weight, ir*row_size_src, nrows_cur*row_size_src, read_data.data());
+
+            const float * f32_data;
+            if (tensor->type == GGML_TYPE_F32) {
+                f32_data = (const float *) src;
+            } else {
+                if (f32_conv_buf.size() < (size_t) (nrows_cur*n_per_row)) {
+                    f32_conv_buf.resize(nrows_cur*n_per_row);
+                }
+                llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nrows_cur*n_per_row, nthread);
+                f32_data = (const float *) f32_conv_buf.data();
+            }
+            s.add_rows(ir, nrows_cur, f32_data);
+        }
+        s.finish();
+
+        if (ml.use_mmap) { ml.unmap_weight(weight); }
+    }
+
+    auto result = llama_quant_estimate_imatrix(sums);
+    LLAMA_LOG_INFO("%s: estimated an importance matrix for %d tensors from the weights in %.1f s\n",
+            __func__, (int) result.size(), (ggml_time_us() - t_start_us)/1e6);
+    return result;
+}
+
+//
 // main quantization driver
 //
 
@@ -1130,6 +1218,14 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 }
             }
         }
+    }
+
+    // estimated imatrix (ik_llama.cpp PR 2862): a second view of the weights, merged with the real imatrix per tensor
+    const bool estimating = params->estimate_imatrix && !params->only_copy;
+    std::unordered_map<std::string, std::vector<float>> estimated_imatrix;
+    if (estimating && !params->dry_run) {
+        estimated_imatrix = llama_quant_estimate_from_weights(fname_inp, params, model->arch, nthread,
+                params->max_buf_size ? params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE);
     }
 
     const size_t align = GGUF_DEFAULT_ALIGNMENT;
@@ -1256,9 +1352,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
 
-        if (params->imatrix) {
+        if (params->imatrix || estimating) {
             metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped);
-        } else if (metadata[i].allows_quantization && metadata[i].requires_imatrix) {
+        }
+        if (!params->imatrix && metadata[i].allows_quantization && metadata[i].requires_imatrix) {
             if (params->dry_run) {
                 will_require_imatrix = true;
             } else {
@@ -1266,9 +1363,24 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                                 " ERROR: this quantization requires an importance matrix!\n"
                                 "        - offending tensor: %s\n"
                                 "        - target type: %s\n"
+                                "%s"
                                 "============================================================================\n\n",
-                                metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
+                                metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type),
+                                // an estimate leaves these types broken (IQ2_XXS: KLD 10.5, real imatrix 2.9), see IK-TRIAGE-W2-QUANT.md
+                                estimating ? "        - --estimate-imatrix does not make up for a missing imatrix for this type\n" : "");
                 throw std::runtime_error("this quantization requires an imatrix!");
+            }
+        }
+    }
+
+    if (!params->imatrix && !estimating && !params->dry_run) {
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            if (metadata[i].allows_quantization && metadata[i].target_type != tensors[i]->tensor->type &&
+                    type_collapses_without_imatrix(metadata[i].target_type)) {
+                LLAMA_LOG_WARN("%s: WARNING: %s without an importance matrix gives a very poor model (first tensor affected: %s); "
+                               "pass --imatrix FILE, or --estimate-imatrix to derive one from the weights\n",
+                               __func__, ggml_type_name(metadata[i].target_type), metadata[i].name.c_str());
+                break;
             }
         }
     }
@@ -1423,6 +1535,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                         }
                     }
                 }
+                // estimated imatrix: alone, or added to the real one
+                std::vector<float> imatrix_combined;
+                if (!estimated_imatrix.empty()) {
+                    const auto it = estimated_imatrix.find(tm.remapped_imatrix_name);
+                    if (it != estimated_imatrix.end() && it->second.size() == (size_t) tensor->ne[0]*tensor->ne[2]*tensor->ne[3]) {
+                        llama_quant_estimate_combine(imatrix, it->second, imatrix_combined);
+                        imatrix = imatrix_combined.data();
+                    } else {
+                        LLAMA_LOG_WARN("\n====== %s: no estimated importance for %s\n", __func__, tensor->name);
+                    }
+                }
                 if (!imatrix && tm.requires_imatrix) {
                     LLAMA_LOG_ERROR("\n\n============================================================\n");
                     LLAMA_LOG_ERROR("Missing importance matrix for tensor %s in a very low-bit quantization\n", tensor->name);
@@ -1543,7 +1666,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.tensor_type                 =*/ nullptr,
         /*.prune_layers                =*/ nullptr,
-        /*.max_buf_size                =*/ LLAMA_QUANT_MAX_BUF_SIZE
+        /*.max_buf_size                =*/ LLAMA_QUANT_MAX_BUF_SIZE,
+        /*.estimate_imatrix            =*/ false
     };
 
     return result;

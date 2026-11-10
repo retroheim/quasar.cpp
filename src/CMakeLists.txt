@@ -52,6 +52,7 @@ set(LLAMA_CORE_SOURCES
     llama-model-saver.cpp
     llama-model.cpp
     llama-quant.cpp
+    llama-quant-estimate.cpp
     llama-sampler.cpp
     llama-vocab.cpp
     unicode-data.cpp
