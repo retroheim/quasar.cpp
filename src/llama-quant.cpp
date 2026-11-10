@@ -949,7 +949,11 @@ static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * 
 //
 
 static bool tensor_requires_imatrix(const char * tensor_name, const ggml_type dst_type, const llama_ftype ftype) {
-    if (tensor_name_match_token_embd(tensor_name) || tensor_name_match_output_weight(tensor_name)) {
+    // The default mixes never put an imatrix-only type on the token embedding or the output tensor, but --pure,
+    // --token-embedding-type and --output-tensor-type can. ggml_quantize_chunk aborts (SIGABRT) for those types
+    // without an imatrix, and the usual imatrix has no entry for a tied token embedding, so report them here.
+    if ((tensor_name_match_token_embd(tensor_name) || tensor_name_match_output_weight(tensor_name)) &&
+            !ggml_quantize_requires_imatrix(dst_type)) {
         return false;
     }
     switch (dst_type) {
@@ -1423,6 +1427,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     LLAMA_LOG_ERROR("\n\n============================================================\n");
                     LLAMA_LOG_ERROR("Missing importance matrix for tensor %s in a very low-bit quantization\n", tensor->name);
                     LLAMA_LOG_ERROR("The result will be garbage, so bailing out\n");
+                    if (tensor_name_match_token_embd(tensor->name) || tensor_name_match_output_weight(tensor->name)) {
+                        LLAMA_LOG_ERROR("(an imatrix has no entry for a tied token embedding: pass --token-embedding-type / --output-tensor-type with a type that does not need one)\n");
+                    }
                     LLAMA_LOG_ERROR("============================================================\n\n");
                     throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
                 }
