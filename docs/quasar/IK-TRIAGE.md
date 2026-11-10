@@ -19,11 +19,14 @@ UNVERIFIED = not measured on our hardware yet. Each port lands with a KLD gate (
 | # | item | verdict | evidence | cost |
 |---|---|---|---|---|
 | A1 | IQ4_KSS quantizer "fix" | **REJECTED after measurement** | ik #2834 (merged 2026-11-04) changes `diff0` to the passed table and negates the scale for `vm`. Measured on Qwen3-1.7B BF16 → IQ4_KSS `--pure` + imatrix (48 chunks wiki.train), KLD vs BF16 over 24×512 wiki.test tokens: current 0.1161 / ln-PPL 0.079 / top-1 85.3%; full #2834 0.1191 / 0.112 / 84.9%; `diff0` half only 0.1178 / 0.081; sign half only 0.1139 / 0.094. The full fix is worse (ln-PPL +0.032 ≈ 2σ); the halves are within noise. Code unchanged | — |
-| A1b | IQ4_KSS without an imatrix | note only | `--pure`, no imatrix: KLD 2.98, PPL 288 (BF16 16.19). ik's own quantize + perplexity: PPL 312, so it is inherent to the type, not our port. IQ4_KS no-imatrix 0.36 and IQ4_XS 0.15 for comparison. Never ship IQ4_KSS without an imatrix | — |
+| A1b | IQ4_KSS without an imatrix | note; mitigated by A6 | `--pure`, no imatrix: KLD 2.98, PPL 288 (BF16 16.19). ik's own quantize + perplexity: PPL 312, so it is inherent to the type, not our port. IQ4_KS no-imatrix 0.36 and IQ4_XS 0.15 for comparison. Never ship IQ4_KSS without an imatrix; `--estimate-imatrix` (A6) takes it to 0.26 | — |
 | A2 | Agention/Gyro GGUF type-ID hazard | **DONE** `7b1d66378` | ik stores TQ2_T/TQK6/TQK7/TQP5-7 as 144-149 and remaps them when `agention.trellis.state_bits` is present (ik `ggml.c:32449-32480`); for us 144/145/146 = IQ4_KS/IQ2_KS/IQ4_KSS. Such files are now refused; test-gguf-ik-compat fails 3/3 with the guard disabled | S |
 | A3 | Arch-name aliases (`cohere2_moe` …) | **SKIP until a real file shows up** | Tensor sets compatible (ik `cohere2_moe` ⊂ our `cohere2moe`), but every hparam key is prefixed with the arch name, so an alias needs a key-prefix remap plus a per-key hparam check; no ik-converted file to test with | M |
 | A4 | llama ftype labels | SKIP | `general.file_type` is display-only; weight decoding uses tensor types | — |
 | A5 | Engine parity check | info | Same IQ4_KSS file: ours PPL 17.12 vs ik 17.37 (imatrix); `GGML_CPU_IQK=0` gives an identical PPL (278.92) to the iqk AVX2 path | — |
+| A6 | Estimated imatrix (ik #2862) | **PORTED, opt-in** `feat/ik-w2-quant` (`llama-quantize --estimate-imatrix`, new `src/llama-quant-estimate.{h,cpp}`); docs/quasar/IK-TRIAGE-W2-QUANT.md | Mean KLD on Qwen3-1.7B `--pure`, none / estimated / real imatrix: IQ4_KSS 2.976 / 0.260 / 0.116, IQ4_KS 0.362 / 0.134 / 0.079, IQ3_KS 1.838 / 0.564 / 0.323, IQ2_KL 4.97 / 2.18 / 0.75, IQ4_XS 0.150 / 0.137 / 0.096, IQ2_KS 9.8 / 7.2 / 2.0, IQ2_XXS refused / 11.1 / 2.9. Adds nothing on top of a real imatrix; does not lift the "requires an imatrix" refusal; warns for IQ2_KS/IQ2_KL/IQ3_KS/IQ4_KSS without either. Real MoE and GPU-free only: MoE coupling is unit-tested, not measured | S |
+| A7 | Tied embedding + `--pure` abort | **FIXED** `feat/ik-w2-quant` | `tensor_requires_imatrix()` exempted token_embd/output; IQ2_XXS/XS/IQ1_S then hit `GGML_ASSERT(imatrix != NULL)` (SIGABRT). Now the "Missing importance matrix" error | S |
+| A8 | NVFP4 type 168 (ik #2858) | **GUARD ONLY**; type not ported (verdict in IK-TRIAGE-W2-QUANT.md) | ik `NVFP4_KS` = id 168 (ours stops at 159: refused, now by name, `static_assert(GGML_TYPE_COUNT <= 162)`); mainline NVFP4 is id 40 in both and loads natively. KLD: row scale 0.1855 vs upstream NVFP4 0.1847 (+-0.005), i.e. no win; with ik's imatrix quantizer 0.124, still behind Q4_K (0.080) and IQ4_XS (0.096) | S |
 
 ## B. Performance ports (ranked: evidence × relevance / cost)
 
@@ -162,6 +165,7 @@ agrees with the CPU dequantize (loader and dequantize exactly, vec_dot to 3e-8 r
 | `GGML_OP_FMA` sigmoid fusions (#2823) | SKIP | +1–2% on one ik-only model; `GGML_CUDA_FUSE_CHAIN` covers most of it |
 | AVX-512/VNNI paths | SKIP | Zen3 has neither |
 | Gyro/Agention trellis types | SKIP (guard only, A2) | no quantizer, no PPL/KLD data, license UNVERIFIED |
+| W4A4 NVFP4 MMQ on Blackwell (ik #2868) | SKIP | needs sm_120 FP4 tensor cores; fleet is sm_86 and RDNA4; depends on the NVFP4_KS type (A8) |
 
 ## E. Server / speculative wave (ik 35e0be560..308fb08df)
 

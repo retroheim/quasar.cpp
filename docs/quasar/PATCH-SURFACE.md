@@ -85,6 +85,13 @@ Every line we change in a file owned by a source fork is a potential conflict on
   TheTom `emit_mode` dropped), MoE expert cache (`moe_cache_size`; TheTom `moe_cache_mode`, expert
   heat and CUDA/Vulkan/Metal providers dropped), MTP chain (ARC-LAB `n_steps`), lazy-read naming
   (`llama_lazy_mode`), session versions 11/4.
+- **Estimated imatrix** (`llama-quantize --estimate-imatrix`, ik_llama.cpp #2862, own code in
+  `src/llama-quant-estimate.{h,cpp}`, `docs/quasar/IK-TRIAGE-W2-QUANT.md`). Hooks in `llama-quant.cpp`:
+  `llama_quant_estimate_from_weights` (one extra pass on its own loader) and the per-tensor combine in the
+  main loop, `llama_model_quantize_params::estimate_imatrix` (trailing field), the "collapses without an
+  imatrix" warning. Also in `llama-quant.cpp`: `tensor_requires_imatrix` no longer exempts a token
+  embedding / output tensor whose type hard-requires an imatrix (IQ2_XXS, IQ2_XS, IQ1_S), which used to
+  end in `GGML_ASSERT(imatrix != NULL)` (SIGABRT) for a tied embedding under `--pure`. Default off.
 - **Context checkpoint spill** (`--cache-spill-dir`, ik_llama.cpp #2446 idea, own code in
   `tools/server/server-quasar-cache.{h,cpp}`, `[TAG_QUASAR_CKPT_SPILL]`). Hooks in upstream-owned
   files: `server_prompt_cache::spill` + the `copy_kept` call in `server-task.cpp`; in
@@ -139,6 +146,7 @@ from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
 
 | id | ggml_type | source | on disk |
 |---|---|---|---|
+| 40 | NVFP4 (block 64, 4 x UE4M3 sub-scales; per-tensor scale in a `.scale` tensor) | upstream | yes; ik_llama.cpp loads it too (converted to its NVFP4_KS) |
 | 41 | Q1_0 | upstream | yes |
 | 42 | Q2_0 (group 64) | upstream | yes |
 | 43 | *reserved* F8_E4M3 | upstream (not yet in PrismML) | — |
@@ -161,6 +169,8 @@ from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
 | 156 | IQ3_KS | ik_llama (planned) | yes |
 | 157 | IQ2_KL | ik_llama (planned) | yes |
 | 158 | IQ1_KT (trellis) | ik_llama | yes |
+| 159-161 | *refused at load*: ik Q1_0_G128_R8, PQ2_0_R8, PTQ1_0_R8 (row-interleaved repacks) | ik_llama | no |
+| 162-168 | *reserved, refused at load*: ik TQK6, TQK7, TQ2_T, TQP5-7 (runtime ids of the Agention trellis types) and **168 NVFP4_KS** (NVFP4 blocks behind a float row scale; `docs/quasar/IK-TRIAGE-W2-QUANT.md`). `static_assert(GGML_TYPE_COUNT <= 162)` in `gguf.cpp` keeps a new type from taking one | ik_llama | no |
 | | COUNT 144 today → 159 with the ik types | | |
 
 ik_llama runtime-only types (97–99, 136, 147–151) and repacked `_R*` types are never written to or
