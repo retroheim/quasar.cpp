@@ -1,12 +1,16 @@
-// GLM-OCR / GLM4 dense. The NextN/MTP draft head (graph_mtp below, the nextn tensor loading and the trunk
-// hidden-state export) is ported from ik_llama.cpp PR #2814 "glm4: add GLM-OCR support (text, MTP, vision)"
-// (c8873ad5b, Iwan Kawrakow and contributors, MIT). docs/quasar/IK-PORT-GLM-OCR-MTP.md
+// The NextN/MTP draft head of GLM-OCR is ported from ik_llama.cpp PR #2814 (c8873ad5b, Iwan Kawrakow and contributors, MIT), see docs/quasar/IK-PORT-GLM-OCR-MTP.md
 
 #include "models.h"
 
 void llama_model_glm4::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+
+    // nextn_predict_layers is read for every arch (n_layer_nextn); the NextN layers come after the trunk, so a file
+    // that counts all its blocks as NextN layers has no model to speak of
+    if (hparams.n_layer_nextn >= hparams.n_layer_all) {
+        throw std::runtime_error("GLM4: nextn_predict_layers must be < block_count");
+    }
 
     switch (hparams.n_layer()) {
         case 17: type = LLM_TYPE_1B; break; // GLM-OCR
@@ -19,8 +23,7 @@ void llama_model_glm4::load_arch_hparams(llama_model_loader & ml) {
 void llama_model_glm4::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
-    // nextn_predict_layers is read for every arch in llama_model::load_hparams (n_layer_nextn); without it
-    // n_layer_all == n_layer, no layer takes the mtp flags and this is the plain dense GLM4 load
+    // without NextN layers (n_layer_nextn == 0) this is the plain glm4 load
     const auto nf = nextn_flags(ml);
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
@@ -36,7 +39,7 @@ void llama_model_glm4::load_arch_tensors(llama_model_loader & ml) {
     }
 
     for (int i = 0; i < n_layer_all; ++i) {
-        // the NextN layers are only loaded for the MTP draft head (load_mtp), skipped otherwise
+        // the NextN layers are skipped unless load_mtp is set
         const int flags = i < n_layer ? trunk_flags : mtp_flags;
 
         auto & layer = layers[i];
@@ -54,13 +57,13 @@ void llama_model_glm4::load_arch_tensors(llama_model_loader & ml) {
 
         layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, flags);
 
-        // NextN/MTP tensors of the trailing nextn_predict_layers layers
+        // NextN/MTP tensors
         if (i >= n_layer) {
             layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", i), { 2 * n_embd, n_embd }, flags);
             layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM, "weight", i), { n_embd }, flags);
             layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM, "weight", i), { n_embd }, flags);
 
-            // Optional tensors, the draft head falls back to the token embedding / output of the trunk
+            // Optional tensors, the draft head falls back to the trunk tok_embd / output / output_norm
             layer.nextn.embed_tokens     = create_tensor(tn(LLM_TENSOR_NEXTN_EMBED_TOKENS, "weight", i), { n_embd, n_vocab }, flags | TENSOR_NOT_REQUIRED);
             layer.nextn.shared_head_head = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", i), { n_embd, n_vocab }, flags | TENSOR_NOT_REQUIRED);
             layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), { n_embd }, flags | TENSOR_NOT_REQUIRED);
@@ -101,9 +104,7 @@ llama_model_glm4::graph::graph(const llama_model & model, const llm_graph_params
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // With a NextN/MTP block in the file the trunk also exports the hidden state the draft head consumes, and
-    // narrows to the output rows after capturing it when the target wants the hidden state of every row.
-    // Without the block (n_layer_nextn == 0) this graph is exactly the plain GLM4 one.
+    // with a NextN layer the trunk exports the hidden state for the draft head, without one this is the plain glm4 graph
     const bool has_nextn = hparams.n_layer_nextn > 0;
 
     // Only process up to last layer (skip final NextN layer)
@@ -207,9 +208,7 @@ llama_model_glm4::graph::graph(const llama_model & model, const llm_graph_params
     res->t_logits = cur;
 }
 
-// Draft graph of the NextN/MTP block: eh_proj over [enorm(embd(token)), hnorm(h)] where h is the trunk hidden
-// state (llama_get_embeddings_nextn of the target), then one post-norm GLM4 block (same layout as a trunk layer,
-// so the same tensors), then the shared head. Modelled on llama_model_glm4_moe::graph_mtp without the MoE.
+// Draft head: eh_proj over [enorm(embd(token)), hnorm(h)], one post-norm glm4 block, the shared head. Modelled on glm4_moe graph_mtp without the MoE
 llama_model_glm4::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params)
     : llm_graph_context(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "GLM4 MTP requires n_layer_nextn > 0");
@@ -319,7 +318,7 @@ llama_model_glm4::graph_mtp::graph_mtp(const llama_model & model, const llm_grap
         cb(cur, "mtp_attn_out", il);
     }
 
-    // Post-attention norm, then the residual add (post-norm block)
+    // post-norm block: the norm comes before the residual add
     cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_post_attn_norm", il);
 
