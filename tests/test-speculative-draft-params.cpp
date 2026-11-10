@@ -1,4 +1,4 @@
-// the params a draft model is loaded with must not inherit the target's memory placement
+// the params a draft model is loaded with must not inherit the target's memory placement or smart expert reduction (-ser)
 // (ik_llama.cpp PR #2838: "spec: reset draft offload defaults")
 
 // asserts must stay active in Release builds
@@ -28,6 +28,8 @@ static common_params make_target() {
     p.expert_blob_dir   = "/tmp/expert-blobs";
     p.expert_blob_size  = (size_t) 16 << 30;
     p.expert_vram_size  = (size_t) 2 << 30;
+    p.ser_min_experts   = 4; // -ser 4,0.2
+    p.ser_thresh        = 0.2f;
     return p;
 }
 
@@ -40,6 +42,8 @@ static void test_reset_helper() {
     assert(p.expert_blob_dir.empty());
     assert(p.expert_blob_size == 0);
     assert(p.expert_vram_size == 0);
+    assert(p.ser_min_experts  == -1);
+    assert(p.ser_thresh       == 0.0f);
 }
 
 // a separate draft model: the draft's own tensor list replaces the target's, memory tiers are dropped
@@ -61,14 +65,18 @@ static void test_separate_draft_model() {
     assert(draft.expert_blob_dir.empty());
     assert(draft.expert_blob_size == 0);
     assert(draft.expert_vram_size == 0);
+    assert(draft.ser_min_experts  == -1);
+    assert(draft.ser_thresh       == 0.0f);
 
     // the target's params are left alone
     assert(target.tensor_buft_overrides.size() == 2);
     assert(target.moe_cache_size  == ((size_t) 4 << 30));
     assert(target.expert_ram_size == ((size_t) 8 << 30));
+    assert(target.ser_min_experts == 4);
+    assert(target.ser_thresh      == 0.2f);
 }
 
-// no draft model file (MTP or ngram speculation): the memory tiers still never reach the draft context
+// no draft model file (MTP or ngram speculation): the memory tiers and -ser still never reach the draft context
 static void test_no_draft_model() {
     common_params target = make_target();
     assert(!target.speculative.has_dft());
@@ -80,6 +88,8 @@ static void test_no_draft_model() {
     assert(draft.expert_blob_dir.empty());
     assert(draft.expert_blob_size == 0);
     assert(draft.expert_vram_size == 0);
+    assert(draft.ser_min_experts  == -1);
+    assert(draft.ser_thresh       == 0.0f);
 }
 
 int main() {

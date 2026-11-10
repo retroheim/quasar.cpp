@@ -4216,6 +4216,9 @@ void common_speculative_reset_draft_offload_defaults(common_params & params) {
     params.expert_blob_dir.clear();
     params.expert_blob_size = 0;
     params.expert_vram_size = 0;
+    // smart expert reduction is lossy: the draft keeps its own routing, a worse draft only costs accepted tokens
+    params.ser_min_experts = -1;
+    params.ser_thresh      = 0.0f;
 }
 
 common_params common_base_params_to_speculative(const common_params & params) {
