@@ -169,3 +169,10 @@ Eight server, speculative and checkpoint commits triaged on `feat/ik-w2-server`:
 with `--special`, #2838 draft offload reset in `llama-speculative`), one already fixed by design with a regression
 test (#2827, including our B9 spill restore), five not applicable or skipped (#2772, #2853, #2867, #2841, #2824).
 Per-item evidence and the run log: `docs/quasar/IK-TRIAGE-W2-SERVER.md`.
+
+## E2. MoE cache / kernel wave (ik 35e0be560..308fb08df)
+
+MoE cache policy (#2861), the fused up/gate work buffer (#2871), the iqk top-k and FA fixes, threading (#2829), MoE MMQ launch
+(#2831) and the DeepSeek-V4/4.1 fixes are triaged in [IK-TRIAGE-W2-MOE.md](IK-TRIAGE-W2-MOE.md): ClassLRU ported as an opt-in with
+a trace-simulation table, MoE MMQ launch ported as a default-off knob (compile-only), the rest not applicable to our tree with the
+evidence.

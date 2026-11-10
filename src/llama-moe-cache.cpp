@@ -3,6 +3,7 @@
 #include "llama-host-pin.h"
 #include "llama-impl.h"
 #include "llama-model.h"
+#include "llama-moe-cache-policy.h"
 
 #include "ggml-cpp.h"
 
@@ -15,146 +16,8 @@
 
 namespace {
 
-// SLRU of the experts of a group of layers, the slot of each expert is kept in the slot map of its layer
-struct moe_cache_slru {
-    int32_t n_expert = 0;
-    int32_t n_slots  = 0;
-
-    std::vector<int32_t *> slot_map; // [n_layer] data of the slot maps, -1 if the expert is not cached
-    std::vector<int32_t>   key_of;   // [n_slots] il*n_expert + expert, -1 if empty
-
-    // probation and protected LRU lists; hits promote slots to the protected half
-    std::vector<int32_t> prev;
-    std::vector<int32_t> next;
-    int32_t head[2] = { -1, -1 };
-    int32_t tail[2] = { -1, -1 };
-    std::vector<bool> is_protected;
-    int32_t n_protected = 0;
-
-    std::vector<uint32_t> seen; // [n_expert]
-    uint32_t seen_gen = 0;
-    std::vector<int32_t> uniq;
-
-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
-        this->n_expert = n_expert;
-        this->n_slots  = n_slots;
-        slot_map.assign(n_layer, nullptr);
-        key_of.assign(n_slots, -1);
-        prev.resize(n_slots);
-        next.resize(n_slots);
-        for (int32_t s = 0; s < n_slots; ++s) {
-            prev[s] = s - 1;
-            next[s] = s + 1 < n_slots ? s + 1 : -1;
-        }
-        head[0] = 0;
-        tail[0] = n_slots - 1;
-        is_protected.assign(n_slots, false);
-        seen.assign(n_expert, 0);
-    }
-
-    // move slot s to the most recently used end of a segment
-    void move(int32_t s, bool protect) {
-        const bool from = is_protected[s];
-        if (from == protect && s == tail[from]) {
-            return;
-        }
-        if (prev[s] >= 0) {
-            next[prev[s]] = next[s];
-        } else {
-            head[from] = next[s];
-        }
-        if (next[s] >= 0) {
-            prev[next[s]] = prev[s];
-        } else {
-            tail[from] = prev[s];
-        }
-
-        prev[s] = tail[protect];
-        next[s] = -1;
-        if (tail[protect] >= 0) {
-            next[tail[protect]] = s;
-        } else {
-            head[protect] = s;
-        }
-        tail[protect] = s;
-        is_protected[s] = protect;
-        n_protected += int(protect) - int(from);
-    }
-
-    void touch(int32_t s) {
-        move(s, true);
-        if (n_protected > n_slots/2) {
-            move(head[1], false);
-        }
-    }
-
-    int32_t victim(int32_t il) const {
-        for (int segment = 0; segment < 2; ++segment) {
-            for (int32_t s = head[segment]; s >= 0; s = next[s]) {
-                const int32_t key = key_of[s];
-                // keep every expert selected by this request, including earlier fills
-                if (key < 0 || key / n_expert != il || seen[key % n_expert] != seen_gen) {
-                    return s;
-                }
-            }
-        }
-        GGML_ABORT("no SLRU victim");
-    }
-
-    struct fill {
-        int32_t expert;
-        int32_t slot;
-    };
-
-    // give a slot to each expert selected by ids in layer il, evicting from probation first
-    // returns false if the ids select more distinct experts than there are slots
-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, std::vector<fill> & fills, size_t & n_hit) {
-        fills.clear();
-        n_hit = 0;
-
-        if (++seen_gen == 0) {
-            std::fill(seen.begin(), seen.end(), 0);
-            seen_gen = 1;
-        }
-        uniq.clear();
-        for (size_t i = 0; i < n_ids; ++i) {
-            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
-            if (seen[ids[i]] != seen_gen) {
-                seen[ids[i]] = seen_gen;
-                uniq.push_back(ids[i]);
-            }
-        }
-        if (uniq.size() > (size_t) n_slots) {
-            return false;
-        }
-
-        int32_t * slots = slot_map[il];
-
-        // promote hits before choosing victims for misses
-        for (int32_t e : uniq) {
-            if (slots[e] >= 0) {
-                touch(slots[e]);
-                n_hit++;
-            }
-        }
-        // sorted misses usually get consecutive slots, so the uploads can be merged
-        std::sort(uniq.begin(), uniq.end());
-        for (int32_t e : uniq) {
-            if (slots[e] >= 0) {
-                continue;
-            }
-            const int32_t s = victim(il);
-            if (key_of[s] >= 0) {
-                slot_map[key_of[s] / n_expert][key_of[s] % n_expert] = -1;
-            }
-            key_of[s] = il*n_expert + e;
-            slots[e] = s;
-            move(s, false);
-            fills.push_back({ e, s });
-        }
-        return true;
-    }
-};
+using moe_cache_slru     = llama_moe_cache_policy_detail::slru;
+using moe_cache_classlru = llama_moe_cache_policy_detail::classlru;
 
 // gate, up, down or gate_up, down
 static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_layer & layer) {
@@ -209,7 +72,12 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
         size_t host_bytes = 0;
         int32_t n_slots = 0;
-        moe_cache_slru slru;
+        // one of the two, by the policy of the cache; the slot maps of the layers are those of the active one
+        moe_cache_slru     slru;
+        moe_cache_classlru classlru;
+
+        std::vector<int32_t *> & slot_maps(bool use_classlru) { return use_classlru ? classlru.slot_map : slru.slot_map; }
+        const std::vector<int32_t *> & slot_maps(bool use_classlru) const { return use_classlru ? classlru.slot_map : slru.slot_map; }
     };
 
     struct layer {
@@ -240,6 +108,10 @@ struct llama_moe_cache::impl {
 
     int32_t n_expert_used;
 
+    // replacement policy of the slots, --moe-cache-policy
+    llama_moe_cache_policy_detail::kind policy = llama_moe_cache_policy_detail::kind::slru;
+    bool use_classlru() const { return policy == llama_moe_cache_policy_detail::kind::classlru; }
+
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
@@ -261,8 +133,9 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()) {
+    impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size,
+            llama_moe_cache_policy_detail::kind policy) :
+            n_expert_used(model.hparams.n_expert_used_max()), policy(policy), layers(model.layers.size()) {
         if (const char * env = getenv("LLAMA_MOE_CACHE_MAX_BATCH")) {
             max_batch = std::max<int64_t>(1, atoll(env));
         }
@@ -396,7 +269,11 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
-            g.slru.init(model.layers.size(), n_expert, g.n_slots);
+            if (use_classlru()) {
+                g.classlru.init(model.layers.size(), n_expert, g.n_slots);
+            } else {
+                g.slru.init(model.layers.size(), n_expert, g.n_slots);
+            }
             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
             n_tensors_host  += g.layers.size();
         }
@@ -494,7 +371,7 @@ struct llama_moe_cache::impl {
             for (group & g : groups) {
                 for (int32_t il : g.layers) {
                     if (layers[il].slot_map != nullptr) {
-                        g.slru.slot_map[il] = (int32_t *) layers[il].slot_map->data;
+                        g.slot_maps(use_classlru())[il] = (int32_t *) layers[il].slot_map->data;
                     }
                 }
             }
@@ -588,6 +465,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        LLAMA_LOG_INFO("%s: replacement policy: %s\n", __func__, llama_moe_cache_policy_detail::kind_name(policy));
     }
 
     ggml_backend_t backend(int32_t il) const {
@@ -628,7 +506,7 @@ struct llama_moe_cache::impl {
         }
 
         // large batches only read the cache, so the experts used in generation stay in it
-        const int32_t * slots = g.slru.slot_map[b.il];
+        const int32_t * slots = g.slot_maps(use_classlru())[b.il];
         if (slots == nullptr || slots[e] < 0) {
             return 0;
         }
@@ -689,7 +567,11 @@ struct llama_moe_cache::impl {
         ggml_backend_synchronize(backend);
 
         size_t n_hit = 0;
-        if (!g.slru.plan(il, ids.data(), ids.size(), fills, n_hit)) {
+        const bool planned = use_classlru() ?
+                g.classlru.plan(il, ids.data(), ids.size(),
+                    llama_moe_cache_policy_detail::request_tokens(sel, ids.size(), n_expert_used), fills, n_hit) :
+                g.slru.plan(il, ids.data(), ids.size(), fills, n_hit);
+        if (!planned) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
 
@@ -748,8 +630,9 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size) :
-    pimpl(new impl(model, backends, bufts, size)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size,
+        llama_moe_cache_policy_detail::kind policy) :
+    pimpl(new impl(model, backends, bufts, size, policy)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;

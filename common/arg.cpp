@@ -2907,6 +2907,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--moe-cache-policy"}, "NAME",
+        "which expert a miss of the --moe-cache-mib cache evicts: slru (default; recency only), classlru (recency and frequency, "
+        "ported from ik_llama.cpp; keeps frequently used experts when the cache is smaller than the experts of a few tokens, "
+        "see docs/quasar/IK-TRIAGE-W2-MOE.md); lru is accepted as an alias of slru",
+        [](common_params & params, const std::string & value) {
+            if (value != "slru" && value != "lru" && value != "classlru") {
+                throw std::invalid_argument("invalid value: expected slru or classlru");
+            }
+            common_add_expert_opt(params, "moe_cache_policy", value);
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_POLICY"));
+    add_opt(common_arg(
         {"--expert-ram-mib"}, "N",
         "[EXPERIMENTAL] host RAM tier in MiB for the routed experts of MoE models, loaded on demand from the expert blob cache or the model file (default: 0, disabled)",
         [](common_params & params, int value) {

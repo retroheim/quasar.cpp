@@ -97,6 +97,12 @@ Every line we change in a file owned by a source fork is a potential conflict on
 - **Draft offload reset** (ik_llama.cpp #2838): `common_speculative_reset_draft_offload_defaults()` in
   `common/speculative.{h,cpp}`, called by `common_base_params_to_speculative()` and by
   `examples/speculative/speculative.cpp`; test `tests/test-speculative-draft-params.cpp`.
+- **MoE cache replacement policy** (`--moe-cache-policy`, ik_llama.cpp #2861 ported): the SLRU of the upstream
+  `llama_moe_cache` now lives in `src/llama-moe-cache-policy.h` (moved unchanged, plus the opt-in `classlru`) so
+  `tests/test-moe-cache-policy.cpp` drives the production code. Hooks in `src/llama-moe-cache.cpp` (the `group`
+  members, the `plan` call in `copy`, the constructor argument), `src/llama-context.cpp` (reads
+  `moe_cache_policy` from `expert_opts`) and `common/arg.cpp`. If a sync conflicts in `llama-moe-cache.cpp` on the
+  old `moe_cache_slru` struct, take PrismML's body and apply it to the header instead.
 - **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
   per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
   side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).
