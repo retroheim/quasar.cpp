@@ -33,11 +33,60 @@ UNVERIFIED = not measured on our hardware yet. Each port lands with a KLD gate (
 | B2 | CPU AVX2 tiles for Q3_K, IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M | **PORTED** `feat/ik-cpu-tiles` 06d3b0f11; Q2_K dropped (tile 45 vs vec_dot 95 GF/s at n=1) | Correct: test-backend-ops MUL_MAT/MUL_MAT_ID all pass, max rel err vs vec_dot ≤6.4e-6. Scope is n=2-7 only: upstream `GGML_CPU_TILED_MM` already takes n≥8 and n=1 stays vec_dot. Single pinned thread, n=4 GF/s vec_dot→tile: Q3_K 37→45, IQ2_XXS 19→39, IQ2_XS 26→44, IQ2_S 19→34, IQ3_XXS 12→29, IQ3_S 14→27, IQ1_S 21→37, IQ1_M 18→23; Qwen3-1.7B IQ2_XS pp4 at 1 thread 17.9/19.5 vs 11.3/10.0 t/s. **16-thread speed UNVERIFIED**: box loaded (load avg 27-80), interleaved runs varied up to 10x. The shared tile loop changed for the existing types too (outputs still match) | M | quiet-box `test-backend-ops perf` n=2..5, iqk on/off, before merging |
 | B3 | 3-GPU PCIe ring all-reduce for `-sm tensor` | idea port: ik #1092/#1114 as a provider in `allreduce.cu` | ik #1092, 4×3090: +10–15% PP with NCCL+P2P, ~+40% without | M | bench first (C1) |
 | B4 | CPU convert-on-the-fly R8 GEMM for prefill (batch ≥32/expert) | MERGE: keep our small-batch tiles, add ik converters | ik #534 (7950X): IQ4_XS pp512 178→363; #531: IQ2_XS 109→346. ik-vs-ik on Zen4; gain vs upstream CPU_REPACK on Zen3 UNVERIFIED | L | bench Q4_K vs CPU_REPACK first |
-| B5 | Smart expert reduction (`-ser`) | MERGE idea, own impl | ik #239: TG +5–7% at Kmin=4,t=0.2. Fewer experts also means fewer residency misses (UNVERIFIED) | M | KLD (lossy by design) |
+| B5 | Smart expert reduction (`-ser Kmin,t`) | **PORTED, default off** `feat/ik-ser` 93e078b84 (core, env `LLAMA_ARG_SER`), 7fd5bda2b (llama-bench `-ser`); own impl as plain ggml ops, no new kernel. **CPU and Vulkan only; CUDA/HIP get no speedup yet; GPU runs PENDING** | ik #239: TG +5-7% at Kmin=4,t=0.2 (not reproduced here, see B5 notes below). Mechanism: a dropped slot gets weight 0 plus either the id of slot 0 (any backend, no extra residency work) or id -1 (skipped by MUL_MAT_ID/ADD_ID; CPU and Vulkan only). KLD on Qwen3-30B-A3B IQ4_XS: Kmin=6,t=0.1 0.008 (top-1 96.1%), Kmin=4,t=0.2 0.023 (95.0%), Kmin=5,t=0.3 0.042 (93.5%), CPU 4x512. Speed gain UNVERIFIED | M | KLD (lossy by design); per-setting numbers below |
 | B6 | Fused up/gate for iqk types (MMQ + mat-vec) | **PORTED, default on, GPU gate PENDING** `feat/ik-fused-upgate` baa13daec (+ follow-up: `GGML_CUDA_IQK_FUSION=0` A/B knob, MMQ fusion counter); builds sm_86 (nvcc) and HIP gfx1201; run-book docs/quasar/IK-FUSED-UPGATE.md | Root cause: a deliberate `ggml_cuda_is_iqk_type()` reject (`ggml-cuda.cu:2699` shape check, `:3050` MMQ), the `ggml_cuda_mmq_fusion_supported` whitelist (`mmq.cuh:484`) and iqk loaders that ignored `x_gate` (`iqk-mmq.cuh:21`); not a missing instantiation (`mul_mat_q_switch_fusion` already builds `has_fusion` kernels). MMQ is dense only (`mmq.cu:266` "TODO MoE support"); MoE fuses on the mat-vec path (ik #229 `-fmoe` design). Measured: ROCm RX 9070 XT, `MUL_MAT_VEC_FUSION` 12 iqk types, fused mat-vec cases 72/72 match CPU and fire; the 12 MMQ-sized cases cannot fire on HIP; `MUL_MAT` 209/209, `MUL_MAT_ID` 140/140. **Fused MMQ kernels never run; speed and KLD not measured** (GPU use suspended). Two GPU resets while benchmarking on gfx1201 (`llama-bench -p 512`, one with fusion off): not caused by this change, see the doc | S–M | **PENDING on the A4000 (sm_86)**: test-backend-ops fused cases (84 expected), pp512/tg128 `GGML_CUDA_IQK_FUSION=0` vs `1`, KLD on vs off |
 | B7 | IQ1_KT..IQ4_KT trellis types | ADOPT later | ik #616: IQ1_KT 1.92 bpw ≈ IQ2_XXS 2.13 bpw; #113: KT ~0.2 bpw cheaper at equal error; widely used in ubergarm repos. IDs 153-155/158 are free in our tree | L | KLD vs PQ2_0/TQ*_1S on one model |
 | B8 | Server: drop checkpoints before whole states; leave thinking tokens out of slot match | **PORTED** `feat/ik-server-cache` 088ad429b, 2dec13e8e; `--reasoning-tokens` default none. Manual run: 2nd turn f_keep 0.454 → 1.000, no 61 MiB re-cache; 12 unit tests pass | #2641; #1079. Ours: `server-task.cpp:1905` drops whole states only; `server-context.cpp:1817` plain similarity | S each | — |
 | B9 | Context checkpoint spill to Optane | MERGE idea | #2446: ~70 ms disk restore; bit-exactness open (#2433) | S–M | bit-exact vs GDN replay |
+
+### B5 notes: smart expert reduction (`-ser`)
+
+Setup. Qwen3-30B-A3B-Instruct-2507 IQ4_XS (128 experts, top-8), wiki.test.raw, `-c 512`. Primary table: CPU only (`-ngl 0`, 16 threads, 4 chunks), base logits from the same build with SER off. Dropped slots use id -1 (the CPU default). Mean KLD +- stderr, PPL(Q) against base 6.0473 +- 0.516:
+
+| setting | PPL | KLD | KLD p99 | max KLD | top-1 same |
+|---|---:|---:|---:|---:|---:|
+| off (base) | 6.0473 | 0 | 0 | 0 | 100% |
+| `1,1e-6` (graph on, nothing dropped) | 6.0473 | 0.000000 | 0.000037 | 0.000057 | 100.00% |
+| `6,0.1` | 6.0566 | 0.00821 +- 0.00095 | 0.061 | 0.81 | 96.08% |
+| `4,0.2` (ik's recommendation) | 6.1115 | 0.02297 +- 0.00221 | 0.270 | 1.13 | 95.00% |
+| `4,0.2`, `LLAMA_SER_SKIP_IDS=0` (slot-0 ids) | 6.1159 | 0.02316 +- 0.00265 | 0.237 | 1.21 | 94.80% |
+| `5,0.3` | 6.2448 | 0.04231 +- 0.00400 | 0.515 | 2.36 | 93.53% |
+
+The `1,1e-6` row shows the SER graph is exact when it drops nothing. The two `4,0.2` rows agree within the stderr but are not bit-identical: the drop test is a hard threshold, so a last-bit difference (a different row grouping per expert changes the CPU summation order; likely cause, not isolated) flips borderline experts in later layers.
+
+Second data point, Vulkan on the RX 9070 XT, measured before the no-GPU rule (`-ngl 99 -ncmoe 14`, 10 chunks, base PPL 7.5959): `4,0.2` KLD 0.0169 +- 0.0014 (top-1 94.86%); `6,0.1` 0.0029 (97.14%); `5,0.1` 0.0034 (97.33%); `5,0.3` 0.0317 (93.14%). With ids -1 and with slot-0 ids the `4,0.2` run is identical in every digit. The `1,1e-6` run reads 0.0016, not 0: the SER nodes stop the fused softmax+top-k path, and `GGML_VK_DISABLE_FUSION=1` gives 0.001591 for both the base and the `1,1e-6` run (identical down to the max KLD), so that 0.0016 is the Vulkan fusion floor and sits inside every Vulkan SER number above.
+
+SER off is bit-identical to the tree before the change: the logits file written by `llama-perplexity --kl-divergence-base` (Vulkan, 10 chunks, 775 MB) is `cmp`-identical between a build of 5a700694a and this branch. With SER off no node is added (`ids_mm == selected_experts`, `src/llama-graph.cpp:2503`).
+
+Speed. UNVERIFIED. The box ran at load average 55-95 throughout, and repeated runs of the same setting moved by more than any SER effect:
+
+| run | off | `4,0.2` | `6,0.1` | `5,0.3` |
+|---|---:|---:|---:|---:|
+| CPU, 6 threads, tg24, t/s (3 reps each, alternating order) | 11.58, 8.76, 9.78 | 10.04, 10.02 | 7.68 | - |
+| CPU, 6 threads, pp32, t/s | 30.4, 27.9, 32.2 | 25.8, 31.8 | 30.0 | - |
+| Vulkan `-ncmoe 4 -fa 1` pp512, t/s (two orders) | 1423, 1584 | 1500, 1640 | 1563, 1634 | 1474, 1558 |
+| Vulkan `-ncmoe 4 -fa 1` tg128, t/s | 9.3, 11.7 | 9.2, 12.1 | 9.5, 12.3 | 9.6, 11.7 |
+
+An earlier CPU tg8 pair read 5.9 and 9.3 off against 6.9 and 12.8 with `4,0.2` (stddev up to 6.8). All differences are inside the reported stddev (0.3 to 3.7 t/s on tg). Neither ik's +5-7% nor a loss shows up. A 16-thread CPU run read 0.21 t/s tg32, the thread pool starving on the loaded box, so it is dropped. The average number of experts kept per token was not measured.
+
+Why a dropped slot can reuse the id of slot 0 (and when -1 is safe):
+
+| backend | handles -1 in MUL_MAT_ID / ADD_ID | evidence |
+|---|---|---|
+| CPU | yes, writes a zero row | `ggml-cpu.c:2046`, `repack.cpp:5161`, `spacemit/ime.cpp:687`, `ops.cpp:780` (ADD_ID) |
+| Vulkan | yes | `mul_mat_vec_base.glsl:78` (`expert_skip`), `add_id.comp:38`, `ggml-vulkan.cpp:8052` (count_experts zeroes the rows), `:17258` marker `ggml_backend_mul_mat_id_skip_ids` |
+| CUDA / HIP | only for pointer-table nodes (expert residency) | `mmvq.cu:796`, `:1321` return early only `if (use_expert_table)`; `ggml-cuda.cu:3470`, `:3490` clear dst only for table nodes; upstream `test-backend-ops.cpp:1236` `backend_lacks_skipped_ids` treats CUDA/ROCm/MUSA as unable to skip. No marker, so SER uses slot-0 ids there |
+| Metal, SYCL, others | not checked | no marker, so slot-0 ids |
+
+`llama_ser_sched_skips_ids` (`src/llama-ser.cpp:37`) chooses -1 only if every backend in the schedule is CPU/ACCEL or exposes the marker, and only without an MoE offload (`llama-graph.cpp:2510`). `LLAMA_SER_SKIP_IDS=0|1` overrides it. Slot-0 ids make the kept weights and outputs equal to the -1 form (the dropped slot multiplies by weight 0) and keep `selected_experts` valid for the code that indexes by it: the upstream MoE cache turns ids into slots with `get_rows(slot_map, ids)` (`llama-moe-offload.cpp:44`) and expert residency remaps ids per layer (`:129`).
+
+Interaction with residency. By construction a dropped expert is never in the id list, so it cannot cause a residency miss or an upload; the duplicate of slot 0 is already selected. Not run: both offload paths need the GPU (`--moe-cache-mib`, `--expert-ram-mib`), so "fewer misses" stays UNVERIFIED. Found on the way: the copy-experts callback (`llama-context.cpp:4272`) asserted `id >= 0`, so -1 ids aborted any hybrid CPU/GPU run; it now skips -1.
+
+Gaps and follow-ups.
+- CUDA/HIP: correct with slot-0 ids, but the dropped slots are still computed, so no speedup. A speedup needs the non-table MUL_MAT_ID paths to skip -1 (dst clear plus the sorted-id builder in `ggml-cuda.cu`), which ik does in its argsort kernel (`ik argsort.cu:83`). CUDA was not compiled for this branch (no CUDA source touched); the Vulkan build compiled and ran before the no-GPU rule.
+- The SER graph is about a dozen small ops per MoE layer and breaks the fused router path on Vulkan. A fused op (ik's `argsort_thresh`) would remove both.
+- `test-backend-ops -o MUL_MAT_ID` on Vulkan0 was started and killed by the no-GPU rule: no result. On a CPU-only build the harness skips the CPU backend (it is the reference). No file under `ggml/` changed on this branch. `test-ser` (12 cases, ids -1 and slot-0, against a C++ reference) and `test-mul-mat-id-table` (118 cases) pass on CPU.
+- Not supported (SER stays off): LLAMA4, GROVEMOE, and callers that pass their own `selected_experts`.
 
 ## C. Benchmarks needed before deciding
 
