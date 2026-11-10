@@ -2475,9 +2475,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     cb(selected_experts, "ffn_moe_topk", il);
 
     // smart expert reduction (-ser): drop the low-score experts of the sorted top-k, see llama-ser.h
+    // the full descending sort behind the top-k view, for the spare experts of the UNIQUE mode
+    ggml_tensor * ser_sorted = selected_experts->op == GGML_OP_VIEW && selected_experts->src[0] != nullptr &&
+        selected_experts->src[0]->op == GGML_OP_ARGSORT && selected_experts->src[0]->ne[0] >= 2*n_expert_used ?
+        selected_experts->src[0] : nullptr;
     const llama_ser_ids ser_mode = cparams.ser_min_experts >= 0 && cparams.ser_min_experts < n_expert_used &&
         selected_experts_in == nullptr && arch != LLM_ARCH_GROVEMOE && arch != LLM_ARCH_LLAMA4 ?
-        llama_ser_plan(sched, moe_offload != nullptr) : LLAMA_SER_IDS_OFF;
+        llama_ser_plan(sched, moe_offload != nullptr, ser_sorted != nullptr) : LLAMA_SER_IDS_OFF;
     const bool ser_scores_are_probs = selection_probs == probs;
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
@@ -2507,7 +2511,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (!ser_scores_are_probs && gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
             scores = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, selection_probs, 1, n_expert, n_tokens), selected_experts);
         }
-        const llama_ser_result r = llama_ser_build(ctx0, scores, weights, selected_experts,
+        const llama_ser_result r = llama_ser_build(ctx0, scores, weights, selected_experts, ser_sorted,
                 cparams.ser_min_experts, cparams.ser_thresh, ser_mode);
         weights = r.weights;
         ids_mm  = r.ids;

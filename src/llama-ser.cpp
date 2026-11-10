@@ -8,8 +8,8 @@
 #include <string>
 
 llama_ser_result llama_ser_build(ggml_context * ctx, ggml_tensor * scores, ggml_tensor * weights, ggml_tensor * ids,
-        int min_experts, float thresh, llama_ser_ids mode) {
-    GGML_ASSERT(mode == LLAMA_SER_IDS_SKIP || mode == LLAMA_SER_IDS_DUP);
+        ggml_tensor * sorted, int min_experts, float thresh, llama_ser_ids mode) {
+    GGML_ASSERT(mode != LLAMA_SER_IDS_OFF);
 
     const int64_t k        = ids->ne[0];
     const int64_t n_tokens = ids->ne[1];
@@ -35,6 +35,11 @@ llama_ser_result llama_ser_build(ggml_context * ctx, ggml_tensor * scores, ggml_
     ggml_tensor * idf = ggml_cast(ctx, ids, GGML_TYPE_F32);
     if (mode == LLAMA_SER_IDS_SKIP) {
         res.ids = ggml_cast(ctx, ggml_scale_bias(ctx, ggml_mul(ctx, ggml_scale_bias(ctx, idf, 1.0f, 1.0f), keep), 1.0f, -1.0f), GGML_TYPE_I32);
+    } else if (mode == LLAMA_SER_IDS_UNIQUE) {
+        GGML_ASSERT(sorted != nullptr && sorted->ne[0] >= 2*k && sorted->ne[1] == n_tokens);
+        // ranks k..2k-1 of the sort: experts that are not selected, all different
+        ggml_tensor * spare = ggml_cast(ctx, ggml_view_2d(ctx, sorted, k, n_tokens, sorted->nb[1], k*sorted->nb[0]), GGML_TYPE_F32);
+        res.ids = ggml_cast(ctx, ggml_add(ctx, ggml_mul(ctx, ggml_sub(ctx, idf, spare), keep), spare), GGML_TYPE_I32);
     } else {
         ggml_tensor * id0 = ggml_cont(ctx, ggml_view_2d(ctx, idf, 1, n_tokens, idf->nb[1], 0));
         res.ids = ggml_cast(ctx, ggml_add(ctx, ggml_mul(ctx, ggml_sub(ctx, idf, id0), keep), id0), GGML_TYPE_I32);
@@ -57,7 +62,7 @@ llama_ser_caps llama_ser_backend_caps(ggml_backend_dev_t dev) {
     return { false, false };
 }
 
-llama_ser_ids llama_ser_pick_ids(const std::vector<llama_ser_caps> & caps, bool has_offload, const char ** why) {
+llama_ser_ids llama_ser_pick_ids(const std::vector<llama_ser_caps> & caps, bool has_offload, bool can_unique, const char ** why) {
     bool all_skip = !caps.empty();
     bool all_dup  = !caps.empty();
     for (const llama_ser_caps & c : caps) {
@@ -67,18 +72,21 @@ llama_ser_ids llama_ser_pick_ids(const std::vector<llama_ser_caps> & caps, bool 
     if (!has_offload && all_skip) {
         return LLAMA_SER_IDS_SKIP;
     }
+    if (!has_offload && !caps.empty() && can_unique) {
+        return LLAMA_SER_IDS_UNIQUE;
+    }
     if (has_offload && all_dup) {
         return LLAMA_SER_IDS_DUP;
     }
     if (why != nullptr) {
         *why = has_offload ?
-            "the MoE cache / expert residency need valid expert ids, and a backend cannot take a repeated expert id" :
-            "a backend cannot skip expert ids and cannot take a repeated expert id";
+            "the MoE cache / expert residency need valid expert ids without spare experts, and a backend cannot take a repeated expert id" :
+            "a backend cannot skip expert ids and cannot take a repeated expert id, and the sorted expert ids are not available";
     }
     return LLAMA_SER_IDS_OFF;
 }
 
-llama_ser_ids llama_ser_plan(ggml_backend_sched_t sched, bool has_offload) {
+llama_ser_ids llama_ser_plan(ggml_backend_sched_t sched, bool has_offload, bool can_unique) {
     std::vector<llama_ser_caps> caps;
     std::string unfit; // the first backend that takes neither -1 nor repeated ids
     if (sched != nullptr) {
@@ -99,16 +107,27 @@ llama_ser_ids llama_ser_plan(ggml_backend_sched_t sched, bool has_offload) {
             forced = LLAMA_SER_IDS_SKIP;
         } else if (std::strcmp(env, "dup") == 0) {
             forced = LLAMA_SER_IDS_DUP;
+        } else if (std::strcmp(env, "unique") == 0 && can_unique) {
+            forced = LLAMA_SER_IDS_UNIQUE;
         }
     } else if ((env = std::getenv("LLAMA_SER_SKIP_IDS")) != nullptr && env[0] != '\0') {
         forced = std::atoi(env) != 0 ? LLAMA_SER_IDS_SKIP : LLAMA_SER_IDS_DUP;
     }
     if (forced != LLAMA_SER_IDS_OFF) {
+        bool unsafe = false;
+        for (const llama_ser_caps & c : caps) {
+            unsafe = unsafe || (forced == LLAMA_SER_IDS_SKIP && !c.skip_ids) || (forced == LLAMA_SER_IDS_DUP && !c.dup_ids);
+        }
+        static std::atomic<bool> warned_forced(false);
+        if (unsafe && !warned_forced.exchange(true)) {
+            LLAMA_LOG_WARN("%s: LLAMA_SER_IDS forces a mode that a backend of the schedule (%s) does not take, expect wrong output\n",
+                    __func__, unfit.empty() ? "mixed" : unfit.c_str());
+        }
         return forced;
     }
 
     const char * why = nullptr;
-    const llama_ser_ids mode = llama_ser_pick_ids(caps, has_offload, &why);
+    const llama_ser_ids mode = llama_ser_pick_ids(caps, has_offload, can_unique, &why);
     if (mode == LLAMA_SER_IDS_OFF) {
         static std::atomic<bool> warned(false);
         if (!warned.exchange(true)) {

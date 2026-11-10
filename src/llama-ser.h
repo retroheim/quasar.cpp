@@ -12,11 +12,15 @@
 //   - SKIP: -1 (MUL_MAT_ID and ADD_ID write zero rows), only if every backend of the schedule honours it
 //   - DUP:  the id of slot 0, so the token lists that expert twice. CPU and Vulkan take duplicates, CUDA/HIP do not
 //           (ggml-cuda/mmid.cu mm_ids_helper keeps one slot per token and expert), so DUP is for those two only
+//   - UNIQUE: the id at rank k+i of the full descending sort of the router scores, an expert that is not selected for
+//           the token: no id repeats, any backend takes it, the dropped slot still costs a full expert (no speedup) and
+//           the spare expert may not be resident, so it is not used with the MoE cache or expert residency
 // OFF means SER is not applied to the graph (a warning says why)
 enum llama_ser_ids {
     LLAMA_SER_IDS_OFF,
     LLAMA_SER_IDS_SKIP,
     LLAMA_SER_IDS_DUP,
+    LLAMA_SER_IDS_UNIQUE,
 };
 
 struct llama_ser_result {
@@ -26,9 +30,10 @@ struct llama_ser_result {
 
 // scores  - [1, k, n_tokens] router scores of the selected experts, non-increasing along k
 // weights - [1, k, n_tokens] routing weights of the selected experts (before normalization)
-// ids     - [k, n_tokens] selected expert ids
+// ids     - [k, n_tokens] selected expert ids, the first k rows of sorted
+// sorted  - [n_expert, n_tokens] expert ids in descending score order, n_expert >= 2k (UNIQUE only, else may be nullptr)
 llama_ser_result llama_ser_build(ggml_context * ctx, ggml_tensor * scores, ggml_tensor * weights, ggml_tensor * ids,
-        int min_experts, float thresh, llama_ser_ids mode);
+        ggml_tensor * sorted, int min_experts, float thresh, llama_ser_ids mode);
 
 // what a backend does with the ids of MUL_MAT_ID
 struct llama_ser_caps {
@@ -41,9 +46,10 @@ struct llama_ser_caps {
 llama_ser_caps llama_ser_backend_caps(ggml_backend_dev_t dev);
 
 // the mode for a schedule with the given backends; has_offload = MoE cache or expert residency (their slot maps and
-// pointer tables need valid ids, so -1 is out). Writes the reason to *why when the result is OFF
-llama_ser_ids llama_ser_pick_ids(const std::vector<llama_ser_caps> & caps, bool has_offload, const char ** why = nullptr);
+// pointer tables need valid ids, so -1 is out, and a spare expert would be uploaded); can_unique = the sorted ids are
+// available for UNIQUE. Writes the reason to *why when the result is OFF
+llama_ser_ids llama_ser_pick_ids(const std::vector<llama_ser_caps> & caps, bool has_offload, bool can_unique, const char ** why = nullptr);
 
 // llama_ser_pick_ids for the backends of sched, with one warning per process when the result is OFF;
-// LLAMA_SER_IDS=auto|skip|dup forces a mode (LLAMA_SER_SKIP_IDS=1|0 is the old name of skip|dup)
-llama_ser_ids llama_ser_plan(ggml_backend_sched_t sched, bool has_offload);
+// LLAMA_SER_IDS=auto|skip|dup|unique forces a mode (LLAMA_SER_SKIP_IDS=1|0 is the old name of skip|dup)
+llama_ser_ids llama_ser_plan(ggml_backend_sched_t sched, bool has_offload, bool can_unique);
