@@ -74,6 +74,9 @@ struct llama_cparams {
 
     size_t moe_cache_size;
 
+    int32_t ser_min_experts; // smart expert reduction, < 0 = off
+    float   ser_thresh;
+
     uint32_t kv_stream_arena_mib; // TurboQuant block KV streaming: shared CUDA KV + compute arena (MiB), 0 = disabled
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer

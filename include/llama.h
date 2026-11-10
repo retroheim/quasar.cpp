@@ -482,6 +482,11 @@ extern "C" {
         int32_t kv_rot_k;          // 1/0: force attention rotation of K on/off (env LLAMA_ATTN_ROT_K_OVERRIDE)
         int32_t kv_rot_v;          // 1/0: same for V (env LLAMA_ATTN_ROT_V_OVERRIDE)
         int32_t kv_rot_k_nrot;     // K rotation size, 0 = largest power of 2 dividing head_dim (env LLAMA_ATTN_ROT_K_NROT)
+
+        // smart expert reduction (ported from ik_llama.cpp PR #239), lossy: of the top-k routed experts, keep the first
+        // ser_min_experts and every other one whose router score is >= ser_thresh * the top score; ser_min_experts < 0 = off
+        int32_t ser_min_experts;
+        float   ser_thresh;
     };
 
     struct llama_model_tensor_override {

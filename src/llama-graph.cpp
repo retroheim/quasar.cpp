@@ -5,6 +5,7 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
+#include "llama-ser.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -2473,6 +2474,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
+    // smart expert reduction (-ser): drop the low-score experts of the sorted top-k, see llama-ser.h
+    const bool ser = cparams.ser_min_experts >= 0 && cparams.ser_min_experts < n_expert_used &&
+        selected_experts_in == nullptr && arch != LLM_ARCH_GROVEMOE && arch != LLM_ARCH_LLAMA4;
+    const bool ser_scores_are_probs = selection_probs == probs;
+
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
         ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
@@ -2491,6 +2497,22 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
         cb(weights, "ffn_moe_weights_softmax", il);
+    }
+
+    // ids for the expert matmuls; with SER, selected_experts keeps valid ids for the MoE offload
+    ggml_tensor * ids_mm = selected_experts;
+    if (ser) {
+        ggml_tensor * scores = weights;
+        if (!ser_scores_are_probs && gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+            scores = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, selection_probs, 1, n_expert, n_tokens), selected_experts);
+        }
+        const llama_ser_result r = llama_ser_build(ctx0, scores, weights, selected_experts,
+                cparams.ser_min_experts, cparams.ser_thresh, moe_offload == nullptr && llama_ser_sched_skips_ids(sched));
+        weights          = r.weights;
+        selected_experts = r.ids_reuse;
+        ids_mm           = r.ids_skip ? r.ids_skip : r.ids_reuse;
+        cb(weights, "ffn_moe_weights_ser", il);
+        cb(ids_mm, "ffn_moe_ids_ser", il);
     }
 
     if (norm_w) {
@@ -2542,7 +2564,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
-        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s, &moe_layer); // [n_ff*2, n_expert_used, n_tokens]
+        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids_mm, up_exps_s, &moe_layer); // [n_ff*2, n_expert_used, n_tokens]
         cb(gate_up, "ffn_moe_gate_up", il);
 
         if (up_exps_s) {
@@ -2550,7 +2572,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_up_exps_b) {
-            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts);
+            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids_mm);
             cb(gate_up, "ffn_moe_gate_up_biased", il);
         }
 
@@ -2561,7 +2583,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s, &moe_layer); // [n_ff, n_expert_used, n_tokens]
+        up = build_lora_mm_id(up_exps, cur, ids_mm, up_exps_s, &moe_layer); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2569,12 +2591,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (up_exps_b) {
-            up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
+            up = ggml_add_id(ctx0, up, up_exps_b, ids_mm);
             cb(up, "ffn_moe_up_biased", il);
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s, &moe_layer); // [n_ff, n_expert_used, n_tokens]
+            cur = build_lora_mm_id(gate_exps, cur, ids_mm, gate_exps_s, &moe_layer); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -2585,7 +2607,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps_b) {
-            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_experts);
+            cur = ggml_add_id(ctx0, cur, gate_exps_b, ids_mm);
             cb(cur, "ffn_moe_gate_biased", il);
         }
     }
@@ -2701,7 +2723,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur_down = ggml_div(ctx0, ggml_scale(ctx0, cur, f16_safe), col_l2);
         }
 
-        experts = build_lora_mm_id(down_exps, cur_down, selected_experts, down_exps_s, &moe_layer); // [n_embd, n_expert_used, n_tokens]
+        experts = build_lora_mm_id(down_exps, cur_down, ids_mm, down_exps_s, &moe_layer); // [n_embd, n_expert_used, n_tokens]
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
 
@@ -2718,7 +2740,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     if (down_exps_b) {
-        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+        experts = ggml_add_id(ctx0, experts, down_exps_b, ids_mm);
         cb(experts, "ffn_moe_down_biased", il);
     }
 

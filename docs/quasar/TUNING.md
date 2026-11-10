@@ -17,6 +17,7 @@ Nothing here has run on an NVIDIA GPU yet.
 | `-lm`, `LLAMA_LOAD_PINNED` | Load mode. `auto` pins expert weights in host memory when the model fits in free RAM with headroom, so the GPU can DMA from them. | Leave on `auto`. Set `LLAMA_LOAD_PINNED=0` to keep mmap (instant load, no pinning, lower prefill). |
 | `-t N` | CPU threads. | The number of **physical** cores. |
 | `--prefetch-experts MODE` | `off`, `temporal`, `router`, `router+temporal`. Predicts the next layers' experts and loads them early. | `router+temporal` once the RAM or SSD tiers are in play; off by default. Measure on your model. |
+| `-ser Kmin,t` | Smart expert reduction (ik_llama.cpp port). Drops the routed experts whose router score is below `t` x the top score, keeping at least `Kmin`. Lossy, off by default. | Measure KLD first; `docs/quasar/IK-TRIAGE.md` B5 has the Qwen3-30B-A3B numbers. |
 | `--expert-opt K=V,...` | Routing and upload tuning: `route`, `prefill_route`, `prefill_min_tokens`, `upload_mib`, `upload_per_layer`, `heat_decay`, `prefetch_*`, ... | Defaults come from the startup benchmark. Change one at a time. |
 
 ### Free VRAM, not nameplate VRAM
