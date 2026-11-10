@@ -55,6 +55,7 @@ Options:
 * `--leave-output-tensor` leave output.weight un(re)quantized. Increases model size but may also increase quality, especially when requantizing
 * `--pure` disable k-quant mixtures and quantizes all tensors to the same type
 * `--imatrix file_name` use data in file_name as importance matrix for quant optimizations
+* `--estimate-imatrix` derive an importance estimate from the weights alone (ik_llama.cpp PR 2862), added to `--imatrix` at 1/8 of its weight if one is given. For IQ4_KSS, IQ4_KS, IQ3_KS and IQ2_KL it recovers 66-95% of the quality lost by quantizing without an imatrix; it does not rescue IQ2_KS or IQ2_XXS and adds nothing to a real imatrix. See `docs/quasar/IK-TRIAGE-W2-QUANT.md`
 * `--include-weights tensor_name` use importance matrix for this tensor (can be specified multiple times)
 * `--exclude-weights tensor_name` use importance matrix for the tensors **not** specified (include/exclude cannot be mixed)
 * `--output-tensor-type` use a specific quant type for the output.weight tensor
