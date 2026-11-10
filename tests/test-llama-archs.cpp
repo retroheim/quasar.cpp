@@ -14,6 +14,7 @@
 #include "../src/llama-expert-io.h"
 #include "../src/llama-expert-runtime.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -140,6 +141,8 @@ static void usage(char ** argv) {
     LOG("  -r, --expert-residency <dir>\n");
     LOG("                           Check that tiered expert residency gives the same logits (models and the blob\n");
     LOG("                           cache go to <dir>) instead of running backend tests\n");
+    LOG("  -p, --shared-kv-prune    Check that gemma4 gives the same logits whichever rows are outputs (the KV-shared\n");
+    LOG("                           layers only compute the output rows), CPU only, instead of running backend tests\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  -h, --help               Show this help message\n\n");
@@ -171,7 +174,7 @@ static bool host_experts_test(const llm_arch arch) {
     }
 }
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t kv_shared = 0) {
     gguf_context_ptr ret(gguf_init_empty());
     llama_model_saver ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -190,7 +193,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         n_embd = 128;
         n_head = 2;
         n_ff   = 192;
-        n_layer = 5; // need at least 5 for swa_pattern (every 5th is full_attention)
+        n_layer = kv_shared ? 10 : 5; // need at least 5 for swa_pattern (every 5th is full_attention)
     } else if (arch == LLM_ARCH_GEMMA3N) {
         n_embd = 64;
         n_head = 1;
@@ -366,12 +369,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
     } else if (arch == LLM_ARCH_GEMMA4) {
         ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,      n_embd/2);
-        ms.add_kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS,      uint32_t(0));
+        ms.add_kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS,      kv_shared);
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,        n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,      n_embd_head);
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,              10000.0f);
         // SWA pattern: every 5th layer is full attention (matches E2B layer_types)
-        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(5));
+        std::vector<uint32_t> pattern;
+        for (uint32_t il = 0; il < n_layer; il++) {
+            pattern.push_back(il % 5 != 4);
+        }
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
     } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_SPARK2_5 ||
             arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE ||
             arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT) {
@@ -803,6 +810,143 @@ static bool check_causal_attn_toggle(
     }
 
     return ok;
+}
+
+// the logits of a row must not depend on which other rows are outputs, gemma4 only computes the output rows in its KV-shared layers
+static int test_shared_kv_prune(const size_t seed, const float stdev) {
+    const uint32_t n_tokens = 56; // the sliding window of the fixture is 32
+    const uint32_t n_shared = 5; // layers 5..9 of 10 reuse the KV cache of layers 3 (sliding window) and 4 (full)
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_GEMMA4, false, n_shared);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[] = { nullptr }; // CPU only
+    model_params.devices = devs;
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+    if (!model) {
+        throw std::runtime_error("failed to create llama model");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(n_tokens, n_vocab, seed);
+
+    // rows of the tensor "attn_norm" at the first (sliding window, owns KV) and at the last (KV-shared) layer, one entry per ubatch
+    struct shapes_t {
+        std::vector<int64_t> first;
+        std::vector<int64_t> last;
+    } shapes;
+
+    auto cb_eval = [](struct ggml_tensor * t, bool ask, void * user_data) {
+        shapes_t * sh = (shapes_t *) user_data;
+        if (ask) {
+            if (strcmp(t->name, "attn_norm-0") == 0) {
+                sh->first.push_back(t->ne[1]);
+            } else if (strcmp(t->name, "attn_norm-9") == 0) {
+                sh->last.push_back(t->ne[1]);
+            }
+        }
+        return false;
+    };
+
+    // output rows (batch indices) of each run, the first one is the reference with every row an output
+    std::vector<std::vector<uint32_t>> runs;
+    runs.push_back({});
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        runs[0].push_back(i);
+    }
+    runs.push_back({ n_tokens - 1 });
+    runs.push_back({ 0, 7, 8, 21, 40, n_tokens - 1 });
+    runs.push_back({ 3, 20, 45 });
+
+    // a CPU attention with F16 cache rounds the score matrix to F16 for the V matmul, a tiny change upstream can flip such a rounding
+    // an F32 cache has none of that and is the strict check, the others only have to be far below the error of a wrong mask or position
+    struct config_t {
+        llama_flash_attn_type fa;
+        ggml_type             type_kv;
+        double                tol;
+    };
+    const config_t configs[] = {
+        { LLAMA_FLASH_ATTN_TYPE_DISABLED, GGML_TYPE_F32, 1e-8  },
+        { LLAMA_FLASH_ATTN_TYPE_ENABLED,  GGML_TYPE_F16, 1e-6  },
+        { LLAMA_FLASH_ATTN_TYPE_DISABLED, GGML_TYPE_F16, 1e-6  },
+    };
+
+    bool all_ok = true;
+    for (const config_t & cfg : configs) {
+        const llama_flash_attn_type fa = cfg.fa;
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.type_k           = cfg.type_kv;
+        ctx_params.type_v           = cfg.type_kv;
+        ctx_params.n_ctx            = 128;
+        ctx_params.n_ubatch         = 16; // 4 ubatches, the first ones have no output in the first run above
+        ctx_params.n_threads        = 4;
+        ctx_params.n_threads_batch  = 4;
+        ctx_params.flash_attn_type  = fa;
+        ctx_params.cb_eval          = cb_eval;
+        ctx_params.cb_eval_user_data = &shapes;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+
+        std::vector<float> ref;
+        for (size_t r = 0; r < runs.size(); r++) {
+            llama_memory_clear(llama_get_memory(lctx.get()), true);
+            common_batch batch(lctx.get());
+            size_t i_out = 0;
+            for (uint32_t pos = 0; pos < n_tokens; pos++) {
+                const bool out = i_out < runs[r].size() && runs[r][i_out] == pos;
+                i_out += out;
+                batch.add(tokens[pos], pos, 0, out);
+            }
+            shapes.first.clear();
+            shapes.last.clear();
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode batch");
+            }
+
+            double nmse_max = 0.0;
+            uint32_t row_max = 0;
+            std::vector<float> cur;
+            for (const uint32_t row : runs[r]) {
+                const float * l = llama_get_logits_ith(lctx.get(), row);
+                GGML_ASSERT(l != nullptr);
+                cur.insert(cur.end(), l, l + n_vocab);
+                if (r > 0) {
+                    const std::vector<float> a(ref.begin() + (size_t) row*n_vocab, ref.begin() + (size_t) (row + 1)*n_vocab);
+                    const std::vector<float> b(l, l + n_vocab);
+                    const double err = nmse(a, b);
+                    if (err > nmse_max) {
+                        nmse_max = err;
+                        row_max  = row;
+                    }
+                }
+            }
+            if (r == 0) {
+                ref = cur;
+            }
+
+            // every ubatch computes all its rows in the first layer, the last layer only its output rows
+            std::vector<int64_t> exp_first;
+            std::vector<int64_t> exp_last;
+            for (uint32_t lo = 0; lo < n_tokens; lo += ctx_params.n_ubatch) {
+                const uint32_t hi = std::min(n_tokens, lo + ctx_params.n_ubatch);
+                exp_first.push_back(hi - lo);
+                exp_last.push_back(std::count_if(runs[r].begin(), runs[r].end(), [&](uint32_t row) { return row >= lo && row < hi; }));
+            }
+            const bool shapes_ok = shapes.first == exp_first && shapes.last == exp_last;
+            const bool ok = nmse_max < cfg.tol && shapes_ok;
+            all_ok = all_ok && ok;
+            LOG("%s: fa=%s kv=%s run %zu: %zu outputs, nmse_max=%.3e (row %u), last layer rows per ubatch =", __func__,
+                llama_flash_attn_type_name(fa), ggml_type_name(cfg.type_kv), r, runs[r].size(), nmse_max, row_max);
+            for (const int64_t n : shapes.last) {
+                LOG(" %" PRId64, n);
+            }
+            LOG(" %s\n", ok ? "OK" : "FAIL");
+        }
+    }
+    return all_ok ? 0 : 1;
 }
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -1639,6 +1783,7 @@ int main(int argc, char ** argv) {
     float stdev = 0.1f;
     std::string out;
     std::string residency_dir;
+    bool shared_kv_prune = false;
     const char * target_backend = nullptr;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -1701,6 +1846,8 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--shared-kv-prune") == 0) {
+            shared_kv_prune = true;
         } else if (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--backend") == 0) {
             if (i + 1 < argc) {
                 const char * backend_name = argv[++i];
@@ -1732,6 +1879,9 @@ int main(int argc, char ** argv) {
         }
         if (!residency_dir.empty()) {
             return test_expert_residency(arch_filter, seed, stdev, verbosity, residency_dir);
+        }
+        if (shared_kv_prune) {
+            return test_shared_kv_prune(seed, stdev);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

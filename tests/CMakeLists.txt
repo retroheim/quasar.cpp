@@ -269,6 +269,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_SETUP generate-models
     )
 
+    # gemma4 computes only the output rows in its KV-shared layers, the logits must not change
+    llama_test(
+        test-llama-archs
+        NAME test-gemma4-shared-kv-prune
+        LABEL main
+        ARGS --shared-kv-prune -s 1
+    )
+
     # GGUF compatibility with ik_llama.cpp files (unknown type ids, deepseek41 metadata key names)
     llama_build_and_test(test-gguf-ik-compat.cpp ARGS --models "${MODEL_DIR}")
     set_tests_properties(test-gguf-ik-compat PROPERTIES FIXTURES_REQUIRED generate-models)

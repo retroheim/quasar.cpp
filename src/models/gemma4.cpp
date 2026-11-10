@@ -189,7 +189,33 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
     }
 
+    // KV-shared layers do not write the cache, so from the first one on only the output rows are needed
+    // not with the nextn hidden state or layer taps (they need every row), nor with a multi-stream mask
+    const int il_shared = hparams.n_layer_kv_from_start;
+    bool prune_shared = crop_before_nextn(inp_out_ids) && n_outputs < n_tokens &&
+            il_shared > 0 && il_shared < n_layer && inp_pos->ne[0] == n_tokens && inp_attn->self_kq_mask->ne[3] == 1;
+    for (int il = il_shared; il < n_layer && prune_shared; ++il) {
+        prune_shared = !hparams.has_kv(il) && !(il < (int) cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]);
+    }
+    int64_t n_rows = n_tokens;
+
     for (int il = 0; il < n_layer; ++il) {
+        if (prune_shared && il == il_shared) {
+            inpL    = ggml_get_rows(ctx0, inpL, inp_out_ids);
+            inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_pos, 1, n_tokens), inp_out_ids), n_outputs);
+
+            // get_rows returns F32, flash attention needs the F16 mask back
+            auto crop_mask = [&](ggml_tensor * mask) {
+                const bool is_f16 = mask->type == GGML_TYPE_F16;
+                mask = ggml_get_rows(ctx0, mask, inp_out_ids);
+                return is_f16 ? ggml_cast(ctx0, mask, GGML_TYPE_F16) : mask;
+            };
+            inp_attn->self_kq_mask_cnv     = crop_mask(inp_attn->self_kq_mask_cnv);
+            inp_attn->self_kq_mask_swa_cnv = crop_mask(inp_attn->self_kq_mask_swa_cnv);
+
+            n_rows = n_outputs;
+        }
+
         const int64_t n_embd_head = hparams.n_embd_head_k(il);
         GGML_ASSERT(n_embd_head == hparams.n_embd_head_v(il));
 
@@ -220,14 +246,14 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             qkv_fused = build_lora_mm(model.layers[il].wqkv, cur, model.layers[il].wqkv_s);
             cb(qkv_fused, "wqkv", il);
             const int64_t q_dim = n_embd_head * n_head;
-            Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, q_dim, n_tokens, qkv_fused->nb[1], 0));
+            Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, q_dim, n_rows, qkv_fused->nb[1], 0));
         } else {
             Qcur = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s);
         }
         {
             cb(Qcur, "Qcur", il);
 
-            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows);
 
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
@@ -281,9 +307,8 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
                     Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
         }
 
-        // TODO @ngxson : strip unused token right after the last KV layer to speed up prompt processing
         // keep all rows when extracting unmasked nextn embeddings (MTP target needs the hidden state for every token)
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids) && !prune_shared) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -384,7 +409,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * inp_this_layer = gemma4_view_2d_slice(ctx0, inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
             // TODO @ngxson : improve this
-            if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            if ((prune_shared && il >= il_shared) || (il == n_layer - 1 && crop_before_nextn(inp_out_ids))) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
