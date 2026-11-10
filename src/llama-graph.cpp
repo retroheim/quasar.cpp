@@ -2475,8 +2475,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     cb(selected_experts, "ffn_moe_topk", il);
 
     // smart expert reduction (-ser): drop the low-score experts of the sorted top-k, see llama-ser.h
-    const bool ser = cparams.ser_min_experts >= 0 && cparams.ser_min_experts < n_expert_used &&
-        selected_experts_in == nullptr && arch != LLM_ARCH_GROVEMOE && arch != LLM_ARCH_LLAMA4;
+    const llama_ser_ids ser_mode = cparams.ser_min_experts >= 0 && cparams.ser_min_experts < n_expert_used &&
+        selected_experts_in == nullptr && arch != LLM_ARCH_GROVEMOE && arch != LLM_ARCH_LLAMA4 ?
+        llama_ser_plan(sched, moe_offload != nullptr) : LLAMA_SER_IDS_OFF;
     const bool ser_scores_are_probs = selection_probs == probs;
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
@@ -2499,18 +2500,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_softmax", il);
     }
 
-    // ids for the expert matmuls; with SER, selected_experts keeps valid ids for the MoE offload
+    // ids for the expert matmuls
     ggml_tensor * ids_mm = selected_experts;
-    if (ser) {
+    if (ser_mode != LLAMA_SER_IDS_OFF) {
         ggml_tensor * scores = weights;
         if (!ser_scores_are_probs && gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
             scores = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, selection_probs, 1, n_expert, n_tokens), selected_experts);
         }
         const llama_ser_result r = llama_ser_build(ctx0, scores, weights, selected_experts,
-                cparams.ser_min_experts, cparams.ser_thresh, moe_offload == nullptr && llama_ser_sched_skips_ids(sched));
-        weights          = r.weights;
-        selected_experts = r.ids_reuse;
-        ids_mm           = r.ids_skip ? r.ids_skip : r.ids_reuse;
+                cparams.ser_min_experts, cparams.ser_thresh, ser_mode);
+        weights = r.weights;
+        ids_mm  = r.ids;
+        if (ser_mode == LLAMA_SER_IDS_DUP) {
+            selected_experts = r.ids; // the MoE offload below needs ids that are valid expert ids
+        }
         cb(weights, "ffn_moe_weights_ser", il);
         cb(ids_mm, "ffn_moe_ids_ser", il);
     }

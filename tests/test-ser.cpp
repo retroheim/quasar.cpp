@@ -9,8 +9,17 @@
 #include "ggml-cpu.h"
 
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <vector>
+
+// llama-ser.cpp logs through llama_log_internal, which lives in libllama; this test links only ggml
+void llama_log_internal(ggml_log_level, const char * format, ...) {
+    va_list args;
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+}
 
 static constexpr int64_t K        = 8;
 static constexpr int64_t N_TOKENS = 4;
@@ -23,7 +32,8 @@ struct ser_case {
     float thresh;
 };
 
-static int run_case(ggml_backend_t backend, const ser_case & c, bool skip_ids) {
+static int run_case(ggml_backend_t backend, const ser_case & c, llama_ser_ids mode) {
+    const bool skip_ids = mode == LLAMA_SER_IDS_SKIP;
     ggml_init_params ip = { 64*1024*1024, nullptr, true };
     ggml_context * ctx = ggml_init(ip);
 
@@ -35,8 +45,8 @@ static int run_case(ggml_backend_t backend, const ser_case & c, bool skip_ids) {
         ggml_set_input(t);
     }
 
-    const llama_ser_result r = llama_ser_build(ctx, scores, scores, ids, c.min_experts, c.thresh, skip_ids);
-    ggml_tensor * ids_mm = skip_ids ? r.ids_skip : r.ids_reuse;
+    const llama_ser_result r = llama_ser_build(ctx, scores, scores, ids, c.min_experts, c.thresh, mode);
+    ggml_tensor * ids_mm = r.ids;
     ggml_tensor * out = ggml_mul_mat_id(ctx, as, x, ids_mm);   // [N_OUT, K, N_TOKENS]
     out = ggml_mul(ctx, out, r.weights);
     out = ggml_sum_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, out, 1, 0, 2, 3))); // [1, N_OUT, N_TOKENS]
@@ -133,9 +143,37 @@ int main() {
     int n_fail = 0;
     int n_run  = 0;
     for (const ser_case & c : cases) {
-        for (bool skip : { false, true }) {
-            n_fail += run_case(backend, c, skip);
+        for (llama_ser_ids mode : { LLAMA_SER_IDS_DUP, LLAMA_SER_IDS_SKIP }) {
+            n_fail += run_case(backend, c, mode);
             n_run++;
+        }
+    }
+
+    // the mode follows what the backends of the schedule can do with the ids
+    {
+        const llama_ser_caps cpu = llama_ser_backend_caps(ggml_backend_get_device(backend));
+        const llama_ser_caps cuda_like = { false, false }; // CUDA, HIP, MUSA: no -1 on plain nodes, no repeated ids
+        struct { const char * name; std::vector<llama_ser_caps> caps; bool offload; llama_ser_ids want; } plan_cases[] = {
+            { "cpu",                  { cpu },            false, LLAMA_SER_IDS_SKIP },
+            { "cpu + vulkan-like",    { cpu, cpu },       false, LLAMA_SER_IDS_SKIP },
+            { "cpu, offload",         { cpu },            true,  LLAMA_SER_IDS_DUP  },
+            { "cuda-like",            { cuda_like },      false, LLAMA_SER_IDS_OFF  },
+            { "cuda-like + cpu",      { cuda_like, cpu }, false, LLAMA_SER_IDS_OFF  },
+            { "cuda-like, offload",   { cuda_like },      true,  LLAMA_SER_IDS_OFF  },
+            { "no backend",           { },                false, LLAMA_SER_IDS_OFF  },
+        };
+        for (const auto & pc : plan_cases) {
+            const llama_ser_ids got = llama_ser_pick_ids(pc.caps, pc.offload);
+            n_run++;
+            if (got != pc.want) {
+                fprintf(stderr, "  FAIL plan %s: mode %d (want %d)\n", pc.name, (int) got, (int) pc.want);
+                n_fail++;
+            }
+        }
+        n_run++;
+        if (!cpu.skip_ids || !cpu.dup_ids) {
+            fprintf(stderr, "  FAIL the CPU backend must take -1 and repeated ids\n");
+            n_fail++;
         }
     }
     ggml_backend_free(backend);
