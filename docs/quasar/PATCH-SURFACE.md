@@ -91,6 +91,14 @@ Every line we change in a file owned by a source fork is a potential conflict on
   `server-context.cpp` the `ckpt_spill` member, `spill_checkpoint()` calls in `create_checkpoint()`
   and the disk lookup in the checkpoint search of `update_slots()` (the `it` -> `ckpt` pointer
   rewrite). Default off; with the flag unset every hook is a no-op.
+- **gemma4 computes only the output rows in the KV-shared layers** (ik_llama.cpp #2837, graph part;
+  `src/models/gemma4.cpp`, `prune_shared`). If upstream lands its own version of the TODO there,
+  take theirs and keep `test-llama-archs --shared-kv-prune`. The MTP part of #2837 is not ported
+  (the gemma4 assistant still takes the target hidden state of every prompt token).
+- **Ripple / `ricursive`** (ik_llama.cpp #2852): new `src/models/ricursive.cpp`; hooks are the arch
+  enum + name, `LLM_KV_SWIGLU_CLAMP` and `LLM_TENSOR_ATTN_VRES_LAMBDA` (both at the end of their
+  enums), `llama_layer::attn_vres_lambda`, the `llama_model_mapping` case and the NEOX rope case in
+  `llama-model.cpp`, and the gguf-py constants. Tensor and key names equal ik's, keep them.
 - **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
   per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
   side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).
