@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama-moe-cache-policy.h"
 
 #include <map>
 #include <memory>
@@ -13,7 +14,9 @@ struct llama_model;
 class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
-    llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size);
+    // policy: which expert a miss evicts (--moe-cache-policy)
+    llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size,
+            llama_moe_cache_policy_detail::kind policy = llama_moe_cache_policy_detail::kind::slru);
     ~llama_moe_cache();
 
     // the device that caches layer il
