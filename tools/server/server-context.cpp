@@ -1122,6 +1122,9 @@ private:
     // quasar: reasoning-aware prompt matching [TAG_QUASAR_REASONING_STRIP]
     server_reasoning_strip reasoning_strip;
 
+    // quasar: evicted context checkpoints spilled to disk [TAG_QUASAR_CKPT_SPILL]
+    server_ckpt_spill ckpt_spill;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1131,6 +1134,8 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        ckpt_spill.clear(); // quasar: the files belong to this model and context [TAG_QUASAR_CKPT_SPILL]
+
         spec.reset();
         spec_init.reset();
 
@@ -1638,6 +1643,19 @@ private:
                 SRV_WRN("--reasoning-tokens %s: %s - matching raw tokens\n", params_base.reasoning_tokens.c_str(), err.c_str());
             } else if (reasoning_strip.enabled()) {
                 SRV_INF("excluding reasoning spans (tokens %d .. %d) when matching prompts to slots and the prompt cache\n", reasoning_strip.beg, reasoning_strip.end);
+            }
+        }
+
+        // quasar: spill evicted context checkpoints to disk [TAG_QUASAR_CKPT_SPILL]
+        {
+            std::string err;
+            if (!ckpt_spill.init(params_base.cache_spill_dir, (size_t) params_base.cache_spill_max_mib * 1024 * 1024,
+                        server_ckpt_spill_ident(ctx_tgt, ctx_dft), err)) {
+                SRV_ERR("--cache-spill-dir: %s\n", err.c_str());
+                return false;
+            }
+            if (prompt_cache) {
+                prompt_cache->spill = ckpt_spill.enabled() ? &ckpt_spill : nullptr;
             }
         }
 
@@ -2728,6 +2746,13 @@ private:
         return true;
     }
 
+    // quasar: write a checkpoint the slot is about to drop to the spill directory [TAG_QUASAR_CKPT_SPILL]
+    void spill_checkpoint(const server_slot & slot, const common_prompt_checkpoint & ckpt) {
+        if (ckpt_spill.enabled() && !slot.prompt.tokens.has_mtmd) {
+            ckpt_spill.put(slot.prompt.tokens.get_tokens(), ckpt);
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2751,6 +2776,7 @@ private:
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
 
+                spill_checkpoint(slot, *it); // quasar [TAG_QUASAR_CKPT_SPILL]
                 keep_spare(*it);
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
@@ -2767,6 +2793,7 @@ private:
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+            spill_checkpoint(slot, cur); // quasar [TAG_QUASAR_CKPT_SPILL]
             keep_spare(cur);
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
@@ -4253,26 +4280,46 @@ private:
 
                                     bool do_reset = it == slot.prompt.checkpoints.rend();
 
+                                    const common_prompt_checkpoint * ckpt = do_reset ? nullptr : &*it;
+
+                                    // quasar: a spilled checkpoint closer to the shared prefix than any resident one [TAG_QUASAR_CKPT_SPILL]
+                                    common_prompt_checkpoint ckpt_disk;
+                                    const int64_t t_disk = ggml_time_us();
+                                    if (ckpt_spill.enabled() && !slot.prompt.tokens.has_mtmd) {
+                                        const int64_t n_ram = ckpt ? ckpt->n_tokens : 0;
+                                        const auto * e = ckpt_spill.find(slot.prompt.tokens.get_tokens(), n_prefix, [&](const server_ckpt_spill::entry & cur) {
+                                            return cur.n_tokens > n_ram && cur.pos_max <= pos_next && (cur.pos_min < pos_min_thold || cur.pos_min == 0);
+                                        });
+                                        if (e && ckpt_spill.load(*e, slot.prompt.tokens.get_tokens(), ckpt_disk)) {
+                                            ckpt     = &ckpt_disk;
+                                            do_reset = false;
+                                        }
+                                    }
+
                                     if (!do_reset) {
                                         // restore the context checkpoint
-                                        if (!it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                            !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                                            if (it->id_task != -1) {
+                                        if (!ckpt->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                            !ckpt->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                            if (ckpt->id_task != -1) {
                                                 GGML_ABORT("failed to restore context checkpoint\n");
                                             }
-                                            // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
-                                            SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                                            // restored from a slot file or the spill directory, not guaranteed to load - fall back to full prompt re-processing
+                                            SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file or the spill directory\n");
                                             do_reset = true;
                                         }
                                     }
 
                                     if (!do_reset) {
                                         // restore the draft's speculative state
-                                        common_speculative_set_state(spec.get(), slot.id, it->data_spec);
+                                        common_speculative_set_state(spec.get(), slot.id, ckpt->data_spec);
 
-                                        pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
-                                        n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
-                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
+                                        pos_next = std::min(pos_next, std::max(ckpt->pos_min + 1, ckpt->pos_max));
+                                        n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) ckpt->n_tokens);
+                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", ckpt->pos_min, ckpt->pos_max, ckpt->n_tokens, n_past, (float) ckpt->size() / 1024 / 1024);
+                                        if (ckpt == &ckpt_disk) {
+                                            SLT_INF(slot, "restored spilled context checkpoint (n_tokens = %" PRId64 ", n_past = %d, %.3f MiB) in %.2f ms\n",
+                                                    ckpt->n_tokens, n_past, (float) ckpt->size() / 1024 / 1024, (ggml_time_us() - t_disk) / 1000.0);
+                                        }
                                     }
 
                                     if (do_reset) {

@@ -4075,6 +4075,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.reasoning_tokens = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_TOKENS"));
+    // quasar: idea from ik_llama.cpp #2446
+    add_opt(common_arg(
+        {"--cache-spill-dir"}, "PATH",
+        "write context checkpoints that the per-slot limit or the prompt cache limit would drop to this directory, "
+        "and restore them from there on a later prefix match (default: none = drop them)",
+        [](common_params & params, const std::string & value) {
+            params.cache_spill_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_SPILL_DIR"));
+    add_opt(common_arg(
+        {"--cache-spill-max-mib"}, "N",
+        string_format("size limit of --cache-spill-dir in MiB, least recently used files go first (default: %d, 0 = no limit)", params.cache_spill_max_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-spill-max-mib must be non-negative");
+            }
+            params.cache_spill_max_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_SPILL_MAX_MIB"));
     add_opt(common_arg(
         {"--lora-init-without-apply"},
         string_format("load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: %s)", params.lora_init_without_apply ? "enabled" : "disabled"),

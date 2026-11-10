@@ -85,6 +85,12 @@ Every line we change in a file owned by a source fork is a potential conflict on
   TheTom `emit_mode` dropped), MoE expert cache (`moe_cache_size`; TheTom `moe_cache_mode`, expert
   heat and CUDA/Vulkan/Metal providers dropped), MTP chain (ARC-LAB `n_steps`), lazy-read naming
   (`llama_lazy_mode`), session versions 11/4.
+- **Context checkpoint spill** (`--cache-spill-dir`, ik_llama.cpp #2446 idea, own code in
+  `tools/server/server-quasar-cache.{h,cpp}`, `[TAG_QUASAR_CKPT_SPILL]`). Hooks in upstream-owned
+  files: `server_prompt_cache::spill` + the `copy_kept` call in `server-task.cpp`; in
+  `server-context.cpp` the `ckpt_spill` member, `spill_checkpoint()` calls in `create_checkpoint()`
+  and the disk lookup in the checkpoint search of `update_slots()` (the `it` -> `ckpt` pointer
+  rewrite). Default off; with the flag unset every hook is a no-op.
 - **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
   per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
   side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).

@@ -1824,7 +1824,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ server_prompt_checkpoints_copy_kept(prompt.checkpoints, ckpt_drop), // quasar
+            /*.checkpoints =*/ server_prompt_checkpoints_copy_kept(prompt.checkpoints, ckpt_drop, &prompt.tokens, spill), // quasar
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
