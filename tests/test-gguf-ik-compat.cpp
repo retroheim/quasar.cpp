@@ -2,6 +2,8 @@
 //   1. a tensor whose ggml type id has no implementation in this build is rejected cleanly by the GGUF reader
 //   2. a deepseek41 model with ik_llama.cpp metadata key names (and without the kv / index source layer arrays)
 //      loads through the key alias shim and produces the same logits as the original
+//   3. ik_llama.cpp's NVFP4_KS (type id 168, NVFP4 blocks behind a float row scale) and the other ik ids above this
+//      build's type range are refused with a message naming the type; mainline NVFP4 (type 40) loads
 //
 // usage: test-gguf-ik-compat [--models <dir with deepseek41-moe.gguf from test-llama-archs -o>]
 
@@ -120,6 +122,56 @@ static void test_agention_trellis_guard() {
             }
             std::filesystem::remove(path);
         }
+    }
+}
+
+static std::string g_log;
+
+static void capture_log(enum ggml_log_level, const char * text, void *) {
+    g_log += text;
+}
+
+// ik_llama.cpp ids 159-168 (R8 repacks, Agention trellis types, NVFP4_KS) must never be read as one of our types. NVFP4_KS = 168
+// stores a float row scale in front of every row, so decoding it as anything else gives garbage without an error.
+// Mainline NVFP4 is type 40 in both trees; it is the native NVFP4 here (its per-tensor scale is a separate ".scale" tensor).
+static void test_nvfp4_ids() {
+    for (int32_t type_id = 159; type_id <= 168; ++type_id) {
+        const std::string path = tmp_dir() + "/test-gguf-ik-compat-nvfp4-" + std::to_string(type_id) + ".gguf";
+        CHECK(write_gguf_with_type(path, type_id), "could not write test gguf for type %d", type_id);
+        g_log.clear();
+        ggml_log_set(capture_log, nullptr);
+        gguf_init_params gp = { true, nullptr };
+        gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+        ggml_log_set(nullptr, nullptr);
+        CHECK(g == nullptr, "gguf with ik type %d was accepted", type_id);
+        if (g) {
+            gguf_free(g);
+        }
+        CHECK(g_log.find("ik_llama.cpp") != std::string::npos, "type %d: error does not name ik_llama.cpp: %s", type_id, g_log.c_str());
+        if (type_id == 168) {
+            CHECK(g_log.find("NVFP4_KS") != std::string::npos, "type 168: error does not name NVFP4_KS: %s", g_log.c_str());
+        }
+        std::filesystem::remove(path);
+    }
+
+    // mainline NVFP4 loads as our NVFP4, with and without an ik trellis tag (the tag only concerns ids 144-149)
+    for (bool trellis : { false, true }) {
+        const std::string path = tmp_dir() + "/test-gguf-ik-compat-nvfp4-40.gguf";
+        CHECK(write_gguf_with_type(path, GGML_TYPE_NVFP4, trellis), "could not write test gguf for type 40");
+        gguf_init_params gp = { true, nullptr };
+        ggml_context * meta = nullptr;
+        gp.ctx = &meta;
+        gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+        CHECK(g != nullptr, "mainline NVFP4 (type 40) gguf was rejected (trellis tag %d)", (int) trellis);
+        if (g) {
+            const ggml_tensor * t = ggml_get_tensor(meta, "ik_guard_tensor");
+            CHECK(t != nullptr && t->type == GGML_TYPE_NVFP4, "type 40 did not load as GGML_TYPE_NVFP4");
+            gguf_free(g);
+        }
+        if (meta) {
+            ggml_free(meta);
+        }
+        std::filesystem::remove(path);
     }
 }
 
@@ -265,6 +317,7 @@ int main(int argc, char ** argv) {
 
     test_unknown_type_guard();
     test_agention_trellis_guard();
+    test_nvfp4_ids();
     if (!models_dir.empty()) {
         test_deepseek41_ik_keys(models_dir);
     }
