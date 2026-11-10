@@ -25,7 +25,8 @@ All ports live on `feat/ik-ports-2026-11` (not pushed, not on `main`). CPU: `cte
 | wave 2: `--moe-cache-policy classlru` | in, **opt-in** | A4000: identical text, hit rate +0..+2.9 pts, no speed claim |
 | wave 2: `--estimate-imatrix` | in, off | `IK-TRIAGE-W2-QUANT.md` KLD tables |
 | ik #2834 IQ4_KSS fix | rejected | KLD worse |
-| Xing4 arch (~800 lines), GLM-OCR MTP (~160 lines) | skipped, planned | `IK-TRIAGE-W2-MODELS.md` |
+| Xing4.0 arch `xing4_0` (#2832, #2847, #2863, #2866) | in (5 commits, additive); HF converter and MTP layer not ported; **correctness vs a real checkpoint UNVERIFIED** | 20 random-weight fixtures vs ik's own `llama-perplexity` agree to 3e-6..8e-5 per chunk (1.7e-4 on a saturated-clamp fixture); `test-llama-archs` 144/144; A4000 vs CPU NMSE 1.7e-8; `IK-PORT-XING4.md` |
+| GLM-OCR MTP draft head (#2814) | in (5 commits); no behaviour change without a nextn layer (byte-identical logits); **accept rate / speedup UNVERIFIED** (no real checkpoint) | draft-head logits vs ik 1.3e-8..1.6e-8 NMSE, top-1 24/24; CPU vs A4000 1.1e-7; `test-glm-ocr-mtp` 62 checks CPU / 86 with CUDA0; `IK-PORT-GLM-OCR-MTP.md` |
 
 Known limits found on the way: a token whose top-k lists one expert twice breaks the CUDA MMQ `MUL_MAT_ID` path (wrong output, sometimes
 an illegal read) on base `main` as well, so `-ser` avoids repeated ids on CUDA/HIP/MUSA; the PTQ1_0 fused `glu_op=6, m=1` case is wrong
