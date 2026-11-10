@@ -1977,14 +1977,15 @@ static bool ggml_cuda_mmq_requant_enabled() {
     return enabled;
 }
 
-// GGML_CUDA_MMQ_ID_BLOCKS=1 launches the MoE MMQ with one block per row tile and expert instead of one block per SM
-// (ik_llama.cpp PR 2831, +3..18% prefill on GB10 and RTX 4070 there; never run on a GPU here, run-book in
-// docs/quasar/IK-TRIAGE-W2-MOE.md). Default off: the tiles are the same but the K sums of tiles that the stream-k
-// split in two are no longer added by the fixup, so results can differ in the last bits.
+// The MoE MMQ (NVIDIA) launches one block per row tile and expert instead of one block per SM (ik_llama.cpp PR 2831);
+// GGML_CUDA_MMQ_ID_BLOCKS=0 goes back to the stream-k grid. The tiles are the same but the K sums of tiles that the
+// stream-k split in two are no longer added by the fixup, so results can differ in the last bits. Run on an RTX A4000
+// (sm_86, docs/quasar/IK-GPU-GATE-A4000.md): whole-op MUL_MAT_ID 1421/1421 either way, KLD identical (max 3.6e-5),
+// Qwen3-30B-A3B shapes pp512 +3.0%, pp2048 +2.5%, tg and small batches flat.
 static bool ggml_cuda_mmq_id_blocks_enabled() {
     static const bool enabled = [] {
         const char * s = getenv("GGML_CUDA_MMQ_ID_BLOCKS");
-        return s != nullptr && atoi(s) != 0;
+        return s == nullptr || atoi(s) != 0;
     }();
     return enabled;
 }

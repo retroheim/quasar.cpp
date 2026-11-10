@@ -3051,13 +3051,14 @@ static bool ggml_cuda_iqk_fusion_enabled() {
     return enabled;
 }
 
-// GGML_CUDA_IQK_MMQ_FUSION=1 opts in to the fused up/gate MMQ kernels of the ik_llama.cpp quant types. Default off: those
-// kernels have compiled for sm_86 but never run on a GPU (docs/quasar/IK-FUSED-UPGATE.md); the mat-vec fusion is not
-// affected by this knob. Flip the default once the run-book on the A4000 passes.
+// The fused up/gate MMQ kernels of the ik_llama.cpp quant types are on by default; GGML_CUDA_IQK_MMQ_FUSION=0 turns them
+// off (the mat-vec fusion is not affected by this knob). Run on an RTX A4000 (sm_86, docs/quasar/IK-GPU-GATE-A4000.md):
+// 84/84 MUL_MAT_VEC_FUSION cases, mean KLD bit-identical to the unfused graph on IQ4_KS, IQ3_K and IQ2_KL, pp512 +4.5% to
+// +12.5% on four models and no slower cell.
 static bool ggml_cuda_iqk_mmq_fusion_enabled() {
     static const bool enabled = [] {
         const char * s = getenv("GGML_CUDA_IQK_MMQ_FUSION");
-        return s != nullptr && atoi(s) != 0;
+        return s == nullptr || atoi(s) != 0;
     }();
     return enabled;
 }
