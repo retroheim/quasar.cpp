@@ -642,6 +642,9 @@ struct llama_layer {
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
 
+    // ricursive: sigmoid of it blends the token embeddings into the V input
+    struct ggml_tensor * attn_vres_lambda = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;

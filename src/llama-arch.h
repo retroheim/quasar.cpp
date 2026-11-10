@@ -176,6 +176,7 @@ enum llm_arch {
     LLM_ARCH_K2_HORIZON,
     LLM_ARCH_BEAM,
     LLM_ARCH_KOLIBRI1,
+    LLM_ARCH_RICURSIVE,
     LLM_ARCH_UNKNOWN,
 };
 
@@ -514,6 +515,8 @@ enum llm_kv {
     LLM_KV_DENSE_2_FEAT_OUT,
     LLM_KV_DENSE_3_FEAT_IN,
     LLM_KV_DENSE_3_FEAT_OUT,
+
+    LLM_KV_SWIGLU_CLAMP, // ricursive
 };
 
 enum llm_tensor {
@@ -873,6 +876,7 @@ enum llm_tensor {
     LLM_TENSOR_LILICORR_ANCHOR_OUT_HEAD,
     LLM_TENSOR_ATTN_V_GATE,
     LLM_TENSOR_ATTN_V_EXPS,
+    LLM_TENSOR_ATTN_VRES_LAMBDA, // ricursive
 };
 
 
