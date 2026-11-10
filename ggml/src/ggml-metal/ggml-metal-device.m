@@ -1566,7 +1566,7 @@ static bool ggml_metal_supports_mul_mat_op(
     return mm_path;
 }
 
-// The ik_llama.cpp quant types (Q6_0, IQ*_K, IQ*_KS, IQ4_KSS, IQ2_KL) have no Metal kernels: report
+// The ik_llama.cpp quant types (Q6_0, IQ*_K, IQ*_KS, IQ4_KSS, IQ2_KL, IQ*_KT) have no Metal kernels: report
 // them unsupported for every op so the scheduler keeps them on the CPU instead of failing at
 // pipeline lookup.
 static bool ggml_metal_type_is_iqk(enum ggml_type type) {
@@ -1583,6 +1583,10 @@ static bool ggml_metal_type_is_iqk(enum ggml_type type) {
         case GGML_TYPE_IQ5_KS:
         case GGML_TYPE_IQ3_KS:
         case GGML_TYPE_IQ2_KL:
+        case GGML_TYPE_IQ1_KT:
+        case GGML_TYPE_IQ2_KT:
+        case GGML_TYPE_IQ3_KT:
+        case GGML_TYPE_IQ4_KT:
             return true;
         default:
             return false;

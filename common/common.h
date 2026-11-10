@@ -631,6 +631,8 @@ struct common_params {
     int32_t  kv_rot_k            = -1;
     int32_t  kv_rot_v            = -1;
     int32_t  kv_rot_k_nrot       = -1;
+    int32_t  ser_min_experts     = -1;       // smart expert reduction (-ser Kmin,t), -1 = off
+    float    ser_thresh          = 0.0f;
 
     // path to a K-cache mean-centering bias file (GGUF), or empty to disable.
     // only takes effect when cache_type_k == GGML_TYPE_Q4_0; see docs/kv-mean-center.md
@@ -761,6 +763,9 @@ struct common_params {
     std::string media_path; // path to directory for loading media files
 
     float slot_prompt_similarity = 0.1f;
+    std::string reasoning_tokens = "none"; // quasar: reasoning span excluded from slot/prompt cache matching (none, auto, BEGIN,END)
+    std::string cache_spill_dir;              // quasar: spill evicted context checkpoints to this directory, empty = off
+    int32_t     cache_spill_max_mib = 8192;   // quasar: size limit of the spill directory in MiB, 0 = no limit
 
     // batched-bench params
     bool is_pp_shared   = false;

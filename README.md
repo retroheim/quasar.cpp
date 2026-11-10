@@ -126,7 +126,7 @@ tested batch size and with each route forced. The one deliberate exception is th
 
 ### 🧊 Quantization
 - **PrismML ternary / 2-bit**: `PTQ1_0`, `PQ2_0` (group-128), upstream `Q1_0`, `Q2_0`
-- **ik_llama family**: `Q6_0`, `IQ2_K`…`IQ6_K`, `IQ*_KS`, `IQ4_KSS`, `IQ2_KL` at ik's type IDs,
+- **ik_llama family**: `Q6_0`, `IQ2_K`…`IQ6_K`, `IQ*_KS`, `IQ4_KSS`, `IQ2_KL`, trellis `IQ1_KT`…`IQ4_KT` at ik's type IDs,
   so ik GGUFs load unchanged; checked byte-for-byte against an ik build
 - **TurboQuant weights**: `TQ3_1S`, `TQ4_1S`, ConvRot `Q8/Q5/Q6_CR`
 - **Quant-mix planner**: machine + model → per-tensor plan, `llama-quantize` command and server
@@ -324,7 +324,7 @@ python3 tools/quant-plan/llama-quant-plan.py \
 | `*-Q2_0.gguf` (group-64) | 42 | Official upstream format; loads here and on mainline |
 | legacy `*-Q2_0.gguf` (group-128 at id 42) | — | Older model repos; detected and rejected with a hint |
 
-ik_llama GGUFs with `IQ*_K`, `IQ*_KS` or `IQ2_KL` tensors load unchanged.
+ik_llama GGUFs with `IQ*_K`, `IQ*_KS`, `IQ2_KL` or `IQ*_KT` tensors load unchanged (trellis rows must be a multiple of 256).
 
 </details>
 
@@ -340,6 +340,7 @@ The short version. [TUNING.md](docs/quasar/TUNING.md) has worked examples per ri
 | Knob | What to set | Why |
 |---|---|---|
 | `--moe-cache-mib` | At most the **free** VRAM left after weights, KV and compute buffers (check `nvidia-smi` / `radeontop` with your desktop running). With several GPUs it is split like the layers, or per device when `--expert-ram-mib` is set. | A cache that spills out of VRAM is silently slower. On a shared 16 GB card, 8 GB gave 40 tok/s and 12 GB gave 18. Quasar clamps to measured free VRAM and warns, but leave headroom. |
+| `--moe-cache-policy` | Default `slru`. Try `classlru` if the cache is smaller than about 30% of the experts or you serve several parallel slots, and compare the exit-log hit rate and tg. | Which expert a cache miss evicts. SLRU only knows recency, so a cache smaller than what one ubatch touches in all layers hits 0%; ClassLRU also counts use. In trace simulation +1.4 to +4.6 points hit rate at 10-30% and no collapse below; GPU speed not yet measured, see [IK-TRIAGE-W2-MOE.md](docs/quasar/IK-TRIAGE-W2-MOE.md). |
 | `--expert-ram-mib` | The RAM tier: roughly 60 to 80% of RAM you can spare after the OS, other apps and the model's non-expert weights. | It holds warm experts. Too large and the box swaps; the tier references the model's pages when it can, so it does not double memory. |
 | `--expert-blob-dir`, `--expert-blob-mib` | Only if you have a second fast SSD (Optane or a spare NVMe). Directory on that drive and a capacity you can spare. | Keeps experts evicted from RAM so the next miss reads the SSD cache instead of the model file. Skip it on a single drive. |
 | `-lm` (load mode) | Default `auto`: when the model fits in free RAM with headroom, expert weights load into **pinned** memory so the GPU can DMA from them. Force off with `LLAMA_LOAD_PINNED=0`. | Roughly doubled prefill in our test (565 to 1,163 t/s). Trade-off: slower load (about 23 s for 15.6 GB), and pinned pages cannot be reclaimed or swapped, so they do not show in RSS. |

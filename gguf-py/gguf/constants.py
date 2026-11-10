@@ -168,6 +168,7 @@ class Keys:
         EMBD_LENGTH_PER_LAYER_INP         = "{arch}.embedding_length_per_layer_input"
         SWIGLU_CLAMP_EXP                  = "{arch}.swiglu_clamp_exp"
         SWIGLU_CLAMP_SHEXP                = "{arch}.swiglu_clamp_shexp"
+        SWIGLU_CLAMP                      = "{arch}.swiglu_clamp"
         HIDDEN_ACT                        = "{arch}.hidden_activation"
         DENSE_FEAT_IN_SIZE                = "{arch}.{dense}_feat_in"
         DENSE_FEAT_OUT_SIZE               = "{arch}.{dense}_feat_out"
@@ -731,6 +732,7 @@ class MODEL_ARCH(IntEnum):
     POCKETTTS        = auto()
     K2HORIZON        = auto()
     KOLIBRI1         = auto()
+    RICURSIVE        = auto()
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):
@@ -781,6 +783,7 @@ class MODEL_TENSOR(IntEnum):
     ATTN_ROT_EMBD        = auto()
     ATTN_SINKS           = auto()
     ATTN_GATE            = auto()
+    ATTN_VRES_LAMBDA     = auto()
     ATTN_RESID_ALPHA     = auto()
     ATTN_RESID_BETA      = auto()
     FFN_GATE_INP         = auto()
@@ -1579,6 +1582,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.POCKETTTS:        "pockettts",
     MODEL_ARCH.K2HORIZON:        "k2-horizon",
     MODEL_ARCH.KOLIBRI1:         "kolibri1",
+    MODEL_ARCH.RICURSIVE:        "ricursive",
 }
 
 VISION_PROJECTOR_TYPE_NAMES: dict[VISION_PROJECTOR_TYPE, str] = {
@@ -1631,6 +1635,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ATTN_ROT_EMBD:             "blk.{bid}.attn_rot_embd",
     MODEL_TENSOR.ATTN_SINKS:                "blk.{bid}.attn_sinks",
     MODEL_TENSOR.ATTN_GATE:                 "blk.{bid}.attn_gate",
+    MODEL_TENSOR.ATTN_VRES_LAMBDA:          "blk.{bid}.attn_vres_lambda",
     MODEL_TENSOR.ATTN_RESID_ALPHA:          "blk.{bid}.attn_resid_alpha",
     MODEL_TENSOR.ATTN_RESID_BETA:           "blk.{bid}.attn_resid_beta",
     MODEL_TENSOR.ATTN_Q_NORM:               "blk.{bid}.attn_q_norm",
@@ -6292,6 +6297,26 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_UP_SHEXP,
         MODEL_TENSOR.FFN_DOWN_SHEXP,
     ],
+    MODEL_ARCH.RICURSIVE: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_VRES_LAMBDA,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_POST_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+    ],
 }
 
 # tensors that will not be serialized
@@ -6452,8 +6477,12 @@ class GGMLQuantizationType(IntEnum):
     IQ2_KS  = 145
     IQ4_KSS = 146
     IQ5_KS  = 152
+    IQ2_KT  = 153
+    IQ3_KT  = 154
+    IQ4_KT  = 155
     IQ3_KS  = 156
     IQ2_KL  = 157
+    IQ1_KT  = 158
     TQ3_1S  = 45
     TQ4_1S  = 46
     Q8_CR   = 48
@@ -6537,6 +6566,10 @@ class LlamaFileType(IntEnum):
     MOSTLY_IQ5_KS        = 162  # except 1d tensors
     MOSTLY_IQ3_KS        = 163  # except 1d tensors
     MOSTLY_IQ2_KL        = 155  # except 1d tensors
+    MOSTLY_IQ1_KT        = 156  # except 1d tensors
+    MOSTLY_IQ2_KT        = 164  # except 1d tensors (ik_llama.cpp: 151)
+    MOSTLY_IQ3_KT        = 165  # except 1d tensors (ik_llama.cpp: 152)
+    MOSTLY_IQ4_KT        = 166  # except 1d tensors (ik_llama.cpp: 153)
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -6725,6 +6758,10 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.IQ5_KS:  (256, 168),
     GGMLQuantizationType.IQ3_KS:  (256, 102),
     GGMLQuantizationType.IQ2_KL:  (256, 86),
+    GGMLQuantizationType.IQ1_KT:  (256, 56),
+    GGMLQuantizationType.IQ2_KT:  (256, 68),
+    GGMLQuantizationType.IQ3_KT:  (256, 100),
+    GGMLQuantizationType.IQ4_KT:  (256, 128),
 }
 
 # row_meta_size from the ggml.c type traits; ggml_row_size() adds it once per row
@@ -6735,6 +6772,10 @@ GGML_ROW_META_SIZES: dict[GGMLQuantizationType, int] = {
     GGMLQuantizationType.IQ4_KS:  4,
     GGMLQuantizationType.IQ4_KSS: 4,
     GGMLQuantizationType.IQ5_KS:  4,
+    GGMLQuantizationType.IQ1_KT:  4,
+    GGMLQuantizationType.IQ2_KT:  4,
+    GGMLQuantizationType.IQ3_KT:  4,
+    GGMLQuantizationType.IQ4_KT:  4,
 }
 
 

@@ -85,6 +85,39 @@ Every line we change in a file owned by a source fork is a potential conflict on
   TheTom `emit_mode` dropped), MoE expert cache (`moe_cache_size`; TheTom `moe_cache_mode`, expert
   heat and CUDA/Vulkan/Metal providers dropped), MTP chain (ARC-LAB `n_steps`), lazy-read naming
   (`llama_lazy_mode`), session versions 11/4.
+- **Estimated imatrix** (`llama-quantize --estimate-imatrix`, ik_llama.cpp #2862, own code in
+  `src/llama-quant-estimate.{h,cpp}`, `docs/quasar/IK-TRIAGE-W2-QUANT.md`). Hooks in `llama-quant.cpp`:
+  `llama_quant_estimate_from_weights` (one extra pass on its own loader) and the per-tensor combine in the
+  main loop, `llama_model_quantize_params::estimate_imatrix` (trailing field), the "collapses without an
+  imatrix" warning. Also in `llama-quant.cpp`: `tensor_requires_imatrix` no longer exempts a token
+  embedding / output tensor whose type hard-requires an imatrix (IQ2_XXS, IQ2_XS, IQ1_S), which used to
+  end in `GGML_ASSERT(imatrix != NULL)` (SIGABRT) for a tied embedding under `--pure`. Default off.
+- **Context checkpoint spill** (`--cache-spill-dir`, ik_llama.cpp #2446 idea, own code in
+  `tools/server/server-quasar-cache.{h,cpp}`, `[TAG_QUASAR_CKPT_SPILL]`). Hooks in upstream-owned
+  files: `server_prompt_cache::spill` + the `copy_kept` call in `server-task.cpp`; in
+  `server-context.cpp` the `ckpt_spill` member, `spill_checkpoint()` calls in `create_checkpoint()`
+  and the disk lookup in the checkpoint search of `update_slots()` (the `it` -> `ckpt` pointer
+  rewrite). Default off; with the flag unset every hook is a no-op.
+- **EOG text stays out of the response** (ik_llama.cpp #2828): `process_token()` in
+  `tools/server/server-context.cpp` clears `text_to_send` of an end-of-generation token unless it is in
+  the request's `preserved_tokens`. Upstream renders the piece with `--special`. Keep the hook on a sync.
+- **Draft offload reset** (ik_llama.cpp #2838): `common_speculative_reset_draft_offload_defaults()` in
+  `common/speculative.{h,cpp}`, called by `common_base_params_to_speculative()` and by
+  `examples/speculative/speculative.cpp`; test `tests/test-speculative-draft-params.cpp`.
+- **MoE cache replacement policy** (`--moe-cache-policy`, ik_llama.cpp #2861 ported): the SLRU of the upstream
+  `llama_moe_cache` now lives in `src/llama-moe-cache-policy.h` (moved unchanged, plus the opt-in `classlru`) so
+  `tests/test-moe-cache-policy.cpp` drives the production code. Hooks in `src/llama-moe-cache.cpp` (the `group`
+  members, the `plan` call in `copy`, the constructor argument), `src/llama-context.cpp` (reads
+  `moe_cache_policy` from `expert_opts`) and `common/arg.cpp`. If a sync conflicts in `llama-moe-cache.cpp` on the
+  old `moe_cache_slru` struct, take PrismML's body and apply it to the header instead.
+- **gemma4 computes only the output rows in the KV-shared layers** (ik_llama.cpp #2837, graph part;
+  `src/models/gemma4.cpp`, `prune_shared`). If upstream lands its own version of the TODO there,
+  take theirs and keep `test-llama-archs --shared-kv-prune`. The MTP part of #2837 is not ported
+  (the gemma4 assistant still takes the target hidden state of every prompt token).
+- **Ripple / `ricursive`** (ik_llama.cpp #2852): new `src/models/ricursive.cpp`; hooks are the arch
+  enum + name, `LLM_KV_SWIGLU_CLAMP` and `LLM_TENSOR_ATTN_VRES_LAMBDA` (both at the end of their
+  enums), `llama_layer::attn_vres_lambda`, the `llama_model_mapping` case and the NEOX rope case in
+  `llama-model.cpp`, and the gguf-py constants. Tensor and key names equal ik's, keep them.
 - **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
   per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
   side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).
@@ -113,6 +146,7 @@ from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
 
 | id | ggml_type | source | on disk |
 |---|---|---|---|
+| 40 | NVFP4 (block 64, 4 x UE4M3 sub-scales; per-tensor scale in a `.scale` tensor) | upstream | yes; ik_llama.cpp loads it too (converted to its NVFP4_KS) |
 | 41 | Q1_0 | upstream | yes |
 | 42 | Q2_0 (group 64) | upstream | yes |
 | 43 | *reserved* F8_E4M3 | upstream (not yet in PrismML) | — |
@@ -131,8 +165,12 @@ from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
 | 145 | IQ2_KS | ik_llama (planned) | yes |
 | 146 | IQ4_KSS | ik_llama (planned) | yes |
 | 152 | IQ5_KS | ik_llama (planned) | yes |
+| 153-155 | IQ2_KT, IQ3_KT, IQ4_KT (trellis) | ik_llama | yes |
 | 156 | IQ3_KS | ik_llama (planned) | yes |
 | 157 | IQ2_KL | ik_llama (planned) | yes |
+| 158 | IQ1_KT (trellis) | ik_llama | yes |
+| 159-161 | *refused at load*: ik Q1_0_G128_R8, PQ2_0_R8, PTQ1_0_R8 (row-interleaved repacks) | ik_llama | no |
+| 162-168 | *reserved, refused at load*: ik TQK6, TQK7, TQ2_T, TQP5-7 (runtime ids of the Agention trellis types) and **168 NVFP4_KS** (NVFP4 blocks behind a float row scale; `docs/quasar/IK-TRIAGE-W2-QUANT.md`). `static_assert(GGML_TYPE_COUNT <= 162)` in `gguf.cpp` keeps a new type from taking one | ik_llama | no |
 | | COUNT 144 today → 159 with the ik types | | |
 
 ik_llama runtime-only types (97–99, 136, 147–151) and repacked `_R*` types are never written to or
@@ -142,6 +180,8 @@ Other enums:
 
 - `ggml_ftype`: PrismML PQ2_0 = 128, PTQ1_0 = 129; ConvRot Q8_CR/Q5_CR/Q6_CR = 130–132
   (29 reserved for upstream F8_E4M3).
+- `llama_ftype` for the ik trellis types: IQ1_KT = 156 (ik's value), IQ2_KT/IQ3_KT/IQ4_KT = 164-166 (ik's 151-153 are
+  taken by TQ3_1S/TQ4_1S/Q8_CR here; `general.file_type` is display-only).
 - `llama_ftype`: PrismML PQ2_0 = 141, PQ2_0_LEGACY = 142, PTQ1_0 = 143; TheTom TQ3_1S = 150,
   TQ4_1S = 151, Q8_CR = 152, Q5_CR = 153, Q6_CR = 154 (42 reserved for upstream F8_E4M3).
 - `ggml_op`: TheTom `GGML_OP_TURBO_WHT` is the last op, after PrismML's

@@ -220,6 +220,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    llama_build_and_test(test-server-quasar-cache.cpp  LABEL behavior) # quasar
+    target_include_directories(test-server-quasar-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-quasar-cache PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -264,6 +267,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     set_tests_properties(test-generate-models PROPERTIES
         FIXTURES_SETUP generate-models
+    )
+
+    # gemma4 computes only the output rows in its KV-shared layers, the logits must not change
+    llama_test(
+        test-llama-archs
+        NAME test-gemma4-shared-kv-prune
+        LABEL main
+        ARGS --shared-kv-prune -s 1
     )
 
     # GGUF compatibility with ik_llama.cpp files (unknown type ids, deepseek41 metadata key names)
@@ -380,6 +391,7 @@ llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 llama_build_and_test(test-speculative-adaptive.cpp)
+llama_build_and_test(test-speculative-draft-params.cpp) # quasar, ik_llama.cpp PR 2838
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
@@ -470,10 +482,17 @@ endif()
 # tiered expert residency (host tiers)
 llama_build_and_test(test-expert-residency.cpp)
 llama_build_and_test(test-mul-mat-id-table.cpp LINK ggml)
+llama_build_and_test(test-ser.cpp ${PROJECT_SOURCE_DIR}/src/llama-ser.cpp LINK ggml)
+target_include_directories(test-ser PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+llama_build_and_test(test-quant-estimate.cpp ${PROJECT_SOURCE_DIR}/src/llama-quant-estimate.cpp LINK ggml)
+target_include_directories(test-quant-estimate PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-repack-lossless.cpp LINK ggml)
 llama_build_and_test(test-cuda-graph-prefill.cpp LINK ggml)
 target_include_directories(test-expert-residency PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-expert-cost.cpp)
 target_include_directories(test-expert-cost PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_build_and_test(test-moe-cache-policy.cpp LINK ggml)
+target_include_directories(test-moe-cache-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_build_and_test(test-cpu-workbuf.cpp LINK ggml)
 llama_build_and_test(test-expert-prefetch.cpp)
 target_include_directories(test-expert-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src)

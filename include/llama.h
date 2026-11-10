@@ -181,6 +181,11 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_IQ5_KS   = 162, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ3_KS   = 163, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ2_KL   = 155, // except 1d tensors
+        // trellis types: ik uses 151-153 for IQ2_KT..IQ4_KT (taken here), so those take 164-166; IQ1_KT keeps ik's 156
+        LLAMA_FTYPE_MOSTLY_IQ1_KT   = 156, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ2_KT   = 164, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ3_KT   = 165, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_IQ4_KT   = 166, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -482,6 +487,11 @@ extern "C" {
         int32_t kv_rot_k;          // 1/0: force attention rotation of K on/off (env LLAMA_ATTN_ROT_K_OVERRIDE)
         int32_t kv_rot_v;          // 1/0: same for V (env LLAMA_ATTN_ROT_V_OVERRIDE)
         int32_t kv_rot_k_nrot;     // K rotation size, 0 = largest power of 2 dividing head_dim (env LLAMA_ATTN_ROT_K_NROT)
+
+        // smart expert reduction (ported from ik_llama.cpp PR #239), lossy: of the top-k routed experts, keep the first
+        // ser_min_experts and every other one whose router score is >= ser_thresh * the top score; ser_min_experts < 0 = off
+        int32_t ser_min_experts;
+        float   ser_thresh;
     };
 
     struct llama_model_tensor_override {
@@ -512,6 +522,7 @@ extern "C" {
         const struct llama_model_tensor_override * tt_overrides;    // pointer to tensor overrides
         const int32_t * prune_layers;                               // pointer to layer indices to prune
         size_t max_buf_size;                                        // max bytes of tensor rows kept in memory at once, 0 = default (8 GiB)
+        bool estimate_imatrix;                                      // derive an importance estimate from the weights (ik_llama.cpp PR 2862), combined with `imatrix` if given
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

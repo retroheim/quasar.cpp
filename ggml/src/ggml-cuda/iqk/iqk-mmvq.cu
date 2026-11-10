@@ -12,6 +12,7 @@
 #include "iqk-common.cuh"
 #include "../quantize.cuh"
 #include "../mmvq.cuh"
+#include "../unary.cuh"
 
 typedef void (*iqk_vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float *);
 
@@ -516,6 +517,97 @@ __device__ __forceinline__ void vec_dot_iq2_kl_q8_1(
 
 }
 
+// ---- trellis types IQ1_KT..IQ4_KT (ik_llama.cpp template-instances/mmvq-instance-iq*_kt.cu); iqs/4 is the 32-block
+
+__device__ __forceinline__ void vec_dot_iq1_kt_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
+
+    const float scale = *(const float *)vbq;
+    const block_iq1_kt * bq1 = (const block_iq1_kt *)((const char *)vbq + sizeof(float)) + kbx;
+    const uint8_t * sh = bq1->sh;
+    const uint8_t * ql = bq1->ql;
+    const uint8_t * qh = bq1->qh;
+
+    const int ib32 = iqs/4;
+    const int32_t * q8 = (const int *)bq8_1[ib32].qs;
+    const float dl = scale * iq4k_values[sh[ib32] & 0xf];
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t val = ql[4*ib32+j] + 4096 + ((qh[4*(ib32%4)+j] << (8 - 4*(ib32/4))) & 0xf00) + ((sh[ib32] << (8 - j)) & 0x1000);
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[2*j+0], sumi);
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[2*j+1], sumi);
+    }
+    *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+__device__ __forceinline__ void vec_dot_iq2_kt_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
+
+    const float scale = *(const float *)vbq;
+    const block_iq2_kt * bq2 = (const block_iq2_kt *)((const char *)vbq + sizeof(float)) + kbx;
+
+    const int ib32 = iqs/4;
+    const int32_t * q8 = (const int *)bq8_1[ib32].qs;
+    const int ls = iq4k_values[(bq2->scales[ib32%4] >> 4*(ib32/4)) & 0xf];
+    const float dl = scale * ls * 1.05f;
+    const uint16_t * ql = (const uint16_t *)bq2->ql;
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t val = ql[4*ib32+j] + 4096;
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[2*j+0], sumi);
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[2*j+1], sumi);
+    }
+    *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+__device__ __forceinline__ void vec_dot_iq3_kt_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
+
+    const float scale = *(const float *)vbq;
+    const block_iq3_kt * bq3 = (const block_iq3_kt *)((const char *)vbq + sizeof(float)) + kbx;
+
+    const int ib32 = iqs/4;
+    const int32_t * q8 = (const int *)bq8_1[ib32].qs;
+    const int ls = (bq3->scales[ib32%4] >> 4*(ib32/4)) & 0xf;
+    const float dl = scale * ls * 1.01f;
+    const uint16_t * ql = (const uint16_t *)bq3->ql;
+    const uint32_t * qh = (const uint32_t *)bq3->qh;
+    const uint32_t mask = 0x01010101 << ib32;
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t val = ql[4*ib32+j] + 4096;
+        sumi = ggml_cuda_dp4a(kt_values4_signed(val, __vcmpne4(qh[2*j+0] & mask, 0)), q8[2*j+0], sumi);
+        sumi = ggml_cuda_dp4a(kt_values4_signed(val, __vcmpne4(qh[2*j+1] & mask, 0)), q8[2*j+1], sumi);
+    }
+    *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
+__device__ __forceinline__ void vec_dot_iq4_kt_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
+
+    const float scale = *(const float *)vbq;
+    const block_iq4_kt * bq4 = (const block_iq4_kt *)((const char *)vbq + sizeof(float)) + kbx;
+
+    const int ib32 = iqs/4;
+    const int32_t * q8 = (const int *)bq8_1[ib32].qs;
+    const uint32_t shb = bq4->qs[ib32];
+    const float dl = scale * (int((shb & 0xff) >> 1) - 64);
+    const uint32_t idx0 = ((shb & 1) << 15) + 4096;
+    const uint8_t * ql = (const uint8_t *)(bq4->qs + 8) + 8*ib32;
+    const uint8_t * qh = (const uint8_t *)(bq4->qs + 8) + 64 + 8*(ib32%4);
+    const int shift1 = 8 - 4*(ib32/4);
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint32_t val = ql[j] + ((qh[j] << shift1) & 0xf00) + (((shb >> (8 + 3*j)) & 7) << 12) + idx0;
+        sumi = ggml_cuda_dp4a(kt_values4(val), q8[j], sumi);
+    }
+    *result += dl * __low2float(bq8_1[ib32].ds) * sumi;
+}
+
 // Q6_0 uses the standard vec_dot form
 static __device__ __forceinline__ void vec_dot_q6_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, float * result) {
@@ -538,16 +630,20 @@ static __device__ __forceinline__ void vec_dot_q6_0_q8_1(
 }
 
 // one CUDA block computes rows_per_cuda_block rows of dst for ncols_y columns of y
-template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y>
+// fused: vx is the up weight and vx_gate the gate weight (same layout); dst = glu(gate·y, up·y), as in ik_llama.cpp's
+// fused up/gate mat-vec (ggml_cuda_op_fused_mul_mat_vec_q_id)
+template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y, bool fused>
 static __device__ __forceinline__ void iqk_mul_mat_vec_q_kernel(
-    const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
-    const int ncols_x, const int nrows_y, const int nrows_dst, const int64_t row_size) {
+    const void * __restrict__ vx, const void * __restrict__ vx_gate, const void * __restrict__ vy, float * __restrict__ dst,
+    const int ncols_x, const int nrows_y, const int nrows_dst, const int64_t row_size,
+    const ggml_glu_op glu_op, const float glu_limit) {
 
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
 
     constexpr int nwarps              = ncols_y <= 4 ? 4 : 2;
     constexpr int rows_per_cuda_block = ncols_y == 1 ? 1 : 2;
+    constexpr int nmats               = fused ? 2 : 1; // up, gate
 
     const     int tid  = WARP_SIZE*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
@@ -556,7 +652,7 @@ static __device__ __forceinline__ void iqk_mul_mat_vec_q_kernel(
     constexpr int blocks_per_iter  = vdr * nwarps*WARP_SIZE / qi;
 
     // partial sum for each thread
-    float tmp[ncols_y][rows_per_cuda_block] = {{0.0f}};
+    float tmp[nmats][ncols_y][rows_per_cuda_block] = {{{0.0f}}};
 
     const block_q8_1 * y = (const block_q8_1 *) vy;
 
@@ -571,18 +667,25 @@ static __device__ __forceinline__ void iqk_mul_mat_vec_q_kernel(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 vec_dot_q_cuda((const void *)((const char *)vx + (row0 + i)*row_size),
-                        &y[j*blocks_per_col_y + kby], kbx, kqs, &tmp[j][i]);
+                        &y[j*blocks_per_col_y + kby], kbx, kqs, &tmp[0][j][i]);
+                if constexpr (fused) {
+                    vec_dot_q_cuda((const void *)((const char *)vx_gate + (row0 + i)*row_size),
+                            &y[j*blocks_per_col_y + kby], kbx, kqs, &tmp[nmats - 1][j][i]);
+                }
             }
         }
     }
 
-    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_y][rows_per_cuda_block][WARP_SIZE];
+    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][nmats][ncols_y][rows_per_cuda_block][WARP_SIZE];
     if (threadIdx.y > 0) {
 #pragma unroll
-        for (int j = 0; j < ncols_y; ++j) {
+        for (int m = 0; m < nmats; ++m) {
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+            for (int j = 0; j < ncols_y; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp_shared[threadIdx.y-1][m][j][i][threadIdx.x] = tmp[m][j][i];
+                }
             }
         }
     }
@@ -597,41 +700,53 @@ static __device__ __forceinline__ void iqk_mul_mat_vec_q_kernel(
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
 #pragma unroll
-            for (int l = 0; l < nwarps-1; ++l) {
-                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+            for (int m = 0; m < nmats; ++m) {
+#pragma unroll
+                for (int l = 0; l < nwarps-1; ++l) {
+                    tmp[m][j][i] += tmp_shared[l][m][j][i][threadIdx.x];
+                }
+                tmp[m][j][i] = warp_reduce_sum(tmp[m][j][i]);
             }
-            tmp[j][i] = warp_reduce_sum(tmp[j][i]);
         }
 
         if (threadIdx.x < rows_per_cuda_block && row0 + (int) threadIdx.x < nrows_dst) {
-            dst[j*nrows_dst + row0 + threadIdx.x] = tmp[j][threadIdx.x];
+            float result = tmp[0][j][threadIdx.x];
+            if constexpr (fused) {
+                result = ggml_cuda_op_glu_single(glu_op, tmp[nmats - 1][j][threadIdx.x], result, glu_limit);
+            } else {
+                GGML_UNUSED_VARS(glu_op, glu_limit);
+            }
+            dst[j*nrows_dst + row0 + threadIdx.x] = result;
         }
     }
 }
 
 // MUL_MAT: blockIdx.y = channel (src1 dim 2); src0 is broadcast over channel_ratio channels
-template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y>
+template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y, bool fused>
 __launch_bounds__((ncols_y <= 4 ? 4 : 2)*WARP_SIZE, 1)
 static __global__ void iqk_mul_mat_vec_q(
-    const char * __restrict__ vx, const char * __restrict__ vy, float * __restrict__ dst,
+    const char * __restrict__ vx, const char * __restrict__ vx_gate, const char * __restrict__ vy, float * __restrict__ dst,
     const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst, const int64_t row_size,
-    const int64_t nb02, const int channel_ratio, const int64_t y_channel_bytes, const int64_t dst_channel_stride) {
+    const int64_t nb02, const int channel_ratio, const int64_t y_channel_bytes, const int64_t dst_channel_stride,
+    const ggml_glu_op glu_op, const float glu_limit) {
     const int ch = blockIdx.y;
     GGML_UNUSED(nrows_x);
-    iqk_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, ncols_y>(
-        vx + (ch/channel_ratio)*nb02, vy + ch*y_channel_bytes, dst + ch*dst_channel_stride,
-        ncols_x, nrows_y, nrows_dst, row_size);
+    const int64_t x_offset = (ch/channel_ratio)*nb02;
+    iqk_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, ncols_y, fused>(
+        vx + x_offset, fused ? vx_gate + x_offset : nullptr, vy + ch*y_channel_bytes, dst + ch*dst_channel_stride,
+        ncols_x, nrows_y, nrows_dst, row_size, glu_op, glu_limit);
 }
 
 // MUL_MAT_ID, one token per column: blockIdx.y = token*n_ids + slot
-template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda>
+template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda, bool fused>
 __launch_bounds__(4*WARP_SIZE, 1)
 static __global__ void iqk_mul_mat_vec_q_id(
-    const char * __restrict__ vx, const char * __restrict__ vy, float * __restrict__ dst, const int32_t * __restrict__ ids,
-    const int64_t * __restrict__ expert_table,
+    const char * __restrict__ vx, const char * __restrict__ vx_gate, const char * __restrict__ vy, float * __restrict__ dst,
+    const int32_t * __restrict__ ids, const int64_t * __restrict__ expert_table, const int64_t * __restrict__ gate_table,
     const int ncols_x, const int nrows_y, const int nrows_dst, const int64_t row_size,
     const int64_t nb02, const int n_ids, const int64_t ids_stride, const int ne11,
-    const int64_t y_row_bytes, const int64_t dst_s1, const int64_t dst_s2) {
+    const int64_t y_row_bytes, const int64_t dst_s1, const int64_t dst_s2,
+    const ggml_glu_op glu_op, const float glu_limit) {
     const int k = blockIdx.y % n_ids;
     const int t = blockIdx.y / n_ids;
     const int i02 = ids[k + t*ids_stride];
@@ -644,22 +759,31 @@ static __global__ void iqk_mul_mat_vec_q_id(
     if (x == nullptr) {
         return;
     }
-    iqk_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, 1>(
-        x, vy + ((k % ne11) + t*ne11)*y_row_bytes, dst + k*dst_s1 + t*dst_s2,
-        ncols_x, nrows_y, nrows_dst, row_size);
+    const char * x_gate = nullptr;
+    if constexpr (fused) {
+        x_gate = gate_table ? (const char *) gate_table[i02] : vx_gate + i02*nb02;
+        if (x_gate == nullptr) {
+            return;
+        }
+    } else {
+        GGML_UNUSED_VARS(vx_gate, gate_table);
+    }
+    iqk_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, 1, fused>(
+        x, x_gate, vy + ((k % ne11) + t*ne11)*y_row_bytes, dst + k*dst_s1 + t*dst_s2,
+        ncols_x, nrows_y, nrows_dst, row_size, glu_op, glu_limit);
 }
 
-template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda>
-static void iqk_mul_mat_vec_q_cuda(const ggml_cuda_iqk_mmvq_args & a, cudaStream_t stream) {
+template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda, bool fused>
+static void iqk_mul_mat_vec_q_cuda_impl(const ggml_cuda_iqk_mmvq_args & a, cudaStream_t stream) {
     const int64_t row_size = ggml_row_size(type, a.ncols_x);
 
     if (a.ids) {
         const dim3 block_nums(a.nrows_x, a.n_ids*a.n_tokens, 1);
         const dim3 block_dims(WARP_SIZE, 4, 1);
-        iqk_mul_mat_vec_q_id<type, vdr, vec_dot_q_cuda><<<block_nums, block_dims, 0, stream>>>(
-            (const char *) a.vx, (const char *) a.vy, a.dst, a.ids, a.expert_table,
+        iqk_mul_mat_vec_q_id<type, vdr, vec_dot_q_cuda, fused><<<block_nums, block_dims, 0, stream>>>(
+            (const char *) a.vx, (const char *) a.vx_gate, (const char *) a.vy, a.dst, a.ids, a.expert_table, a.gate_table,
             a.ncols_x, a.nrows_y, a.nrows_dst, row_size,
-            a.nb02, a.n_ids, a.ids_stride, a.ne11, a.y_row_bytes, a.dst_s1, a.dst_s2);
+            a.nb02, a.n_ids, a.ids_stride, a.ne11, a.y_row_bytes, a.dst_s1, a.dst_s2, a.glu_op, a.glu_limit);
         return;
     }
 
@@ -669,9 +793,10 @@ static void iqk_mul_mat_vec_q_cuda(const ggml_cuda_iqk_mmvq_args & a, cudaStream
     const dim3 block_dims(WARP_SIZE, nwarps, 1);
 
 #define IQK_MMVQ_CASE(N) \
-        case N: iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, N><<<block_nums, block_dims, 0, stream>>>( \
-                    (const char *) a.vx, (const char *) a.vy, a.dst, a.ncols_x, a.nrows_x, a.nrows_y, a.nrows_dst, row_size, \
-                    a.nb02, a.channel_ratio, a.y_channel_bytes, a.dst_channel_stride); break;
+        case N: iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, N, fused><<<block_nums, block_dims, 0, stream>>>( \
+                    (const char *) a.vx, (const char *) a.vx_gate, (const char *) a.vy, a.dst, a.ncols_x, a.nrows_x, a.nrows_y, \
+                    a.nrows_dst, row_size, a.nb02, a.channel_ratio, a.y_channel_bytes, a.dst_channel_stride, \
+                    a.glu_op, a.glu_limit); break;
     switch (a.ncols_y) {
         IQK_MMVQ_CASE(1)
         IQK_MMVQ_CASE(2)
@@ -684,6 +809,15 @@ static void iqk_mul_mat_vec_q_cuda(const ggml_cuda_iqk_mmvq_args & a, cudaStream
         default: GGML_ABORT("%s: unsupported ncols_y %d", __func__, a.ncols_y);
     }
 #undef IQK_MMVQ_CASE
+}
+
+template <ggml_type type, int vdr, iqk_vec_dot_q_cuda_t vec_dot_q_cuda>
+static void iqk_mul_mat_vec_q_cuda(const ggml_cuda_iqk_mmvq_args & a, cudaStream_t stream) {
+    if (a.vx_gate) {
+        iqk_mul_mat_vec_q_cuda_impl<type, vdr, vec_dot_q_cuda, true>(a, stream);
+    } else {
+        iqk_mul_mat_vec_q_cuda_impl<type, vdr, vec_dot_q_cuda, false>(a, stream);
+    }
 }
 
 void ggml_cuda_iqk_mul_mat_vec_q_type(ggml_type type, const ggml_cuda_iqk_mmvq_args & args, cudaStream_t stream) {
@@ -700,12 +834,16 @@ void ggml_cuda_iqk_mul_mat_vec_q_type(ggml_type type, const ggml_cuda_iqk_mmvq_a
         case GGML_TYPE_IQ5_KS: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ5_KS, VDR_IQ5_K_Q8_1_MMVQ, vec_dot_iq5_ks_q8_1>(args, stream); break;
         case GGML_TYPE_IQ3_KS: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ3_KS, VDR_IQ3_K_Q8_1_MMVQ, vec_dot_iq3_ks_q8_1>(args, stream); break;
         case GGML_TYPE_IQ2_KL: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ2_KL, VDR_IQ3_K_Q8_1_MMVQ, vec_dot_iq2_kl_q8_1>(args, stream); break;
+        case GGML_TYPE_IQ1_KT: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ1_KT, VDR_IQ4_KS_Q8_1_MMVQ, vec_dot_iq1_kt_q8_1>(args, stream); break;
+        case GGML_TYPE_IQ2_KT: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ2_KT, VDR_IQ4_KS_Q8_1_MMVQ, vec_dot_iq2_kt_q8_1>(args, stream); break;
+        case GGML_TYPE_IQ3_KT: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ3_KT, VDR_IQ4_KS_Q8_1_MMVQ, vec_dot_iq3_kt_q8_1>(args, stream); break;
+        case GGML_TYPE_IQ4_KT: iqk_mul_mat_vec_q_cuda<GGML_TYPE_IQ4_KT, VDR_IQ4_KS_Q8_1_MMVQ, vec_dot_iq4_kt_q8_1>(args, stream); break;
         default: GGML_ABORT("%s: unsupported type %s", __func__, ggml_type_name(type));
     }
 }
 
 void ggml_cuda_iqk_mul_mat_vec_q(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                                 const ggml_tensor * ids, ggml_tensor * dst) {
+                                 const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(ggml_cuda_is_iqk_type(src0->type));
@@ -733,6 +871,17 @@ void ggml_cuda_iqk_mul_mat_vec_q(ggml_backend_cuda_context & ctx, const ggml_ten
     a.nrows_y = (int) ne10_padded;
     a.nb02    = nb02;
 
+    // fused gate/up/GLU: src0 is the up weight, dst the GLU output (same shape as the up projection)
+    if (fusion) {
+        const ggml_tensor * gate = fusion->gate;
+        GGML_ASSERT(gate && gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
+        GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale && !fusion->shared_up);
+        GGML_ASSERT((fusion->x_table != nullptr) == (fusion->gate_table != nullptr));
+        a.vx_gate   = gate->data;
+        a.glu_op    = fusion->glu_op;
+        a.glu_limit = fusion->glu_limit;
+    }
+
     if (ids) {
         // dst [ne0, n_ids, n_tokens], src1 [ne10, ne11 (1 or n_ids), n_tokens]
         GGML_ASSERT(ne13 == 1 && ne3 == 1);
@@ -741,9 +890,13 @@ void ggml_cuda_iqk_mul_mat_vec_q(ggml_backend_cuda_context & ctx, const ggml_ten
         a.vy          = src1_q8_1.get();
         a.dst         = (float *) dst->data;
         a.ids         = (const int32_t *) ids->data;
-        if (const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst)) {
+        // a fused call receives the GLU output as dst, so the tables come in the fusion args
+        if (const ggml_tensor * expert_table = fusion ? fusion->x_table : ggml_mul_mat_id_get_expert_table(dst)) {
             GGML_ASSERT(expert_table->type == GGML_TYPE_I64 && ggml_nelements(expert_table) == ne02);
             a.expert_table = (const int64_t *) expert_table->data;
+            if (fusion) {
+                a.gate_table = (const int64_t *) fusion->gate_table->data;
+            }
             // skipped (negative id / NULL entry) rows must read as zero
             CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
         }
@@ -767,8 +920,12 @@ void ggml_cuda_iqk_mul_mat_vec_q(ggml_backend_cuda_context & ctx, const ggml_ten
     a.channel_ratio      = (int) (ne12/ne02);
     a.y_channel_bytes    = ne11*y_row_bytes;
     a.dst_channel_stride = nb2/sizeof(float);
+    const void * vx_gate = a.vx_gate;
     for (int64_t i13 = 0; i13 < ne13; ++i13) {
         a.vx  = (const char *) src0->data + (i13/(ne13/ne03))*nb03;
+        if (vx_gate) {
+            a.vx_gate = (const char *) vx_gate + (i13/(ne13/ne03))*nb03;
+        }
         a.vy  = src1_q8_1.get() + i13*ne12*ne11*y_row_bytes;
         a.dst = (float *) ((char *) dst->data + i13*nb3);
         ggml_cuda_iqk_mul_mat_vec_q_type(src0->type, a, stream);

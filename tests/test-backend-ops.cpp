@@ -12279,6 +12279,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q6_0,
     GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
     GGML_TYPE_IQ2_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ4_KSS, GGML_TYPE_IQ5_KS, GGML_TYPE_IQ2_KL,
+    GGML_TYPE_IQ1_KT, GGML_TYPE_IQ2_KT, GGML_TYPE_IQ3_KT, GGML_TYPE_IQ4_KT,
 };
 
 static const ggml_type base_types[] = {
@@ -12314,6 +12315,7 @@ static const ggml_type other_types[] = {
     GGML_TYPE_Q6_0,
     GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
     GGML_TYPE_IQ2_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ4_KSS, GGML_TYPE_IQ5_KS, GGML_TYPE_IQ2_KL,
+    GGML_TYPE_IQ1_KT, GGML_TYPE_IQ2_KT, GGML_TYPE_IQ3_KT, GGML_TYPE_IQ4_KT,
 };
 
 #ifdef _MSC_VER
@@ -14069,13 +14071,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // MMQ out-of-bounds row fallback, k = 1024 several K iterations, bs = {2, 1} the channel stride
     for (ggml_type type_a : {GGML_TYPE_Q6_0, GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K,
                              GGML_TYPE_IQ6_K, GGML_TYPE_IQ2_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_KS, GGML_TYPE_IQ4_KSS,
-                             GGML_TYPE_IQ5_KS, GGML_TYPE_IQ2_KL}) {
+                             GGML_TYPE_IQ5_KS, GGML_TYPE_IQ2_KL,
+                             GGML_TYPE_IQ1_KT, GGML_TYPE_IQ2_KT, GGML_TYPE_IQ3_KT, GGML_TYPE_IQ4_KT}) {
         for (int n : {16, 64, 512}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, n, 1024, {1, 1}, {1, 1}));
         }
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  96, 64,  512, {2, 1}, {1, 1}));
         for (int n : {16, 128, 512}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, false, 128, n, 512));
+        }
+    }
+
+    // CUDA MMQ requant loaders (GGML_CUDA_MMQ_REQUANT=1): J below and above the per-type thresholds (24..64)
+    for (ggml_type type_a : {GGML_TYPE_Q3_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        for (int n : {16, 40, 64, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, n, 1024, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  96, 64,  512, {2, 1}, {1, 1}));
+        for (int n : {16, 128, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, false, 128, n, 512));
+        }
+    }
+    for (ggml_type type_a : {GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, 40, 1024, {1, 1}, {1, 1}));
+    }
+
+    // CUDA MoE MMQ launch (GGML_CUDA_MMQ_ID_BLOCKS=1, ik_llama.cpp PR 2831): 128 experts with 768 rows is 6 row tiles of 128,
+    // 768 blocks, which fills 90% of the waves of 48..84 SMs; n = 512 gives about 32 columns per expert (one column tile),
+    // n = 8192 about 512 (four or more column tiles, where consecutive blocks take the row tiles of one expert)
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0}) {
+        for (int n : {512, 8192}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 768, n, 512));
         }
     }
 
@@ -14264,6 +14290,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, true, 128, 32, 256));
         // repeated expert ids within a token's top-k
+        // CUDA/HIP: not supported above MMVQ_MAX_BATCH_SIZE tokens (n=64, MMQ), mm_ids_helper in ggml-cuda/mmid.cu keeps one slot per token and
+        // expert, so a repeated id gives wrong rows or an illegal access; same gap as [TAG_MUL_MAT_ID_DUPLICATE_ID] above. -ser avoids repeated ids there
         for (int n : {1, 8, 64}) {
             test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256, true));
         }
@@ -15469,6 +15497,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_Q6_K,   GGML_GLU_OP_SWIGLU_OAI,   150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
     test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_Q8_0,   GGML_GLU_OP_SWIGLU_CLAMP, 150,  6912, 256, false, 1, 1, false, false, true, false, { 2, 3 }));
     test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU,       150, 40960, 512, false, 1, 1, false, false, true, false, { 1, 1 }));
+
+    // ik_llama.cpp types: fused gate/up + GLU on the iqk mat-vec (dense 1-8 tokens, MUL_MAT_ID one token per slot,
+    // any backend) and on the MMQ path (NVIDIA Turing+ only, same tile-efficiency condition as above).
+    {
+        const ggml_type iqk_types[] = {
+            GGML_TYPE_Q6_0,   GGML_TYPE_IQ2_K,  GGML_TYPE_IQ3_K,  GGML_TYPE_IQ4_K,   GGML_TYPE_IQ5_K,  GGML_TYPE_IQ6_K,
+            GGML_TYPE_IQ4_KS, GGML_TYPE_IQ2_KS, GGML_TYPE_IQ4_KSS, GGML_TYPE_IQ5_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ2_KL,
+        };
+        const ggml_glu_op iqk_glu_ops[] = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP };
+        int it = 0;
+        for (ggml_type type : iqk_types) {
+            const ggml_glu_op glu_op = iqk_glu_ops[it++ % 4];
+            for (int64_t m_batch : {1, 3, 8}) {
+                test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, m_batch, 64, 512,
+                    false, 1, 1, false, false, true, false, { 1, 1 }));
+            }
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 1, 64, 512, false, 1, 1, false, false, true, false, { 2, 3 }));
+            for (bool b : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 3, 64, 512, true, 8, 4, b, false, true));
+            }
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type, glu_op, 150, 40960, 256, false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
+    }
 
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
         for (bool with_norm : {false, true}) {

@@ -1,4 +1,4 @@
-// CPU dot products for the ik_llama.cpp types Q6_0, IQ2_K..IQ6_K, IQ*_KS, IQ4_KSS and IQ2_KL
+// CPU dot products for the ik_llama.cpp types Q6_0, IQ2_K..IQ6_K, IQ*_KS, IQ4_KSS, IQ2_KL and IQ1_KT..IQ4_KT
 //
 // The IQ*_K family dots with Q8_K activations, Q6_0 with Q8_0. The generic path dequantizes one row of x and dots it
 // with the int8 activations; x86 builds with AVX2 use the kernels in iqk-quants-avx2.cpp when present.
@@ -76,6 +76,10 @@ IQK_FROM_FLOAT(iq4_kss)
 IQK_FROM_FLOAT(iq5_ks)
 IQK_FROM_FLOAT(iq3_ks)
 IQK_FROM_FLOAT(iq2_kl)
+IQK_FROM_FLOAT(iq1_kt)
+IQK_FROM_FLOAT(iq2_kt)
+IQK_FROM_FLOAT(iq3_kt)
+IQK_FROM_FLOAT(iq4_kt)
 
 #undef IQK_FROM_FLOAT
 
@@ -138,6 +142,10 @@ IQK_VEC_DOT(iq4_kss)
 IQK_VEC_DOT(iq5_ks)
 IQK_VEC_DOT(iq3_ks)
 IQK_VEC_DOT(iq2_kl)
+IQK_VEC_DOT(iq1_kt)
+IQK_VEC_DOT(iq2_kt)
+IQK_VEC_DOT(iq3_kt)
+IQK_VEC_DOT(iq4_kt)
 
 #undef IQK_VEC_DOT
 #undef IQK_VEC_DOT_AVX2

@@ -425,6 +425,12 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.moe_cache_size = params.moe_cache_size;
 
+    cparams.ser_min_experts = params.ser_thresh > 0.0f ? params.ser_min_experts : -1;
+    cparams.ser_thresh      = params.ser_thresh;
+    if (cparams.ser_min_experts >= 0) {
+        LLAMA_LOG_INFO("%s: smart expert reduction: min experts = %d, thresh = %g\n", __func__, cparams.ser_min_experts, cparams.ser_thresh);
+    }
+
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;
@@ -988,8 +994,20 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        // --moe-cache-policy: which expert a miss of the MoE cache evicts (slru, classlru; LLAMA_MOE_CACHE_POLICY)
+        llama_moe_cache_policy_detail::kind moe_cache_policy = llama_moe_cache_policy_detail::kind::slru;
+        {
+            const char * str = llama_expert_opts::parse(params.expert_opts).get("moe_cache_policy", "LLAMA_MOE_CACHE_POLICY");
+            if (str != nullptr && !llama_moe_cache_policy_detail::parse_kind(str, moe_cache_policy)) {
+                LLAMA_LOG_WARN("%s: unknown MoE cache policy '%s' (slru, classlru), using slru\n", __func__, str);
+            }
+            if (str != nullptr && (cparams.moe_cache_size == 0 || moe_offload)) {
+                LLAMA_LOG_WARN("%s: the MoE cache policy only applies to the MoE cache (--moe-cache-mib without expert residency), ignored\n", __func__);
+            }
+        }
+
         if (cparams.moe_cache_size > 0 && !moe_offload) {
-            moe_cache   = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size);
+            moe_cache   = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size, moe_cache_policy);
             moe_offload = llama_moe_offload_from_cache(*moe_cache);
         }
 
@@ -4263,8 +4281,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+                GGML_ASSERT(id >= -1 && id < n_expert);
+                if (id >= 0) { // -1 selects no expert (smart expert reduction): nothing to copy
+                    st.used[id] = true;
+                }
             }
         }
 
@@ -5534,6 +5554,8 @@ llama_context_params llama_context_default_params() {
         /*.kv_rot_k                    =*/ -1,
         /*.kv_rot_v                    =*/ -1,
         /*.kv_rot_k_nrot               =*/ -1,
+        /*.ser_min_experts             =*/ -1,
+        /*.ser_thresh                  =*/ 0.0f,
     };
 
     return result;

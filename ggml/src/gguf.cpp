@@ -254,6 +254,13 @@ static const char * gguf_foreign_type_name(int32_t type) {
         case 159: return "Q1_0_G128_R8 (ik_llama.cpp)";
         case 160: return "PQ2_0_R8 (ik_llama.cpp)";
         case 161: return "PTQ1_0_R8 (ik_llama.cpp)";
+        case 162: return "TQK6 (ik_llama.cpp Agention trellis, runtime-only)";
+        case 163: return "TQK7 (ik_llama.cpp Agention trellis, runtime-only)";
+        case 164: return "TQ2_T (ik_llama.cpp Agention trellis, runtime-only)";
+        case 165: return "TQP5 (ik_llama.cpp Agention trellis, runtime-only)";
+        case 166: return "TQP6 (ik_llama.cpp Agention trellis, runtime-only)";
+        case 167: return "TQP7 (ik_llama.cpp Agention trellis, runtime-only)";
+        case 168: return "NVFP4_KS (ik_llama.cpp NVFP4 with a row scale; mainline NVFP4 is type 40 and is supported)";
         default:  break;
     }
     if (type >= 200 && type < 400) {
@@ -261,6 +268,12 @@ static const char * gguf_foreign_type_name(int32_t type) {
     }
     return nullptr;
 }
+
+// ik_llama.cpp ids 162-168 (Agention trellis types, NVFP4_KS) are listed above and refused because GGML_TYPE_COUNT stays
+// below them. A new type must not take one of them: a file written by ik_llama.cpp would load it as the wrong type
+// (NVFP4_KS = 168 stores a row scale in front of each row, so it would be decoded as garbage, not rejected).
+static_assert(GGML_TYPE_COUNT <= 162, "ggml type ids 162-168 are ik_llama.cpp's TQK6/TQK7/TQ2_T/TQP5-7/NVFP4_KS; "
+        "give new types another id range or add a GGUF_TYPE_REMAPS dialect");
 
 // on-disk -> internal ggml type id remap, selected by the value of GGUF_KEY_QUANTIZATION_DIALECT
 // lets files from a fork that assigned an id differently load without changing our enum
@@ -725,6 +738,12 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
         }
     }
 
+    // ik_llama.cpp Agention trellis GGUFs (TQ2_T/TQK6/TQK7/TQP5-7) store their types under ids
+    // 144-149, which are IQ4_KS/IQ2_KS/IQ4_KSS/Q8_K16/Q8_K32/Q8_KR8 here; ik_llama.cpp remaps them
+    // when this key is present. We have no trellis decoders, so refuse such tensors instead of
+    // silently decoding them as the wrong type.
+    const bool agention_trellis = gguf_find_key(ctx, "agention.trellis.state_bits") != -1;
+
     // read the tensor info
     std::unordered_set<std::string> seen_tensor_names;
 
@@ -816,6 +835,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             int32_t type_id = -1;
             ok = ok && gr.read(type_id);
             if (!ok) {
+                break;
+            }
+            if (agention_trellis && type_id >= 144 && type_id <= 149) {
+                GGML_LOG_ERROR("%s: tensor '%s' has ggml type %d, which this file (agention.trellis.state_bits set) uses for an "
+                    "ik_llama.cpp trellis type (TQ2_T/TQK6/TQK7/TQP5-7) that is not supported by this build\n",
+                    __func__, info.t.name, type_id);
+                ok = false;
                 break;
             }
             type_id = gguf_remap_type(quant_dialect, type_id);

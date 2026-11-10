@@ -1,7 +1,8 @@
 // ggml_cpu_iqk_mul_mat_moe (ik_llama.cpp iqk MoE kernel) against one vec_dot per (row, token, slot)
 //
 // Covers skipped slots (negative ids, NULL experts), partial row ranges, top_k > 1 with repeated experts within a
-// token, more tokens than one 16-column tile, and the ik_llama.cpp types plus the k-quants that use the tile path.
+// token, more tokens than one 16-column tile, and the ik_llama.cpp types plus the k-quants and i-quants that use the
+// tile path. The tile kernel runs at every column count here, whatever its IQK_MIN_COLS threshold.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -23,10 +24,12 @@ static bool run(ggml_type type, int n_expert, int n_rows, int n_tokens, int top_
     std::vector<float> w((size_t) n_rows*K);
     std::vector<std::vector<uint8_t>> experts(n_expert);
     std::vector<const void *> as(n_expert);
+    const std::vector<float> imatrix(K, 1.0f);
+    const float * qw = ggml_quantize_requires_imatrix(type) ? imatrix.data() : nullptr;
     for (int e = 0; e < n_expert; ++e) {
         for (auto & v : w) v = nd(rng);
         experts[e].resize(rs*n_rows);
-        ggml_quantize_chunk(type, w.data(), experts[e].data(), 0, n_rows, K, nullptr);
+        ggml_quantize_chunk(type, w.data(), experts[e].data(), 0, n_rows, K, qw);
         as[e] = (e % 5 == 3) ? nullptr : experts[e].data(); // some experts are not resident
     }
 
@@ -88,6 +91,8 @@ int main() {
         GGML_TYPE_Q6_0, GGML_TYPE_IQ2_K, GGML_TYPE_IQ3_K, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
         GGML_TYPE_IQ4_KS, GGML_TYPE_IQ2_KS, GGML_TYPE_IQ4_KSS, GGML_TYPE_IQ5_KS, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ2_KL,
         GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS,
+        GGML_TYPE_Q3_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
+        GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     };
 
     bool ok = true;
