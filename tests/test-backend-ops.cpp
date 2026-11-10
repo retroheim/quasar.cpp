@@ -14096,6 +14096,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128, 40, 1024, {1, 1}, {1, 1}));
     }
 
+    // CUDA MoE MMQ launch (GGML_CUDA_MMQ_ID_BLOCKS=1, ik_llama.cpp PR 2831): 128 experts with 768 rows is 6 row tiles of 128,
+    // 768 blocks, which fills 90% of the waves of 48..84 SMs; n = 512 gives about 32 columns per expert (one column tile),
+    // n = 8192 about 512 (four or more column tiles, where consecutive blocks take the row tiles of one expert)
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0}) {
+        for (int n : {512, 8192}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 768, n, 512));
+        }
+    }
+
     // Test IQP panel path for all grid IQ types
     for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS}) {

@@ -1571,9 +1571,16 @@ static __global__ void mul_mat_q(
     constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
     constexpr int blocks_per_iter = ITER_K / qk;
 
+    // MoE launched with one block per row tile and expert (launch_mul_mat_q, GGML_CUDA_MMQ_ID_BLOCKS): each block owns
+    // all ntx column tiles of one (row tile, expert), so there are no partial tiles and no fixup. From four column
+    // tiles up, consecutive blocks take the row tiles of one expert (they share its column tiles of y in L2); below
+    // that they keep the order of the row tiles. Port of ik_llama.cpp PR 2831.
+    const uint32_t ntzw = nsamples_y.z*nchannels_y.z;
+    const uint32_t bidx = ids_dst && gridDim.x == nty*ntzw && ntx.z >= 4 ? (blockIdx.x % nty)*ntzw + blockIdx.x / nty : blockIdx.x;
+
     // kbc == k block continuous, current index in continuous ijk space.
-    int kbc      = int64_t(blockIdx.x)    *(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
-    int kbc_stop = int64_t(blockIdx.x + 1)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+    int kbc      = int64_t(bidx)    *(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
+    int kbc_stop = int64_t(bidx + 1)*(nsamples_y.z*nchannels_y.z*ntx.z*nty*blocks_per_ne00.z) / gridDim.x;
 
     kbc      -= fastmodulo(kbc,      blocks_per_ne00) % blocks_per_iter;
     kbc_stop -= fastmodulo(kbc_stop, blocks_per_ne00) % blocks_per_iter;
@@ -1970,6 +1977,18 @@ static bool ggml_cuda_mmq_requant_enabled() {
     return enabled;
 }
 
+// GGML_CUDA_MMQ_ID_BLOCKS=1 launches the MoE MMQ with one block per row tile and expert instead of one block per SM
+// (ik_llama.cpp PR 2831, +3..18% prefill on GB10 and RTX 4070 there; never run on a GPU here, run-book in
+// docs/quasar/IK-TRIAGE-W2-MOE.md). Default off: the tiles are the same but the K sums of tiles that the stream-k
+// split in two are no longer added by the fixup, so results can differ in the last bits.
+static bool ggml_cuda_mmq_id_blocks_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_MMQ_ID_BLOCKS");
+        return s != nullptr && atoi(s) != 0;
+    }();
+    return enabled;
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool requant = false>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -2060,7 +2079,18 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
     const int nwork = ntiles_dst * ((args.ncols_x + config.K_vram - 1) / config.K_vram); // Maximum number of CUDA blocks that can do useful work.
-    const dim3 block_nums_stream_k(GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(nsm, nwork), 1, 1);
+    int n_blocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(nsm, nwork);
+
+    // GGML_CUDA_MMQ_ID_BLOCKS=1, MoE on NVIDIA: one block per row tile and expert (nty*ntzw blocks, each running all
+    // its column tiles over the whole K range, no fixup) when that fills at least 90% of the block slots of its waves
+    if (args.ids_dst && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_mmq_id_blocks_enabled()) {
+        const int nblocks = nty*ntzw;
+        const int nwaves  = (nblocks + nsm - 1) / nsm;
+        if (100*nblocks / (nsm*nwaves) >= 90) {
+            n_blocks_stream_k = nblocks;
+        }
+    }
+    const dim3 block_nums_stream_k(n_blocks_stream_k, 1, 1);
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 
