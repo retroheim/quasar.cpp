@@ -215,3 +215,12 @@ Run-book for the A4000 / 3090 (PENDING, needs the GPU):
    on the GPU or `--moe-cache-mib` and `-p 9,16,64,128,512,2048 -n 0 -b 2048 -ub 2048 -fa 1 -r 10`, as ik's PR did. ik saw -2..+18% (typically +4..+12%) at 9..2048
    tokens on GB10 and an RTX 4070; a loss on any shape keeps the knob off.
 4. KLD of on versus off against the CPU reference on a 4-chunk `llama-perplexity --kl-divergence`: expect equal within 1e-5.
+
+## 6. Repeated expert ids on CUDA/HIP (found by the `-ser` port)
+
+`MUL_MAT_ID` on CUDA/HIP/MUSA does not take an expert id that appears twice in one token's top-k, once the batch is above
+`MMVQ_MAX_BATCH_SIZE` (MMQ/MMF path): `mm_ids_helper` in `ggml-cuda/mmid.cu` keeps one slot per token and expert, so the rows are
+wrong and the stale indices can read out of bounds (Xid 31 on the A4000 with `test_mul_mat_id_table` `dup=1`, n=64). Nothing in the
+tree produces repeated ids on its own (top-k ids are distinct, the MoE cache and residency remap one-to-one), but any new feature that
+lists an expert twice, as the first `-ser` slot-0 mode did, must avoid CUDA/HIP. `-ser` now picks spare experts there. Details and
+evidence: `IK-TRIAGE.md`, section "B5 notes".

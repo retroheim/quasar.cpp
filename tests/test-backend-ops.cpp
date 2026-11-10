@@ -14290,6 +14290,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, true, 128, 32, 256));
         // repeated expert ids within a token's top-k
+        // CUDA/HIP: not supported above MMVQ_MAX_BATCH_SIZE tokens (n=64, MMQ), mm_ids_helper in ggml-cuda/mmid.cu keeps one slot per token and
+        // expert, so a repeated id gives wrong rows or an illegal access; same gap as [TAG_MUL_MAT_ID_DUPLICATE_ID] above. -ser avoids repeated ids there
         for (int n : {1, 8, 64}) {
             test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256, true));
         }
