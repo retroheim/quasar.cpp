@@ -281,3 +281,32 @@ tokens) and cold-start dominated.
 * One card, one dense model (Qwen3-1.7B) and one MoE shape; the 3090s were not visible to the CUDA runtime in this session.
 * CPU KLD numbers for IQ2_KL, IQ3_K, IQ4_K were not re-measured; IQ1_KT and IQ3_KT were not made.
 * The real-MoE partial-offload timings (cache and blocks) are dominated by CPU noise and carry no conclusion by themselves.
+
+## Coordinator follow-up (same day, after the gate)
+
+* **F1 is pre-existing.** Base `main` d046adb8d built for CUDA sm_86 (no ik port in it): `test-backend-ops -b CUDA0 -o MUL_MAT_ID -p
+  "type_a=q4_0,type_b=f32,n_mats=16,n_used=4,b=0,m=128,n=64,k=256,table=1,dup=1"` gives `ERR = 0.354502058` FAIL, the same
+  0.33-0.35 as the merged tree. Repeated expert ids on the CUDA MMQ path were never supported (`mm_ids_helper`).
+* **F2 numeric case is pre-existing.** Same base build, `-o MUL_MAT_VEC_FUSION -p "type=ptq1_0"`:
+  `type=ptq1_0,glu_op=6,m=1,n=32,k=256,...,with_gate=1` gives `[ADD] ERR = 0.413088356` FAIL, the same case class as the merged tree.
+  PTQ1_0 is a fork type; not caused by the ik ports.
+* **`-ser` on the A4000** (merged tree incl. `feat/ik-ser` 5d03dfe24; a 24-layer copy of Qwen3-30B-A3B IQ4_XS, `llama-quantize
+  --allow-requantize --prune-layers 24,...,47`, fully resident; 6 x 512 tokens of wiki.test, so every MoE matmul is on the MMQ
+  path; the copy produces garbage text, PPL ~8e5, so absolute KLD says nothing about quality, only GPU-vs-CPU agreement is read):
+
+  | run (vs the same device's non-SER run) | mean KLD | same top-p |
+  |---|---|---|
+  | GPU `-ser 4,0.5` (auto) | 0.3167 | 57.58% |
+  | GPU `-ser 4,0.5`, `LLAMA_SER_IDS=unique` | 0.3167 (identical to auto: auto = unique on CUDA) | 57.58% |
+  | CPU unique | 0.3224 | 57.65% |
+  | CPU auto (skip) | 0.3206 | 57.91% |
+
+  No crash and no Xid; `dup` mode was deliberately not run on CUDA (F1). GPU `-ser` against the CPU `-ser unique` base is 0.0656,
+  against 0.0128 for GPU vs CPU without `-ser`: on a garbage model near-tied router scores flip with float noise and SER amplifies
+  that, so this number is not a pass/fail on its own; the same-device KLDs above agree to 2% and are the evidence.
+* **Defaults flipped** (this commit): `GGML_CUDA_IQK_MMQ_FUSION` and `GGML_CUDA_MMQ_ID_BLOCKS` are on by default (`=0` opts out), per
+  the verdicts above (both output-preserving: KLD identical). Re-checked on the rebuilt tree with no env set: `MUL_MAT_VEC_FUSION`
+  iqk types 84/84, with `GGML_CUDA_IQK_MMQ_FUSION=0` 72/84 (the 12 MMQ-sized cases do not fire, as designed), whole-op `MUL_MAT_ID`
+  (dup=1 excluded) 1421/1421.
+  `GGML_CUDA_MMQ_REQUANT` stays opt-in (changes numerics; IQ2_S 2.75x and IQ2_XS 2.93x of the noise floor, bar 2.5x). Dropping those
+  two types from `ggml_cuda_mmq_requant_min_J` would leave five types inside the bar; left for the maintainer to decide.

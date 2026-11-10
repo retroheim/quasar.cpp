@@ -4,6 +4,33 @@ Compared: ik_llama.cpp `main` @ 35e0be560 (PR #2823, 2026-11-02) vs quasar `merg
 Evidence rule: every verdict cites an ik PR benchmark (PR #, hardware) or a code fact (`file:line`).
 UNVERIFIED = not measured on our hardware yet. Each port lands with a KLD gate (see quasar design rule).
 
+## Status summary (2026-11-09, after the A4000 gate)
+
+All ports live on `feat/ik-ports-2026-11` (not pushed, not on `main`). CPU: `ctest` shows the same 3 failures as base d046adb8d
+(`test-gguf` 80/105, `test-drama3-rope`, `test-llama-context`), none from the ports. GPU: RTX A4000 only, `IK-GPU-GATE-A4000.md`.
+
+| item | state | evidence |
+|---|---|---|
+| A2 gguf trellis guard, NVFP4 id guard | in | `test-gguf-ik-compat` |
+| B1 MMQ requant | in, **opt-in** (`GGML_CUDA_MMQ_REQUANT=1`) | A4000: 386/386 + 150/150; pp512 +2..+14%; 5 of 7 types inside the KLD noise bar, IQ2_S/IQ2_XS not |
+| B2 CPU AVX2 tiles | in, on | CPU tests; 16-thread bench still blocked (C-list) |
+| B3 ring all-reduce, C1 `-sm` compare | not started | needs aurora (2x3090) |
+| B4 CPU R8 GEMM prefill | not started | C3 bench first |
+| B5 `-ser` | in, off unless `-ser` | CPU KLD ordering unique < skip < dup; A4000: auto = `unique`, KLD matches CPU, no Xid |
+| B6 fused iqk up/gate | in, **on** (mat-vec and, since the gate, MMQ) | A4000: 84/84, KLD bit-identical, pp512 +4.5..+12.5%, tg128 +4.8..+8.5% |
+| B7 IQ1..4_KT | in | A4000: MUL_MAT 68/68, MUL_MAT_ID 28/28, GET_ROWS 32/32; IQ4_KT -9% pp/-18% tg vs IQ4_KS |
+| B8 server cache fixes, B9 `--cache-spill-dir` | in (spill off) | `test-server-quasar-cache` |
+| wave 2: EOG `--special`, draft offload reset, Ripple arch, gemma4 row prune | in | see section E |
+| wave 2: `GGML_CUDA_MMQ_ID_BLOCKS` | in, **on** (NVIDIA) | A4000: 1421/1421, KLD identical, pp512 +3.0% |
+| wave 2: `--moe-cache-policy classlru` | in, **opt-in** | A4000: identical text, hit rate +0..+2.9 pts, no speed claim |
+| wave 2: `--estimate-imatrix` | in, off | `IK-TRIAGE-W2-QUANT.md` KLD tables |
+| ik #2834 IQ4_KSS fix | rejected | KLD worse |
+| Xing4 arch (~800 lines), GLM-OCR MTP (~160 lines) | skipped, planned | `IK-TRIAGE-W2-MODELS.md` |
+
+Known limits found on the way: a token whose top-k lists one expert twice breaks the CUDA MMQ `MUL_MAT_ID` path (wrong output, sometimes
+an illegal read) on base `main` as well, so `-ser` avoids repeated ids on CUDA/HIP/MUSA; the PTQ1_0 fused `glu_op=6, m=1` case is wrong
+on base as well. Both are in `IK-GPU-GATE-A4000.md` (F1, F2, follow-up).
+
 ## 0. Merge strategy: abort `merge/ik`, port as commits
 
 | claim | evidence |
