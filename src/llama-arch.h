@@ -177,6 +177,7 @@ enum llm_arch {
     LLM_ARCH_BEAM,
     LLM_ARCH_KOLIBRI1,
     LLM_ARCH_RICURSIVE,
+    LLM_ARCH_XING4_0,
     LLM_ARCH_UNKNOWN,
 };
 
