@@ -35,7 +35,14 @@ std::vector<double> common_speculative_synth_rates_resolve(const common_params_s
 // return the conditional synthetic acceptance probabilities
 const std::vector<double> & common_speculative_get_synth_probs(const common_speculative * spec);
 
+// params for the draft context/model derived from the target's
 common_params common_base_params_to_speculative(const common_params & params);
+
+// drop the target-only memory placement (MoE cache, expert residency tiers) from a params copy that loads a draft
+// model; the caller swaps the tensor placement (-ot, -cmoe, -ncmoe) for the draft's own list
+// (common_params_speculative::draft::tensor_buft_overrides), as common_base_params_to_speculative() does
+// ported from ik_llama.cpp PR #2838
+void common_speculative_reset_draft_offload_defaults(common_params & params);
 
 struct common_speculative_output_limits {
     int32_t total;

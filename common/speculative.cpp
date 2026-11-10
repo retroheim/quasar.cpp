@@ -4207,6 +4207,17 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
     return spec->synth_probs;
 }
 
+void common_speculative_reset_draft_offload_defaults(common_params & params) {
+    // the MoE cache is only used by the target context
+    params.moe_cache_size = 0;
+    // a separate draft model gets no expert residency of its own: the tiers (pinned T1, blob cache) are sized for the
+    // target model, a MoE draft inheriting them would pin a second full-size T1
+    params.expert_ram_size  = 0;
+    params.expert_blob_dir.clear();
+    params.expert_blob_size = 0;
+    params.expert_vram_size = 0;
+}
+
 common_params common_base_params_to_speculative(const common_params & params) {
     const bool has_draft = params.speculative.has_dft();
 
@@ -4265,14 +4276,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_ubatch = params_spec.n_ubatch;
     }
 
-    // the MoE cache is only used by the target context
-    result.moe_cache_size = 0;
-    // a separate draft model gets no expert residency of its own: the tiers (pinned T1, blob cache) are sized for the
-    // target model, a MoE draft inheriting them would pin a second full-size T1
-    result.expert_ram_size  = 0;
-    result.expert_blob_dir.clear();
-    result.expert_blob_size = 0;
-    result.expert_vram_size = 0;
+    common_speculative_reset_draft_offload_defaults(result);
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
