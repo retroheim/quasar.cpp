@@ -2177,6 +2177,15 @@ private:
     }
 
     bool process_token(completion_token_output & result, server_slot & slot) {
+        // an end-of-generation token is a control token, not content: with --special its piece (e.g. <|im_end|>)
+        // would end up in the generated text, as a trailing marker in the message content and in front of the chat
+        // parser. A token the chat template asked to see (preserved_tokens) keeps its piece.
+        // ported from ik_llama.cpp PR #2828
+        const auto & preserved = slot.task->params.sampling.preserved_tokens;
+        if (llama_vocab_is_eog(vocab, result.tok) && preserved.find(result.tok) == preserved.end()) {
+            result.text_to_send.clear();
+        }
+
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;

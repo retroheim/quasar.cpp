@@ -162,3 +162,10 @@ agrees with the CPU dequantize (loader and dequantize exactly, vec_dot to 3e-8 r
 | `GGML_OP_FMA` sigmoid fusions (#2823) | SKIP | +1–2% on one ik-only model; `GGML_CUDA_FUSE_CHAIN` covers most of it |
 | AVX-512/VNNI paths | SKIP | Zen3 has neither |
 | Gyro/Agention trellis types | SKIP (guard only, A2) | no quantizer, no PPL/KLD data, license UNVERIFIED |
+
+## E. Server / speculative wave (ik 35e0be560..308fb08df)
+
+Eight server, speculative and checkpoint commits triaged on `feat/ik-w2-server`: two ported (#2828 EOG text
+with `--special`, #2838 draft offload reset in `llama-speculative`), one already fixed by design with a regression
+test (#2827, including our B9 spill restore), five not applicable or skipped (#2772, #2853, #2867, #2841, #2824).
+Per-item evidence and the run log: `docs/quasar/IK-TRIAGE-W2-SERVER.md`.

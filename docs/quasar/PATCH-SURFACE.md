@@ -91,6 +91,12 @@ Every line we change in a file owned by a source fork is a potential conflict on
   `server-context.cpp` the `ckpt_spill` member, `spill_checkpoint()` calls in `create_checkpoint()`
   and the disk lookup in the checkpoint search of `update_slots()` (the `it` -> `ckpt` pointer
   rewrite). Default off; with the flag unset every hook is a no-op.
+- **EOG text stays out of the response** (ik_llama.cpp #2828): `process_token()` in
+  `tools/server/server-context.cpp` clears `text_to_send` of an end-of-generation token unless it is in
+  the request's `preserved_tokens`. Upstream renders the piece with `--special`. Keep the hook on a sync.
+- **Draft offload reset** (ik_llama.cpp #2838): `common_speculative_reset_draft_offload_defaults()` in
+  `common/speculative.{h,cpp}`, called by `common_base_params_to_speculative()` and by
+  `examples/speculative/speculative.cpp`; test `tests/test-speculative-draft-params.cpp`.
 - **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
   per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
   side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).
