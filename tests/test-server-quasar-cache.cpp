@@ -297,6 +297,33 @@ static void test_ckpt_spill(testing & t) {
         t.assert_true("short prompt", e && e->n_tokens == 20);
     });
 
+    // ik_llama.cpp PR #2827 (duplicate tokens after a checkpoint restore): the server asks for an entry covering at most
+    // the prefix the cached tokens share with the new prompt, and matches the entry's hash against the cached tokens.
+    // A restore that reached past that prefix would keep cache tokens the new prompt does not have.
+    t.test("restore never reaches past the shared prefix", [&](testing & t) {
+        const auto dir = spill_test_dir("shared_prefix");
+        server_ckpt_spill sp;
+        std::string err;
+        sp.init(dir.string(), 0, 42, err);
+        const auto cache = seq_tokens(100); // what the slot holds
+        sp.put(cache, make_spill_ckpt(20, KiB, 1));
+        sp.put(cache, make_spill_ckpt(60, KiB, 2));
+
+        // the new prompt shares 45 tokens with the cache (n_prefix = 45): the 60-token entry is out of reach
+        const auto * e = sp.find(cache, 45, accept_all);
+        t.assert_true("entry past n_prefix is not offered", e && e->n_tokens == 20);
+        common_prompt_checkpoint out;
+        t.assert_true("restored", e && sp.load(*e, cache, out));
+        t.assert_true("restored checkpoint ends inside the shared prefix", out.n_tokens <= 45);
+
+        // the same entry cannot be matched against a cache that has since diverged inside its span
+        llama_tokens diverged = cache;
+        diverged[50] = 7;
+        e = sp.find(diverged, 100, accept_all);
+        t.assert_true("diverged cache only matches the shorter entry", e && e->n_tokens == 20);
+        sp.clear();
+    });
+
     t.test("cap evicts least recently used", [&](testing & t) {
         const auto dir = spill_test_dir("cap");
         server_ckpt_spill sp;
