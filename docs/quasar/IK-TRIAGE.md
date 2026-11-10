@@ -35,9 +35,61 @@ UNVERIFIED = not measured on our hardware yet. Each port lands with a KLD gate (
 | B4 | CPU convert-on-the-fly R8 GEMM for prefill (batch ≥32/expert) | MERGE: keep our small-batch tiles, add ik converters | ik #534 (7950X): IQ4_XS pp512 178→363; #531: IQ2_XS 109→346. ik-vs-ik on Zen4; gain vs upstream CPU_REPACK on Zen3 UNVERIFIED | L | bench Q4_K vs CPU_REPACK first |
 | B5 | Smart expert reduction (`-ser`) | MERGE idea, own impl | ik #239: TG +5–7% at Kmin=4,t=0.2. Fewer experts also means fewer residency misses (UNVERIFIED) | M | KLD (lossy by design) |
 | B6 | Fused up/gate MMQ for iqk types | KEEP ours, extend it | `ggml-cuda.cu:3050` rejects iqk types from `ggml_cuda_should_fuse_mul_mat_q` | S–M | UNVERIFIED gain |
-| B7 | IQ1_KT..IQ4_KT trellis types | ADOPT later | ik #616: IQ1_KT 1.92 bpw ≈ IQ2_XXS 2.13 bpw; #113: KT ~0.2 bpw cheaper at equal error; widely used in ubergarm repos. IDs 153-155/158 are free in our tree | L | KLD vs PQ2_0/TQ*_1S on one model |
+| B7 | IQ1_KT..IQ4_KT trellis types | **PORTED** `feat/ik-kt-types` a76f3ecc9 (core + CPU AVX2), 0fa56a2d6 (llama/gguf-py/tests), 1c2b5c434 (CUDA, compile-only), 2898bbfc6 (docs) | Same type ids as ik (153-155, 158), quantized files byte-identical to ik's (310/310 tensors, all four types). Measured table in "B7 measurements" below: IQ1_KT and IQ2_KT clearly beat the i-quants at equal bpw, IQ3_KT is level with IQ3_KS at 0.06 bpw less, IQ4_KT is worse than IQ4_KS (-0.25 bpw). CPU: AVX2 vec_dot/tiles, exact vs scalar dequant+dot (1.5e-8 rel, n=1..33). CUDA: nvcc sm_86 + HIP syntax compile, device code host-emulated, never run on a GPU. Not ported: ik tail rows (row % 256 != 0), AVX-512/NEON kernels, Vulkan/Metal (fall back to CPU) | L | KLD vs i-quant neighbours (PQ2_0 / TQ*_1S not measured) |
 | B8 | Server: drop checkpoints before whole states; leave thinking tokens out of slot match | **PORTED** `feat/ik-server-cache` 088ad429b, 2dec13e8e; `--reasoning-tokens` default none. Manual run: 2nd turn f_keep 0.454 → 1.000, no 61 MiB re-cache; 12 unit tests pass | #2641; #1079. Ours: `server-task.cpp:1905` drops whole states only; `server-context.cpp:1817` plain similarity | S each | — |
 | B9 | Context checkpoint spill to Optane | MERGE idea | #2446: ~70 ms disk restore; bit-exactness open (#2433) | S–M | bit-exact vs GDN replay |
+
+### B7 measurements: trellis types vs neighbours (Qwen3-1.7B BF16, CPU)
+
+Setup: `llama-quantize --imatrix <48 chunks wiki.train> --pure <type>` (every tensor, token embedding included, in the
+one type), KLD against the BF16 logits over 24 x 512 wiki.test tokens (`llama-perplexity --kl-divergence`, CPU, 8 threads).
+BF16 PPL 15.82. bpw is the whole file (quantize log). The standard error of the mean KLD is 1-3% of the value (at most 0.036),
+that of the top-1 rate 0.3-0.65 points.
+
+| type | bpw | mean KLD | PPL(Q) | PPL ratio | top-1 same |
+|---|---|---|---|---|---|
+| IQ1_S (embd IQ1_M) ¹ | 1.60 | 6.964 | 6986 | 441.7 | 7.4% |
+| IQ1_M | 1.75 | 5.447 | 1740 | 110.0 | 17.3% |
+| **IQ1_KT** | 1.77 | **3.392** | 235.5 | 14.89 | 28.2% |
+| IQ2_XXS (embd IQ2_KS) ¹ | 2.09 | 2.932 | 140.9 | 8.91 | 32.3% |
+| **IQ2_KT** | 2.14 | **1.370** | 38.57 | 2.44 | 51.8% |
+| IQ2_KS | 2.20 | 1.954 | 59.49 | 3.76 | 40.7% |
+| IQ2_XS (embd IQ2_KS) ¹ | 2.29 | 1.971 | 60.41 | 3.82 | 43.9% |
+| IQ3_XXS | 3.06 | 0.498 | 20.98 | 1.33 | 69.7% |
+| **IQ3_KT** | 3.14 | **0.316** | 18.76 | 1.19 | 75.1% |
+| IQ3_KS | 3.20 | 0.323 | 18.82 | 1.19 | 75.6% |
+| **IQ4_KT** | 4.02 | **0.1006** | 16.81 | 1.063 | 86.2% |
+| IQ4_KS | 4.27 | 0.0791 | 16.62 | 1.051 | 88.4% |
+
+¹ IQ1_S, IQ2_XXS and IQ2_XS abort under `--pure` because the tied token embedding has no imatrix entry (existing behaviour of
+those types); the embedding got the named non-imatrix type instead, so their bpw is not strictly "pure".
+
+Reading it: at 1.75-2.2 bpw the trellis types are far better than the i-quants (IQ1_KT KLD 3.39 vs IQ1_M 5.45 at +0.02 bpw;
+IQ2_KT 1.37 vs IQ2_KS 1.95 and IQ2_XS 1.97 at 0.06-0.15 bpw less). IQ3_KT matches IQ3_KS within error at 0.06 bpw less.
+IQ4_KT is 0.25 bpw smaller than IQ4_KS but its KLD is 27% higher, so it is not an obvious win over IQ4_KS in this test.
+One small model, one imatrix, one seed: absolute KLD at 2 bpw is large because every tensor (embedding and output
+included) is 2-bit; treat the ranking, not the absolute values, as the result.
+
+Engine parity against the ik build (same imatrix, same `--pure`, ik `llama-perplexity` on its own file, 24 x 512 chunks):
+
+| type | ours PPL | ik PPL | quantized file vs ik |
+|---|---|---|---|
+| IQ1_KT | 235.50 +/- 12.6 | 240.37 +/- 12.6 | byte-identical (310/310 tensors) |
+| IQ2_KT | 38.566 +/- 1.71 | 38.571 +/- 1.72 | byte-identical |
+| IQ3_KT | 18.763 +/- 0.86 | 18.838 +/- 0.86 | byte-identical |
+| IQ4_KT | 16.811 +/- 0.77 | 16.832 +/- 0.77 | byte-identical |
+
+The quantizer output is bit-for-bit ik's. The residual PPL gap (0.1-2%, far below the +/- 5% statistical error, ik
+slightly higher every time) comes from the CPU matmul: ik's AVX2 path quantizes activations to its own Q8_2_X4 format, ours
+uses Q8_K. Not isolated by experiment; what was checked is that our AVX2 trellis kernels equal a scalar dequantize + dot
+on the same Q8_K activations to 1.5e-8 relative for n = 1, 2, 3, 8, 16, 33 columns (all four types).
+Quantizing is slow for the same reason as in ik (codebook search): 254 / 445 / 1250 / 821 s for IQ1/2/3/4_KT with 8 threads
+on a box at load 20-80 (ik: 251 / 424 / 1275 / 797 s), against 20-60 s for IQ3_KS/IQ4_KS.
+
+CUDA was not run (compile-only by instruction): nvcc 12.4 for sm_86 builds iqk-convert, iqk-mmvq, the four MMQ
+instances, mmq.cu and ggml-cuda.cu; the three files a HIP build compiles pass a gfx1100 syntax compile. The device
+code (MMQ tile loaders, MMVQ vec_dots, dequantize kernels) was also run on the host with dp4a/vsub4/vcmpne4 shims and
+agrees with the CPU dequantize (loader and dequantize exactly, vec_dot to 3e-8 relative).
 
 ## C. Benchmarks needed before deciding
 
