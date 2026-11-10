@@ -392,6 +392,8 @@ llama_build_and_test(test-mtp-catchup-batch.cpp LABEL behavior)
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 llama_build_and_test(test-speculative-adaptive.cpp)
 llama_build_and_test(test-speculative-draft-params.cpp) # quasar, ik_llama.cpp PR 2838
+llama_build_and_test(test-glm-ocr-mtp.cpp LABEL behavior) # quasar, ik_llama.cpp PR 2814
+llama_test(test-glm-ocr-mtp NAME test-glm-ocr-mtp-q8 LABEL behavior ARGS --q8)
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
