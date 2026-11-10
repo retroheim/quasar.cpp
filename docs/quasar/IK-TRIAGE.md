@@ -12,7 +12,7 @@ All ports live on `feat/ik-ports-2026-11` (not pushed, not on `main`). CPU: `cte
 | item | state | evidence |
 |---|---|---|
 | A2 gguf trellis guard, NVFP4 id guard | in | `test-gguf-ik-compat` |
-| B1 MMQ requant | in, **opt-in** (`GGML_CUDA_MMQ_REQUANT=1`) | A4000: 386/386 + 150/150; pp512 +2..+14%; 5 of 7 types inside the KLD noise bar, IQ2_S/IQ2_XS not |
+| B1 MMQ requant | in, **on** for Q3_K, IQ2_K, IQ3_K (`GGML_CUDA_MMQ_REQUANT=0` opts out); IQ2_XS, IQ2_S, IQ4_K, IQ5_K keep the exact loader | A4000: 386/386 + 150/150; pp512 +3.9%/+8.5%/+7.2% on the three, KLD change -0.05%/+0.28%/-0.51%; IQ2_S/IQ2_XS 2.75x/2.93x of the KLD noise floor (bar 2.5x); IQ4_K/IQ5_K +1.33..+2.78% KLD vs requant off (bar 1.5%) |
 | B2 CPU AVX2 tiles | in, on | CPU tests; 16-thread bench still blocked (C-list) |
 | B3 ring all-reduce, C1 `-sm` compare | not started | needs aurora (2x3090) |
 | B4 CPU R8 GEMM prefill | not started | C3 bench first |
@@ -59,7 +59,7 @@ on base as well. Both are in `IK-GPU-GATE-A4000.md` (F1, F2, follow-up).
 
 | # | item | verdict | evidence | cost | gate |
 |---|---|---|---|---|---|
-| B1 | CUDA MMQ: requant 16-blocks → Q8_0 in the tile loader | **PORTED, default off** `feat/ik-mmq-requant` ccc3f8404 (`GGML_CUDA_MMQ_REQUANT=1`); builds sm_86 + HIP unchanged; never run on a GPU (aurora unreachable); run-book docs/quasar/MMQ-REQUANT.md | sm_86 A2000, `mul_mat_q` time: Q3_K −7.3%, IQ2_XS −19.7%, IQ2_S −17.1%, IQ2_K −16.1%, IQ3_K −18.3%, IQ4_K −21.2%, IQ5_K −14.0%; KLD +0.0–1.4%; IQ4_K pp512 +9.5%. Our port 32643394c: "requant fast variants are not ported" | M | env knob + per-type KLD; NVIDIA only |
+| B1 | CUDA MMQ: requant 16-blocks → Q8_0 in the tile loader | **PORTED, default ON since the A4000 gate** (Q3_K, IQ2_K, IQ3_K; the other four types excluded on KLD, `GGML_CUDA_MMQ_REQUANT=0` opts out) `feat/ik-mmq-requant` ccc3f8404; builds sm_86 + HIP unchanged; run-book docs/quasar/MMQ-REQUANT.md | sm_86 A2000, `mul_mat_q` time: Q3_K −7.3%, IQ2_XS −19.7%, IQ2_S −17.1%, IQ2_K −16.1%, IQ3_K −18.3%, IQ4_K −21.2%, IQ5_K −14.0%; KLD +0.0–1.4%; IQ4_K pp512 +9.5%. Our port 32643394c: "requant fast variants are not ported" | M | env knob + per-type KLD; NVIDIA only |
 | B2 | CPU AVX2 tiles for Q3_K, IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M | **PORTED** `feat/ik-cpu-tiles` 06d3b0f11; Q2_K dropped (tile 45 vs vec_dot 95 GF/s at n=1) | Correct: test-backend-ops MUL_MAT/MUL_MAT_ID all pass, max rel err vs vec_dot ≤6.4e-6. Scope is n=2-7 only: upstream `GGML_CPU_TILED_MM` already takes n≥8 and n=1 stays vec_dot. Single pinned thread, n=4 GF/s vec_dot→tile: Q3_K 37→45, IQ2_XXS 19→39, IQ2_XS 26→44, IQ2_S 19→34, IQ3_XXS 12→29, IQ3_S 14→27, IQ1_S 21→37, IQ1_M 18→23; Qwen3-1.7B IQ2_XS pp4 at 1 thread 17.9/19.5 vs 11.3/10.0 t/s. **16-thread speed UNVERIFIED**: box loaded (load avg 27-80), interleaved runs varied up to 10x. The shared tile loop changed for the existing types too (outputs still match) | M | quiet-box `test-backend-ops perf` n=2..5, iqk on/off, before merging |
 | B3 | 3-GPU PCIe ring all-reduce for `-sm tensor` | idea port: ik #1092/#1114 as a provider in `allreduce.cu` | ik #1092, 4×3090: +10–15% PP with NCCL+P2P, ~+40% without | M | bench first (C1) |
 | B4 | CPU convert-on-the-fly R8 GEMM for prefill (batch ≥32/expert) | MERGE: keep our small-batch tiles, add ik converters | ik #534 (7950X): IQ4_XS pp512 178→363; #531: IQ2_XS 109→346. ik-vs-ik on Zen4; gain vs upstream CPU_REPACK on Zen3 UNVERIFIED | L | bench Q4_K vs CPU_REPACK first |

@@ -1957,22 +1957,27 @@ static constexpr int ggml_cuda_mmq_requant_min_J(const ggml_type type) {
 #else
     switch (type) {
         case GGML_TYPE_Q3_K:   return 64;
-        case GGML_TYPE_IQ2_XS: return 24;
-        case GGML_TYPE_IQ2_S:  return 40;
         case GGML_TYPE_IQ2_K:  return 48;
         case GGML_TYPE_IQ3_K:  return 40;
-        case GGML_TYPE_IQ4_K:  return 32;
-        case GGML_TYPE_IQ5_K:  return 48;
+        // Types that keep the exact loader although the requant one is faster at pp512 (A4000, docs/quasar/IK-GPU-GATE-A4000.md):
+        // IQ2_XS +11.9% / IQ2_S +14.4% add 2.9x / 2.75x of the ub-256 KLD noise floor (bar 2.5x); IQ4_K +4.9% and IQ5_K +2.0% are
+        // within the 1.5% KLD bar in one run (+1.33%) and over it in another (+1.53%, +2.78%), for little speed
+        case GGML_TYPE_IQ2_XS: return 0;
+        case GGML_TYPE_IQ2_S:  return 0;
+        case GGML_TYPE_IQ4_K:  return 0;
+        case GGML_TYPE_IQ5_K:  return 0;
         default:               return 0;
     }
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
 
-// GGML_CUDA_MMQ_REQUANT=1 enables the requant loaders on NVIDIA int8 MMA (Turing+). Default off: not yet measured here.
+// The requant loaders run on NVIDIA int8 MMA (Turing+) for the types of ggml_cuda_mmq_requant_min_J; GGML_CUDA_MMQ_REQUANT=0
+// turns them off. RTX A4000 (sm_86, docs/quasar/IK-GPU-GATE-A4000.md): MUL_MAT 386/386 and MUL_MAT_ID 150/150 either way, pp512
+// +3.9% (Q3_K) to +8.5% (IQ2_K) on the three types left, tg unchanged, KLD vs BF16 -0.5% .. +0.3% (bar 1.5%).
 static bool ggml_cuda_mmq_requant_enabled() {
     static const bool enabled = [] {
         const char * s = getenv("GGML_CUDA_MMQ_REQUANT");
-        return s != nullptr && atoi(s) != 0;
+        return s == nullptr || atoi(s) != 0;
     }();
     return enabled;
 }

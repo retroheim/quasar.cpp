@@ -4,10 +4,15 @@ Port of ik_llama.cpp PR #2574 (Iwan Kawrakow's tree, MIT). For Q3_K, IQ2_XS, IQ2
 the CUDA MMQ tile loader turns each pair of 16-value blocks into one int8 block of 32, scaled by the larger of the
 two block scales, and the tile goes through the q8_0 MMA vec_dot instead of the q8_0_16 one.
 
-- Gate: `GGML_CUDA_MMQ_REQUANT=1`. Default off until the numbers below are reproduced on our cards.
+- Gate: on by default since the A4000 run (2026-11-09, `IK-GPU-GATE-A4000.md`); `GGML_CUDA_MMQ_REQUANT=0` turns it off. Only Q3_K, IQ2_K and IQ3_K
+  take it (`min_J` 64, 48, 40; pp512 +3.9%, +8.5%, +7.2%; KLD change vs requant off on the A4000, Qwen3-1.7B imatrix quants,
+  24 chunks: -0.05%, +0.28%, -0.51%). Excluded (`min_J` 0): IQ2_XS and IQ2_S (KLD against the `-ub 256` noise floor 2.93x and 2.75x,
+  bar 2.5x) and IQ4_K / IQ5_K (KLD change vs requant off +1.33% in the gate run, +1.53% / +2.78% in the recheck, bar 1.5%; the
+  speed gain was +4.9% / +2.0%, within noise for IQ5_K). The relative-KLD metric moves by about 1.5 points between runs at 24
+  chunks, so the exclusions stay until a longer run (>= 100 chunks) says otherwise.
 - Scope: NVIDIA int8 MMA (Turing and newer) only. HIP, MUSA, Volta and the dp4a path never take it.
 - Applies to MUL_MAT and MUL_MAT_ID (same `mul_mat_q` kernel), only for tile widths `J >= min_J`:
-  Q3_K 64, IQ2_XS 24, IQ2_S 40, IQ2_K 48, IQ3_K 40, IQ4_K 32, IQ5_K 48 (ik's sm_86 thresholds,
+  Q3_K 64, IQ2_K 48, IQ3_K 40 (ik's sm_86 thresholds, also IQ2_XS 24, IQ2_S 40, IQ4_K 32, IQ5_K 48 there, off here;
   `ggml_cuda_mmq_requant_min_J`). Smaller tiles keep the old loader.
 - Error: the block with the larger scale is exact; the other is rounded with at most 0.52 LSB of the new int8
   block (exhaustive check over all value/scale pairs: IQ2_XS/IQ2_S 0.484, IQ2_K 0.500, IQ3_K 0.520,
@@ -15,7 +20,7 @@ two block scales, and the tile goes through the q8_0 MMA vec_dot instead of the 
 - ik's numbers (RTX A2000, sm_86, Llama-3.1-8B): `mul_mat_q` time -7% (Q3_K) to -21% (IQ4_K), KLD vs BF16
   +0.0% to +1.4%. TG unchanged.
 
-Status: compile-verified only (sm_86). Runtime correctness and speed are not measured yet.
+Status: run on an RTX A4000 (sm_86) on 2026-11-09, see `IK-GPU-GATE-A4000.md` (MUL_MAT 386/386, MUL_MAT_ID 150/150 with it on and off).
 
 ## Run-book (aurora, sm_86)
 
