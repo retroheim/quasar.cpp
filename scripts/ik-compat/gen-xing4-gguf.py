@@ -4,6 +4,8 @@
 # structure agrees with ik_llama.cpp (perplexity per chunk) and between backends, not the quality.
 #   python3 gen-xing4-gguf.py <gguf-py dir> out.gguf <seed>
 # Environment: STDEV (matrices, 0.05), FNSTD (hc_fn, 0.05), HCSCALE (hc_scale, 0.5), HCBASE (hc_base std, 0.5),
+#   COMBBASE (std of the comb part of hc_base, default HCBASE: 40 makes the comb logits exceed the clamp only),
+#   OUTSTD (output.weight, 0.3: logits far apart, perplexity 1e4 and up; 0.08 gives logits of order 1),
 #   MTP=1 appends a NextN layer (no mHC tensors), NEXTN_KEY=1 also writes nextn_predict_layers,
 #   GATING=none|softmax|sigmoid (none leaves the key out, 'softmax' is the default of the loader),
 #   MAGNITUDE (2.0), ITERS (8), NLAYER (4 main layers, the first one dense), TIED=1 leaves out output.weight,
@@ -110,7 +112,7 @@ def norm(n):
 w.add_tensor("token_embd.weight", mat(n_vocab, n_embd, std=0.3))
 w.add_tensor("output_norm.weight", norm(n_embd))
 if not env("TIED"):
-    w.add_tensor("output.weight", mat(n_vocab, n_embd, std=0.3))
+    w.add_tensor("output.weight", mat(n_vocab, n_embd, std=float(env("OUTSTD", "0.3"))))
 for i in range(n_layer):
     p = f"blk.{i}."
     mtp = i >= n_main
@@ -119,7 +121,9 @@ for i in range(n_layer):
     if not mtp:
         for site in ("attn", "ffn"):
             w.add_tensor(p + f"hc_{site}_fn.weight", mat(hc_mix, hc_dim, std=fnstd))
-            w.add_tensor(p + f"hc_{site}_base.weight", rng.normal(0.0, hcbase, size=hc_mix).astype(np.float32))
+            base = rng.normal(0.0, hcbase, size=hc_mix).astype(np.float32)
+            base[2 * hc:] = rng.normal(0.0, float(env("COMBBASE", hcbase)), size=hc_mix - 2 * hc).astype(np.float32)
+            w.add_tensor(p + f"hc_{site}_base.weight", base)
             w.add_tensor(p + f"hc_{site}_scale.weight", (hcscale * (1.0 + rng.normal(0.0, 0.2, size=3))).astype(np.float32))
     w.add_tensor(p + "attn_q_a.weight", mat(q_lora, n_embd))
     w.add_tensor(p + "attn_q_a_norm.weight", norm(q_lora))
