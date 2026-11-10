@@ -376,6 +376,12 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("attn_v_b.weight")         == std::string::npos;
     }
 
+    // xing4: the mHC projections are small and mix every residual stream (ik_llama.cpp keeps them unquantized)
+    if (arch == LLM_ARCH_XING4_0) {
+        quantize &= name.find("hc_attn_fn.weight") == std::string::npos;
+        quantize &= name.find("hc_ffn_fn.weight")  == std::string::npos;
+    }
+
     // the decision head of vllm-decision2 is small and computed in F32
     if (arch == LLM_ARCH_VLLM_DECISION2) {
         quantize &= name.compare(0, 9, "decision.") != 0;
@@ -795,6 +801,15 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_model_quantize_params * params, const ggml_tensor * tensor, ggml_type default_type, const tensor_metadata & tm) {
     if (!tensor_allows_quantization(params, qs.model.arch, tensor)) {
         return tensor->type;
+    }
+    // xing4 (as in ik_llama.cpp): the MLA latent projections stay at the source type for Q6_K and Q8_0
+    if (qs.model.arch == LLM_ARCH_XING4_0 && (params->ftype == LLAMA_FTYPE_MOSTLY_Q6_K || params->ftype == LLAMA_FTYPE_MOSTLY_Q8_0)) {
+        const std::string tname(tensor->name);
+        if (tname.find("attn_kv_a_mqa.weight") != std::string::npos ||
+            tname.find("attn_k_b.weight")      != std::string::npos ||
+            tname.find("attn_v_b.weight")      != std::string::npos) {
+            return tensor->type;
+        }
     }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == tensor_category::TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large

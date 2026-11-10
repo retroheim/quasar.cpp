@@ -172,6 +172,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_BEAM,             "beam"             },
     { LLM_ARCH_KOLIBRI1,         "kolibri1"         },
     { LLM_ARCH_RICURSIVE,        "ricursive"        },
+    { LLM_ARCH_XING4_0,          "xing4_0"          },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
 
@@ -1422,6 +1423,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_GLM5_NEXT:
+        case LLM_ARCH_XING4_0:
         case LLM_ARCH_QWEN3TTS:
             return false;
         default:

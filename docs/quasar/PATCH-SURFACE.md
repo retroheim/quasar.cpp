@@ -118,6 +118,14 @@ Every line we change in a file owned by a source fork is a potential conflict on
   enum + name, `LLM_KV_SWIGLU_CLAMP` and `LLM_TENSOR_ATTN_VRES_LAMBDA` (both at the end of their
   enums), `llama_layer::attn_vres_lambda`, the `llama_model_mapping` case and the NEOX rope case in
   `llama-model.cpp`, and the gguf-py constants. Tensor and key names equal ik's, keep them.
+- **Xing4.0 / `xing4_0`** (ik_llama.cpp #2832, #2847, #2863, #2866; `docs/quasar/IK-PORT-XING4.md`): new
+  `src/models/xing4.cpp`; hooks are the arch enum + name (end of the lists), the `llama_model_mapping` case, the
+  NORM rope case and the hparams log list in `llama-model.cpp`, `llm_arch_supports_sm_tensor` in `llama-arch.cpp`,
+  `graph_max_nodes` in `llama-context.cpp`, the two xing4 blocks in `llama-quant.cpp`, and the gguf-py constants.
+  Tensor and key names equal ik's, keep them. The loader replaces `key_length` / `value_length` /
+  `head_count_kv` by the MLA cache sizes and reads the NextN layer count from the tensors. The comb logit clamp
+  (+-30) and eps 0 of the hc block are ik's values (without the clamp the sinkhorn gives NaN), do not change
+  them to the dsv4 values. UNVERIFIED against a real checkpoint.
 - **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
   per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
   side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).
