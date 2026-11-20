@@ -2,6 +2,7 @@
 
 #include "../tools/server/server-quasar-cache.h"
 #include "../tools/server/server-task.h"
+#include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -31,7 +32,7 @@ static server_prompt_cache_state make_state(const llama_tokens & tokens, size_t 
     server_prompt_cache_state s;
     s.prompt.tokens = server_tokens(tokens, false);
     for (const auto & [n, sz] : ckpts) {
-        s.prompt.checkpoints.push_back(make_ckpt(n, sz));
+        s.prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_ckpt(n, sz)));
     }
     s.data.main.resize(data_size);
     return s;
@@ -40,7 +41,7 @@ static server_prompt_cache_state make_state(const llama_tokens & tokens, size_t 
 static std::vector<int64_t> ckpt_tokens(const server_prompt_cache_state & s) {
     std::vector<int64_t> res;
     for (const auto & c : s.prompt.checkpoints) {
-        res.push_back(c.n_tokens);
+        res.push_back(c->n_tokens);
     }
     return res;
 }
@@ -130,7 +131,7 @@ static void test_trim_checkpoints(testing & t) {
         server_prompt prompt;
         prompt.tokens = server_tokens(llama_tokens{1, 2, 3}, false);
         for (int64_t n : {10, 20, 30, 40}) {
-            prompt.checkpoints.push_back(make_ckpt(n, MiB));
+            prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_ckpt(n, MiB)));
         }
         auto * s = cache.alloc(prompt, MiB, 0);
         t.assert_true("allocated", s != nullptr);
@@ -144,7 +145,7 @@ static void test_trim_checkpoints(testing & t) {
         cache.states.push_back(make_state({7, 8, 9}, MiB, {{10, MiB/2}, {20, MiB/2}}));
         server_prompt prompt;
         prompt.tokens = server_tokens(llama_tokens{1, 2, 3}, false);
-        prompt.checkpoints.push_back(make_ckpt(10, MiB/2));
+        prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_ckpt(10, MiB/2)));
         auto * s = cache.alloc(prompt, MiB, 0);
         t.assert_true("allocated", s != nullptr);
         t.assert_equal("old state kept", (size_t) 2, cache.states.size());
@@ -396,7 +397,7 @@ static void test_ckpt_spill(testing & t) {
         cache.spill = &sp;
         auto st = make_state(seq_tokens(60), MiB, {});
         for (int64_t n : {10, 20, 30, 40}) {
-            st.prompt.checkpoints.push_back(make_spill_ckpt(n, MiB/2, (uint8_t) n));
+            st.prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_spill_ckpt(n, MiB/2, (uint8_t) n)));
         }
         cache.states.push_back(std::move(st));
         cache.update();
@@ -417,7 +418,7 @@ static void test_ckpt_spill(testing & t) {
         server_prompt prompt;
         prompt.tokens = server_tokens(seq_tokens(60), false);
         for (int64_t n : {10, 20, 30, 40}) {
-            prompt.checkpoints.push_back(make_spill_ckpt(n, MiB/2, (uint8_t) n));
+            prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_spill_ckpt(n, MiB/2, (uint8_t) n)));
         }
         t.assert_true("allocated", cache.alloc(prompt, MiB, 0) != nullptr);
         t.assert_equal("three spilled", (size_t) 3, sp.entries().size());

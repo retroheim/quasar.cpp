@@ -334,7 +334,7 @@ struct llama_moe_cache::impl {
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
         }
 
-        if (model.hparams.no_alloc) {
+        if (model.no_alloc()) {
             // only used to measure the memory use, see llama_context::memory_breakdown
             for (device & d : devices) {
                 if (!d.ctx) {
@@ -385,7 +385,7 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-        if (!model.hparams.no_alloc) {
+        if (!model.no_alloc()) {
             std::vector<const ggml_tensor *> host_experts;
             for (const layer & l : layers) {
                 if (l.ig >= 0) {

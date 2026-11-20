@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 // quasar: host prompt cache and slot matching helpers
 // ideas from ik_llama.cpp (Iwan Kawrakow): PR #2641 (checkpoint trim), PR #1079 (reasoning-aware slot match)
 
@@ -45,14 +47,17 @@ struct server_prompt_match {
 // LCP of a and b and their lengths; reasoning spans are excluded when rs is enabled and neither list has mtmd chunks
 server_prompt_match server_prompt_match_tokens(const server_reasoning_strip * rs, const server_tokens & a, const server_tokens & b);
 
+// prompt checkpoints as kept by the server prompt cache (upstream: shared, immutable)
+using server_ckpt_list = std::list<std::shared_ptr<const common_prompt_checkpoint>>;
+
 // mark checkpoints to drop until at least n_over bytes are freed, oldest first
 // the prompt-end checkpoint (largest n_tokens) goes last, and never when keep_end is set
 // returns the bytes freed; drop is resized to ckpts.size()
-size_t server_prompt_checkpoints_pick_drop(const std::list<common_prompt_checkpoint> & ckpts, size_t n_over, bool keep_end, std::vector<bool> & drop);
+size_t server_prompt_checkpoints_pick_drop(const server_ckpt_list & ckpts, size_t n_over, bool keep_end, std::vector<bool> & drop);
 
 // copy of ckpts without the entries marked in drop (an empty drop keeps all)
 // dropped entries are written to spill when it is set, tokens is the prompt they belong to
-std::list<common_prompt_checkpoint> server_prompt_checkpoints_copy_kept(const std::list<common_prompt_checkpoint> & ckpts, const std::vector<bool> & drop,
+server_ckpt_list server_prompt_checkpoints_copy_kept(const server_ckpt_list & ckpts, const std::vector<bool> & drop,
         const server_tokens * tokens = nullptr, server_ckpt_spill * spill = nullptr);
 
 // drop context checkpoints until size() + size_reserve fits in limit_size: oldest state first, oldest checkpoint first
