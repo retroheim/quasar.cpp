@@ -3781,7 +3781,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_set_rows_f32_f16, "rms_norm_set_rows_f32_f16", RMS_SHADER(rms_norm_set_rows_f32_f16), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, rms_set_rows_block_size, rms_unroll}, 1, true, rms_subgroups);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_partials_f32, "rms_norm_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_partials_f32, "rms_norm_mul_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1}, 1, true);
-    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_fwht_f32, "rms_norm_mul_fwht_f32", rms_norm_fwht_f32_len, rms_norm_fwht_f32_data, "main", 5, sizeof(vk_op_rms_norm_fwht_push_constants), {1, 1, 1}, {0, 1}, 1, true);
+    // quasar: rms_norm.comp takes BLOCK_SIZE (3) and UNROLL (4) as specialization constants since the upstream sync; the
+    // fused transform needs 512 (one workgroup per 512-column slice, fwsh[512]). Left at its default value, rows after
+    // the first came out wrong on the NVIDIA driver, so both are always specialized.
+    ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_fwht_f32, "rms_norm_mul_fwht_f32", rms_norm_fwht_f32_len, rms_norm_fwht_f32_data, "main", 5, sizeof(vk_op_rms_norm_fwht_push_constants), {1, 1, 1}, {0, 1, 0, 512, 1}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_partials_fwht_f32, "rms_norm_mul_partials_fwht_f32", rms_norm_partials_fwht_f32_len, rms_norm_partials_fwht_f32_data, "main", 6, sizeof(vk_op_rms_norm_fwht_push_constants), {1, 1, 1}, {0, 1}, 1, true);
 
     if (sizeof(vk_op_rms_norm_mul_rope_push_constants) <= device->properties.limits.maxPushConstantsSize) {
