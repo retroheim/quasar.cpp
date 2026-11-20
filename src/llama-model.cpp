@@ -3962,8 +3962,13 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             return LLAMA_ROPE_TYPE_MROPE;
         case LLM_ARCH_QWEN3VL:
         case LLM_ARCH_QWEN3VLMOE:
-        case LLM_ARCH_QWEN35:
         case LLM_ARCH_QWEN35MOE:
+            // TheTom Drama-3 speech bridge: a Qwen3.5-MoE backbone without M-RoPE sections is plain NeoX
+            if (const auto & s = model->hparams.rope_sections; s[0] || s[1] || s[2] || s[3]) {
+                return LLAMA_ROPE_TYPE_IMROPE;
+            }
+            return LLAMA_ROPE_TYPE_NEOX;
+        case LLM_ARCH_QWEN35:
         case LLM_ARCH_CLEF:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_QWEN3TTS:

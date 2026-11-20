@@ -1171,6 +1171,9 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_CHAMELEON) {
         return false; // Only half-implemented and to be removed in the future.
     }
+    if (arch == LLM_ARCH_DSPARK) {
+        return false; // quasar: PrismML draft-only arch, needs dspark.* draft keys the generic generator does not write
+    }
     if (arch == LLM_ARCH_WAVTOKENIZER_DEC) {
         return false; // FIXME CUDA backend crashes.
     }

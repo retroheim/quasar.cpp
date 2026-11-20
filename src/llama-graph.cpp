@@ -2529,6 +2529,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     );
 }
 
+static bool llm_moe_decode_sum_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_MOE_DECODE_SUM");
+        return s != nullptr && atoi(s) != 0;
+    }();
+    return enabled;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2956,7 +2964,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (n_expert_used_il == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], 0));
-    } else if (n_tokens == 1 && experts->ne[1] == (int64_t) n_expert_used_il) {
+    } else if (n_tokens == 1 && experts->ne[1] == (int64_t) n_expert_used_il && llm_moe_decode_sum_enabled()) {
+        // opt-in (LLAMA_MOE_DECODE_SUM=1): the decode graph then differs from the reserved tg graph and the scheduler
+        // reallocates (GGML_SCHED_DEBUG_REALLOC aborts on it), so the upstream view/add tree is the default
         // TurboQuant fork: on decode permute+sum_rows beats n_expert_used views + adds; prefill keeps the
         // view/add tree below since the cont/permute of a large expert slab is slower there
         ggml_tensor * experts_pe = ggml_cont(ctx0, ggml_permute(ctx0, experts, 1, 0, 2, 3));
@@ -4606,7 +4616,9 @@ ggml_tensor * llm_graph_context::build_rs(
     ggml_tensor * states_all = ggml_get_rows(ctx0, states, state_copy);
 
     // With one state there is no relocation tail. Keep the direct gather for backend fusions.
-    if (n_rs == 1 && n_seqs == 1 && !get_state_rows) {
+    // only in single-sequence contexts: there the tg graph reserved by sched_reserve takes this path too, otherwise a
+    // one-sequence decode would not fit the reserved buffers and the scheduler reallocates (GGML_SCHED_DEBUG_REALLOC)
+    if (n_rs == 1 && n_seqs == 1 && !get_state_rows && cparams.n_seq_max == 1) {
         ggml_build_forward_expand(gf, states_all);
         return states_all;
     }

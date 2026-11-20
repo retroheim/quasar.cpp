@@ -107,11 +107,18 @@ int main() {
                 case GGML_TYPE_Q5_CR:
                 case GGML_TYPE_Q6_CR:
                 case GGML_TYPE_Q8_CR:
+                // weight-only types (PrismML, ik_llama.cpp ports): never a KV cache type
+                case GGML_TYPE_PQ2_0:
+                case GGML_TYPE_PTQ1_0:
                     continue;
                 default:
                     break;
             }
 
+            // ik_llama.cpp weight types sit at ids >= 133 (see ggml.h), also weight-only
+            if (ggml_type_value >= GGML_TYPE_Q6_0 && ggml_type_value != GGML_TYPE_PQ2_0 && ggml_type_value != GGML_TYPE_PTQ1_0) {
+                continue;
+            }
             const auto capabilities =
                 ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type_value);
             t.assert_true(ggml_type_name(ggml_type_value), capabilities.classified);

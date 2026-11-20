@@ -1930,13 +1930,17 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     }
     mapper->from_ast(active_ctx.ast, result);
 
-    if (recovered_malformed_utf8) {
-        // Recovery must not turn a corrupted tool call into an executable one:
-        // malformed bytes inside a tool call surface as U+FFFD in its fields.
+    {
+        // Recovery must not turn a corrupted tool call into an executable one: malformed bytes inside a tool call
+        // surface as U+FFFD in its fields after the retry, or stay raw when the parser accepted them directly
+        std::string tmp;
+        const bool input_malformed = recovered_malformed_utf8 || common_utf8_sanitize(ctx.input, tmp);
+        const auto corrupted = [&](const std::string & f) {
+            std::string tmp_f;
+            return (input_malformed && f.find("\xef\xbf\xbd") != std::string::npos) || common_utf8_sanitize(f, tmp_f);
+        };
         for (const auto & tool_call : msg.tool_calls) {
-            if (tool_call.id.find("\xef\xbf\xbd") != std::string::npos ||
-                tool_call.name.find("\xef\xbf\xbd") != std::string::npos ||
-                tool_call.arguments.find("\xef\xbf\xbd") != std::string::npos) {
+            if (corrupted(tool_call.id) || corrupted(tool_call.name) || corrupted(tool_call.arguments)) {
                 LOG_WRN("%s: malformed UTF-8 inside %s tool call\n", __func__, common_chat_format_name(params.format));
                 throw std::runtime_error(std::string("The model produced output that does not match the expected ") +
                                          common_chat_format_name(params.format) + " format");

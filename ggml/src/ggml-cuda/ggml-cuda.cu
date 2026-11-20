@@ -8007,7 +8007,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
+            // the range check skips sources whose op is GGML_OP_NONE (graph inputs), so an input that the
+            // allocator placed under dst is checked here: the kernel reads it while writing dst
+            const bool inputs_alias_dst = ggml_cuda_tensors_overlap(match.dst, match.experts) ||
+                ggml_cuda_tensors_overlap(match.dst, match.weights) ||
+                (match.expert_scale && ggml_cuda_tensors_overlap(match.dst, match.expert_scale));
+            if (!inputs_alias_dst && ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 if (!ggml_cuda_tail_verify_pending().empty()) {
