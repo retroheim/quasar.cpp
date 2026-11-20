@@ -47,21 +47,48 @@ PrismML had last synced ggml at d854d98ba (2026-10-26), so ggml was merged direc
 SYCL and Metal were merged but not built here (no hardware). The SYCL PQ2_0/PTQ1_0 mat-vec launchers were regenerated
 with upstream's `launch_mul_mat_vec_q`.
 
-## Build and test status (at merge commit)
+## Build and test status
 
 Build: CPU + CUDA (nvcc 12.4, sm_86) Release, every target, no errors. Not built: Vulkan, ROCm, SYCL, Metal.
 
-`ctest -E test-backend-ops` (CUDA runtime fell back to the stub `libcuda`, so CUDA ran on CPU): 92/103 pass. Failures:
+### ctest (A4000, real driver)
 
-| test | cause | status |
+98/103 pass. The 5 failures are the environment: `numpy` missing (test-jinja-py, test-conversion-fp8,
+test-kv-cache-scales), vocab files not downloaded (test-tokenizers-ggml-vocabs). test-kv-mean-center is not built
+(it uses the removed `llama_model_saver(arch, ctx)`).
+
+Fixed on the way (merge regressions or pre-existing failures the new upstream tests exposed):
+
+| symptom | cause | fix |
 |---|---|---|
-| test-jinja-py, test-conversion-fp8, test-kv-cache-scales | `numpy` missing in the environment | env |
-| test-tokenizers-ggml-vocabs | vocab files not downloaded | env |
-| test-kv-stream-cuda-attn, -set-rows | no real CUDA driver in this run (stub libcuda) | rerun with the driver |
-| test-generate-models (+ test-llama-context, dependent) | upstream's generator builds every arch; PrismML's `dspark` arch needs `dspark.block_size` | open: skip or seed PrismML-only archs |
-| test-gguf | handcrafted-file cases fail (`failed to seek to beginning of data section`) | open: check our gguf changes vs upstream's new cases |
-| test-chat | `expected failure for corrupted tool call argument` | open |
-| test-drama3-rope | aborts | open |
-| test-kv-mean-center | not built: uses the removed `llama_model_saver(arch, ctx)` | open |
+| test-llama-context segfault on deepseek32 / dots3note / mistral-large4 | `llama_model_set_attn_rot(false)` dropped the lightning-indexer rotation the DSA graphs always multiply by | indexer rotation is always created (as upstream) |
+| test-llama-context `unexpected graph reallocation` (upstream's new `GGML_SCHED_DEBUG_REALLOC` guard) on every MoE and recurrent model | TheTom's decode-only MoE permute+sum_rows, and PrismML's single-state recurrent fast path, made the decode graph outgrow the reserved tg graph | the MoE sum is opt-in (`LLAMA_MOE_DECODE_SUM=1`); the recurrent fast path only runs with `n_seq_max == 1` |
+| test-moe-weighted-reduce `x_in_dst` | upstream #25952 fusion's range check skips graph inputs | explicit dst/input overlap check |
+| test-chat corrupted tool call accepted | upstream's parser takes the raw bytes on the first pass, so PrismML's retry-only guard never ran | the guard also runs when the input had malformed UTF-8 |
+| test-drama3-rope | TheTom's Drama-3 rope rule for QWEN35MOE was lost in an earlier merge | restored |
+| test-gguf handcrafted files | the test sized row-scaled (ik) types as `ggml_row_size(type, total_ne)` | per-row size times rows |
+| test-generate-models | upstream's generator builds every arch; PrismML's draft-only `dspark` needs draft keys | skipped there |
+| test-kv-stream-cuda-set-rows | the KV classification test asserted on weight-only ik / Prism types | skipped |
 
-test-backend-ops (A4000) and quasar-gate were not run yet.
+### test-backend-ops (A4000, `-p '^(?!.*dup=1)'`)
+
+Compared op by op against pre-sync `main` (07db91daa) on the same card:
+
+| op | pre-sync main | this branch |
+|---|---|---|
+| FLASH_ATTN_EXT | all pass | 19331/19331 (after fixing the rotated K/V order, see below) |
+| MUL_MAT | | 3770/3770 (after the cuBLAS converter fallback) |
+| MUL_MAT_VEC_FUSION | 1216/1708 | 492 failures = the same 492 as main, + 12 new PrismML #397 cases |
+| GET_ROWS | 372/380 | 372/380 (iq6_k tolerance, pre-existing) |
+| MUL_MAT_RESIDUAL_FUSION | 23/24 | 23/24 |
+| TOPK_MOE | 576/576 | 576/576 |
+
+Regressions found and fixed here:
+- FA MMA with native q8_0/q4_0 KV returned NaN rows when the Q batch was not a tile multiple: upstream's rotated
+  K/V read order (#32407) was gated on the f16 stage count, the quantized path loads synchronously.
+- MMVQ GLU fusion stopped firing for PTQ1_0 MUL_MAT_ID: the merged predicate checked `src1->ne[1]` (expert slots)
+  against PTQ1_0's 4-column MMVQ cap.
+- cuBLAS fallback asserted (`convert_func != nullptr`) for ik types: upstream now picks the compute type first.
+
+Open: the 492 MUL_MAT_VEC_FUSION "did not fire" failures predate the sync; the 12 PrismML #397 cases test a PQ2_0
+multi-column fusion PrismML only implements on Ada/Hopper, so they cannot pass on sm_86.
