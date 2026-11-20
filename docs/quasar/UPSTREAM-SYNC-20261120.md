@@ -28,8 +28,9 @@ PrismML had last synced ggml at d854d98ba (2026-10-26), so ggml was merged direc
   replaces our device copies of the Hadamard matrices), `llama_memory_bufs` / `no_alloc` model loading.
 - `prec_policy` is upstream's reference to `model.prec_policy`.
 - Server: prompt cache and slot selection moved to `server-slot-sched.*` upstream; our checkpoint trimming
-  (ik_llama.cpp #2641), reasoning-aware prompt matching and checkpoint spill were ported into it. Checkpoints are
-  `shared_ptr<const common_prompt_checkpoint>` now.
+  (ik_llama.cpp #2641), reasoning-aware prompt matching (prompt cache and `server_slot_sched::select`) and checkpoint
+  spill were ported into it, and `update_prompt_cache` again keeps the slot state when the cache save failed and
+  nothing better loaded. Checkpoints are `shared_ptr<const common_prompt_checkpoint>` now.
 - Upstream supersedes two ik ports: **xing4_0** (upstream #31589; our `src/models/xing4.cpp`, its arch/enum/gguf-py entries,
   quant rules and `scripts/ik-compat/gen-xing4-gguf.py` are removed) and the **gemma4 shared-KV row prune** (upstream version kept).
 
@@ -42,7 +43,6 @@ PrismML had last synced ggml at d854d98ba (2026-10-26), so ggml was merged direc
 | DFlash / DSpark | #32016 refactor (variant files `dflash2.cpp`, `lilicorr.cpp`, `dspark.cpp`, DSV4 / Mistral-Large-4 drafters, `--spec-type draft-dflash2/lilicorr`) | PrismML's DFly/TreeFlash, beam selection and Hadamard-latent tables live in its own `dflash.cpp` / `dspark.cpp` / `common/speculative.cpp` | arrives through PrismML's next upstream merge |
 | fused GDN probes | removed upstream | PrismML's GDN raw-gate/replay paths read `cparams.fused_gdn_*` | none |
 | `test-backend-ops.cpp` | new cases (F8_E4M3, TOP_K_MASK, mask broadcast, determinism self-compare, ...) | ours carries the TQ/turbo/FWHT/fusion cases | merge the new upstream cases |
-| server slot choice | upstream slot scheduler | our reasoning-strip similarity in `get_available_slot` and the save/load robustness tweak were dropped | port into `server-slot-sched.cpp` |
 
 SYCL and Metal were merged but not built here (no hardware). The SYCL PQ2_0/PTQ1_0 mat-vec launchers were regenerated
 with upstream's `launch_mul_mat_vec_q`.

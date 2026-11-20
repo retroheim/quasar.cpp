@@ -1481,6 +1481,7 @@ private:
 
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+        slot_sched.reasoning_strip        = &reasoning_strip; // quasar
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
@@ -1913,13 +1914,24 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        const bool saved = slot.prompt_save(*prompt_cache);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task))) {
+        // try to restore a better-matching entry (also covers the case where the
+        // save failed transiently but an older entry still matches the new prompt)
+        const bool loaded = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task));
+
+        // quasar: clear only when the save actually put the state into the cache and
+        // nothing better matched. when the save failed (cannot serialize, budget
+        // alloc failure) and nothing restored, the in-slot state is the only copy
+        // - keep it and let the prefix-reuse path handle the new prompt; clearing
+        // would trade a still-valid state for a full re-prefill.
+        if (saved && !loaded) {
             slot.prompt_clear();
         }
 
-        prompt_cache->update();
+        if (saved || loaded) {
+            prompt_cache->update();
+        }
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
     }

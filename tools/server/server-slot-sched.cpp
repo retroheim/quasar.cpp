@@ -373,6 +373,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // find the slot that has at least n% prompt similarity
     if (slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
+        float f_keep     = 0;
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -399,23 +400,25 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 continue;
             }
 
-            // fraction of the Longest Common Prefix length with respect to the input prompt length
-            const size_t lcp_len = tokens.get_common_prefix(task.tokens);
-            const float f_sim_cur = float(lcp_len) / task.tokens.size();
+            // quasar: LCP and lengths without reasoning spans when enabled [TAG_QUASAR_REASONING_STRIP]
+            const auto m = server_prompt_match_tokens(reasoning_strip, tokens, task.tokens);
 
-            SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
+            // fraction of the Longest Common Prefix length with respect to the input prompt length
+            const size_t lcp_len = m.lcp;
+            const float f_sim_cur = float(lcp_len) / std::max<size_t>(1, m.n_b);
+
+            SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, m.n_b, slot_prompt_similarity);
 
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
+                f_keep     = float(lcp_len) / std::max<size_t>(1, m.n_a);
 
                 ret = &slot;
             }
         }
 
         if (ret != nullptr) {
-            const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size();
-
             if (task.id_slot == -1) {
                 SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
                         f_sim_best, slot_prompt_similarity, f_keep);

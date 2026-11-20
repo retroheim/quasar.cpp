@@ -82,6 +82,47 @@ static void test_reasoning_strip(testing & t) {
     });
 }
 
+// slot choice by LCP similarity with reasoning spans excluded [TAG_QUASAR_REASONING_STRIP]
+static void test_slot_select(testing & t) {
+    server_reasoning_strip rs;
+    rs.beg = 100;
+    rs.end = 101;
+    rs.ws_after_end.insert(10);
+
+    // slot 0 holds the last turn with its reasoning, slot 1 another conversation and is the least recently used
+    server_prompt p0;
+    p0.tokens = server_tokens(llama_tokens{1, 2, 3, 100, 50, 51, 52, 53, 54, 55, 101, 10, 7, 8}, false);
+    server_prompt p1;
+    p1.tokens = server_tokens(llama_tokens{1, 2, 3, 9, 9, 9, 9}, false);
+
+    std::vector<server_slot_info> slots(2);
+    slots[0].id = 0; slots[0].t_last_used = 2; slots[0].prompt = &p0;
+    slots[1].id = 1; slots[1].t_last_used = 1; slots[1].prompt = &p1;
+
+    // the client resends the answer without the reasoning
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens = server_tokens(llama_tokens{1, 2, 3, 7, 8, 4, 5}, false);
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.5f;
+
+    t.test("raw", [&](testing & t) {
+        // raw LCP 3/7 is under the threshold: LRU picks slot 1 and caches its prompt
+        const auto plan = sched.select(slots, task, {});
+        t.assert_equal("slot", 1, plan.id_slot);
+        t.assert_true("update cache", plan.update_cache);
+    });
+
+    t.test("stripped", [&](testing & t) {
+        // LCP 5/7 without the reasoning span: slot 0 keeps all of its 5 stripped tokens
+        sched.reasoning_strip = &rs;
+        const auto plan = sched.select(slots, task, {});
+        sched.reasoning_strip = nullptr;
+        t.assert_equal("slot", 0, plan.id_slot);
+        t.assert_true("no cache update", !plan.update_cache);
+    });
+}
+
 static void test_trim_checkpoints(testing & t) {
     t.test("single state keeps data and prompt-end checkpoint", [](testing & t) {
         server_prompt_cache cache(2, 0);
@@ -441,6 +482,7 @@ int main(int argc, char ** argv) {
     }
 
     t.test("reasoning_strip",  test_reasoning_strip);
+    t.test("slot_select",      test_slot_select);
     t.test("trim_checkpoints", test_trim_checkpoints);
     t.test("ckpt_spill",       test_ckpt_spill);
 

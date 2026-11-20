@@ -132,6 +132,9 @@ struct server_slot_plan {
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
 
+    // quasar: reasoning-aware prompt matching, nullptr = raw tokens [TAG_QUASAR_REASONING_STRIP]
+    const struct server_reasoning_strip * reasoning_strip = nullptr;
+
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
