@@ -4,17 +4,17 @@ ik main moved ~100 commits past the wave-2 review point. History is rewritten, s
 (see IK-TRIAGE.md). Verdicts are against quasar `main` after the 2026-11-20 upstream sync
 (UPSTREAM-SYNC-20261120.md). Size: S < 100 lines, M < 500, L more.
 
-## Port, high (fixes to code we already ported, or small and on our hardware)
+## First-pass "high" list, checked against the code (2026-11-20)
 
-| ik PR | what | why | size |
-|---|---|---|---|
-| #2937 | CUDA fused up/gate: fall back correctly for types without MMQ | fixes our B6 fused up/gate port | S |
-| #2885 | skip the fused up-gate for SWIGLU_OAI / SITU when it would fall back | same path as B6 | S |
-| #2947 | CUDA: do not elide the fused MoE intermediate when another node reads it | correctness of the fused MoE path | S |
-| #2942 | per-step speculative restore must not move KV cell seq_id of a hybrid cache | MTP on hybrid (Qwen3.5/Bonsai) models | S |
-| #2941 | copy recurrent state rows by their own width in `build_s_copy` | recurrent state correctness | S |
-| #2946 | CUDA FA: stage q8_0/q4_0 KV tiles in MMA decode | decode speed with quantized KV on sm_86 | M |
-| #2870 | server: fix checkpoint positions, skip the KV scan until one is due | server checkpoints (overlaps upstream `--checkpoint-every-nt`) | S |
+None of these port: each patches ik-only code that quasar does not carry.
+
+| ik PR | what | result |
+|---|---|---|
+| #2937, #2885, #2947 | fixes to ik's `GGML_OP_FUSED_UP_GATE` / `ggml_cuda_moe_up_gate_unary` | N/A: our B6 port runs through upstream's MUL_MAT(_VEC) fusion, not ik's op |
+| #2941 | `llm_build_context::build_s_copy` row width | N/A: ik's recurrent cache layout; ours is upstream `llama-memory-recurrent` |
+| #2942 | ik per-step speculative restore on a hybrid cache | N/A: PrismML's MTP restore path differs; recheck if hybrid-cache MTP misbehaves |
+| #2870 | ik server checkpoint positions | N/A: quasar runs upstream's server checkpoints (`--checkpoint-every-nt`, slot scheduler) |
+| #2946 | stage q8_0/q4_0 KV tiles in MMA decode | already covered: PrismML's MMA path loads quantized KV (`flash_attn_ext_f16_load_tile_kv`); a speed A/B vs ik's staging is the only open question |
 
 ## Port, medium (needs design against our residency / upstream state)
 
