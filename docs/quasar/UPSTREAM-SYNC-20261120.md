@@ -40,11 +40,28 @@ PrismML had last synced ggml at d854d98ba (2026-10-26), so ggml was merged direc
 
 | area | upstream | why ours | follow-up |
 |---|---|---|---|
-| MMQ MoE scheduling | #31047 MoE linearization (`tile_spec`), and #26048, #32344, #32392, #30022 that build on it | the expert table of the residency system and `GGML_CUDA_MMQ_ID_BLOCKS` are written against per-expert bounds | port onto `tile_spec`, A4000 gate. The old ids helper lives on as `ggml_cuda_launch_mm_ids_helper_bounds` (`mmid-bounds.cu`); upstream MMF uses the new one |
+| MMQ MoE scheduling | #31047 MoE linearization (`tile_spec`), and #26048, #32344, #32392, #30022 that build on it | the expert table of the residency system and `GGML_CUDA_MMQ_ID_BLOCKS` are written against per-expert bounds | port onto `tile_spec`, A4000 gate. The old ids helper lives on as `ggml_cuda_launch_mm_ids_helper_bounds` (`mmid-bounds.cu`); upstream MMF uses the new one. Two limits stay with the old helper until then (both also on pre-sync main): duplicate expert ids in one row (upstream #32505 made them part of the op; MMQ gives wrong rows or an illegal access, `-ser` keeps them off CUDA), and MoE MMQ batches above smpbo/4 tokens (~25k on sm_86, `GGML_ASSERT(nbytes_shared <= smpbo)`) |
 | MoE cache | #30966 frequency-class LRU + `--moe-cache-cpu-share` | `llama-moe-offload` (residency adapter) uses the old cache API (`get_slot_map`, `backend(il)`) | port the adapter to `build_lookup`/`build_experts`; the option parses and warns for now |
 | DFlash / DSpark | #32016 refactor (variant files `dflash2.cpp`, `lilicorr.cpp`, `dspark.cpp`, DSV4 / Mistral-Large-4 drafters, `--spec-type draft-dflash2/lilicorr`) | PrismML's DFly/TreeFlash, beam selection and Hadamard-latent tables live in its own `dflash.cpp` / `dspark.cpp` / `common/speculative.cpp` | arrives through PrismML's next upstream merge |
 | fused GDN probes | removed upstream | PrismML's GDN raw-gate/replay paths read `cparams.fused_gdn_*` | none |
-| `test-backend-ops.cpp` | new cases (F8_E4M3, TOP_K_MASK, mask broadcast, determinism self-compare, ...) | ours carries the TQ/turbo/FWHT/fusion cases | merge the new upstream cases |
+
+## Merge losses found afterwards
+
+Every line that a fork-only commit (in `main`, not in ggml master) added and that `main` still had was looked up in
+the branch tree (`tools`, `common`, `src`, `include`, `ggml`, `examples`). What was missing and is restored:
+
+- server: reasoning-aware slot choice, the failed-save guard in `update_prompt_cache`, the spill directory read-back
+  at the reuse site and the spill of checkpoints the slot cap evicts, the drop of empty (non-serializable) checkpoints.
+- `test-backend-ops.cpp`: upstream's 72 test commits (they had been left out). Our `test_mul_mat_cr` and
+  `test_mul_mat_w4a8` now override `build_graph(ctx, ctx_weights)`: upstream's `test_mul_mat` builds its weights in a
+  weight context, so an override of `build_graph(ctx)` alone is never called. `test_mul_mat_vec_fusion` is
+  upstream's `test_mul_mat_fusion` now; the fusion guard (`required_fusion`) is kept and upstream's determinism
+  self-compare runs next to it.
+
+Everything else the scan listed is superseded upstream (grammar clone is a copy now, CPU concat rewrite #31179,
+upstream FWHT/GDN MMA/rotation code, Vulkan MUL_MAT ne3 broadcast) or reworded (model graph API, `build_attn_mha`,
+set-rows templates). PrismML #312 (reuse evicted checkpoint buffers) is not ported: checkpoints are shared
+`shared_ptr<const>` now, and upstream's no-init allocator already removes the zero fill.
 
 SYCL and Metal were merged but not built here (no hardware). The SYCL PQ2_0/PTQ1_0 mat-vec launchers were regenerated
 with upstream's `launch_mul_mat_vec_q`.
@@ -94,6 +111,40 @@ Regressions found and fixed here:
 
 Open: the 492 MUL_MAT_VEC_FUSION "did not fire" failures predate the sync; the 12 PrismML #397 cases test a PQ2_0
 multi-column fusion PrismML only implements on Ada/Hopper, so they cannot pass on sm_86.
+
+With upstream's test cases merged in (`-p '^(?!.*(dup=1|n=65536,k=256))'`, the two MoE MMQ limits listed above):
+38011/38698 on the A4000. Every failure is one of:
+- fusion guard only (our `required_fusion` check; the numbers compare fine): MUL_MAT_FUSION 674, of which 490 are the
+  cases that already missed on pre-sync `main` (no case that fired there misses now), 169 F8_E4M3 (upstream's new type,
+  no fused path on sm_86), the 12 PrismML #397 PQ2_0 cases, 2 NVFP4, and one q4_K K=2048 case that upstream routes to
+  few-row MMQ on purpose; MUL_MAT_FUSION_W4A8 2; MUL_MAT_RESIDUAL_FUSION 1 (as before).
+- GET_ROWS 8 (iq6_k tolerance, as before).
+- MUL_MAT_FUSION ptq1_0 + SWIGLU_CLAMP decode, 2: fixed after that run (the PTQ1_0 fused mat-vec lacked upstream's new
+  GLU op), now 0 numeric failures for ptq1_0.
+
+The merged cases also found: the NVFP4 MUL_MAT -> MUL(scale) MMQ fusion of #31296 asserting in our MMQ (left unfused
+until the tile_spec port), and the filter pre-check building every case in a 128-tensor context (`-o GATED_DELTA_NET_REPLAY`
+aborted; now sized by `ctx_tensors()`).
+
+### Vulkan and ROCm
+
+Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds
+never compile the Vulkan shaders, so the first Vulkan build found a merge break: our PQ2_0 / PTQ1_0 coopmat1 int8 MMQ
+loaders lacked the `in_bounds` argument of upstream #30283.
+
+test-backend-ops on Vulkan runs on the A4000 with only the NVIDIA ICD loaded (`VK_DRIVER_FILES=.../nvidia_icd.json`,
+`VK_LOADER_DRIVERS_DISABLE` unset for that process), so the 9070 XT is never touched. Compared op by op with pre-sync
+`main` built for Vulkan:
+
+| op | pre-sync main | this branch |
+|---|---|---|
+| everything else | | 38744/38776 overall before the fix below |
+| ADD_RMS_NORM_HADAMARD, MUL_MAT_HADAMARD (rms) | all pass | all pass (were 44/58 and 2 failures: the fused RMS_NORM -> Hadamard pipeline left the new BLOCK_SIZE / UNROLL specialization constants at their defaults, wrong for every row after the first on the NVIDIA driver; now specialized to 512 / 1) |
+| RMS_NORM_HADAMARD_LOOKAHEAD | 4 fail (n_tokens 33) | 8 fail (n_tokens 8 and 33); NMSE ~7e-7 against 1e-7, the same with every fusion off: f32 MUL_MAT rounding of the unrelated branch of the graph |
+| GATED_DELTA_NET_REPLAY | 7/14 (`exact=1` bit identity) | 7/14, same cases |
+| ELEM_CHAIN_FUSION | 1 fail | the same case |
+
+The cm1 int8 MMQ path (RDNA3/4) cannot run on the A4000; it is compile-checked only.
 
 ### KLD and speed against pre-sync main (A4000, wikitext-2 valid, ctx 512)
 
