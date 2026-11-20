@@ -2830,6 +2830,15 @@ private:
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
+        // a context that cannot serialize its KV state (block KV streaming) reports size zero; keeping the
+        // metadata-only entry would let a later restore skip the data load while proceeding on pos/n_tokens
+        // bookkeeping. drop it instead.
+        if (cur.empty()) {
+            SLT_WRN(slot, "dropping empty context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ") - context cannot serialize KV state\n",
+                    cur.pos_min, cur.pos_max, cur.n_tokens);
+            return;
+        }
+
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
         SLT_TRC(slot,
