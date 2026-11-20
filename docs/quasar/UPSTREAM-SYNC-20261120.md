@@ -146,6 +146,10 @@ test-backend-ops on Vulkan runs on the A4000 with only the NVIDIA ICD loaded (`V
 
 The cm1 int8 MMQ path (RDNA3/4) cannot run on the A4000; it is compile-checked only.
 
+End to end, Bonsai 2 9B PQ2_0 on Vulkan (A4000, `-fa 1`, wikitext-2, ctx 512, 12 chunks) against the pre-sync CUDA logits:
+this branch KLD 7.7e-4 +/- 1.1e-4, same top-1 98.2%; pre-sync `main` on Vulkan KLD 1.4e-3 +/- 7.4e-4, 98.4%. Both are the
+usual Vulkan-vs-CUDA difference; the fused Hadamard paths are in that graph.
+
 ### KLD and speed against pre-sync main (A4000, wikitext-2 valid, ctx 512)
 
 | model | KLD | same top-1 | note |
