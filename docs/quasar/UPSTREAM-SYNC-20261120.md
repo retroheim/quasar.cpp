@@ -92,3 +92,17 @@ Regressions found and fixed here:
 
 Open: the 492 MUL_MAT_VEC_FUSION "did not fire" failures predate the sync; the 12 PrismML #397 cases test a PQ2_0
 multi-column fusion PrismML only implements on Ada/Hopper, so they cannot pass on sm_86.
+
+### KLD and speed against pre-sync main (A4000, wikitext-2 valid, ctx 512)
+
+| model | KLD | same top-1 | note |
+|---|---|---|---|
+| Bonsai 2 27B PQ2_0 | 0 | 100% | bit-identical |
+| Bonsai 2 27B PTQ1_0 | 0 | 100% | bit-identical |
+| Bonsai 2 9B PQ2_0 (12 chunks) | 0 with FA | 100% | was 3e-4 before the FA rotation became opt-in |
+| Bonsai 2 9B PQ2_0, `-fa 0` | 1.3e-3 | | upstream's cuBLAS F16 batched compute-type selection for KQ/KQV; serving uses FA |
+| Qwen3-30B-A3B IQ4_XS, `-ncmoe 14` (6 chunks) | 2.2e-3 | 97.8% | PPL ratio 1.003 +/- 0.003; the first divergence is the Q5_K `attn_v` MMQ, and the sync build is the one closer to the CPU backend (layer-0 Vcur mean abs diff to CPU 6.4e-5 vs 1.5e-4, logits 0.064 vs 0.087) |
+
+Speed (llama-bench, `-fa 1`, the box was shared with load 80-290, so only paired rounds count): Bonsai 27B PQ2_0 /
+PTQ1_0 within -1..-4% pp512, -1..-2% tg128; Bonsai 9B pp2048 even, pp512 -4% in paired runs; Qwen3-30B-A3B with
+`-ncmoe 14` faster (pp512 419 vs 308, tg128 4.9 vs 2.7, noisy). Recheck pp512 on a quiet box before landing.
