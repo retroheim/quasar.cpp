@@ -3335,7 +3335,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const bool is_tq_weight = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
-    bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear && !is_tq_weight &&
+    // MUL_MAT_ID: src1->ne[1] counts expert slots, not columns; the batch limit is checked below with get_mmvq_mmid_max_batch
+    const bool mmvq_ok = tensor->op == GGML_OP_MUL_MAT_ID ? ggml_is_quantized(src0->type) :
+                                                             ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
+    bool use_mul_mat_vec_q = mmvq_ok && !bad_padding_clear && !is_tq_weight &&
                              !ggml_cuda_is_iqk_type(src0->type) &&
                              src0->type != GGML_TYPE_Q8_CR &&
                              src0->type != GGML_TYPE_Q5_CR &&
