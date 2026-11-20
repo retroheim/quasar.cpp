@@ -427,6 +427,9 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
                             case GGML_GLU_OP_SWIGLU_OAI:
                                 result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
                                 break;
+                            case GGML_GLU_OP_SWIGLU_CLAMP:
+                                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
+                                break;
                             default:
                                 result = result * gate_value;
                                 break;
@@ -487,6 +490,9 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
                             break;
                         case GGML_GLU_OP_SWIGLU_OAI:
                             result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                            break;
+                        case GGML_GLU_OP_SWIGLU_CLAMP:
+                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
                             break;
                         default:
                             result = result * gate_value;
@@ -666,7 +672,7 @@ static __device__ __forceinline__ void ptq1_0_ks_block_dot(
     }
 }
 
-static __device__ __forceinline__ float ptq1_0_ks_glu(const ggml_glu_op op, float result, const float gate_value) {
+static __device__ __forceinline__ float ptq1_0_ks_glu(const ggml_glu_op op, float result, const float gate_value, const float glu_limit) {
     switch (op) {
         case GGML_GLU_OP_SWIGLU:
             result *= ggml_cuda_op_silu_single(gate_value);
@@ -676,6 +682,9 @@ static __device__ __forceinline__ float ptq1_0_ks_glu(const ggml_glu_op op, floa
             break;
         case GGML_GLU_OP_SWIGLU_OAI:
             result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+            break;
+        case GGML_GLU_OP_SWIGLU_CLAMP:
+            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
             break;
         default:
             result = result * gate_value;
@@ -785,14 +794,14 @@ static __global__ void mul_mat_vec_ptq1_0_ks(
                         if (gate_bias) {
                             gate_value += gate_bias[row];
                         }
-                        result = ptq1_0_ks_glu(fusion.glu_op, result, gate_value);
+                        result = ptq1_0_ks_glu(fusion.glu_op, result, gate_value, fusion.glu_limit);
                     }
                 } else {
                     // four-warp path: the bias registers default to 0.0f and are always added
                     result += x_bias ? x_bias[row] : 0.0f;
                     if constexpr (has_gate) {
                         const float gate_value = sum[NM - 1] + (gate_bias ? gate_bias[row] : 0.0f);
-                        result = ptq1_0_ks_glu(fusion.glu_op, result, gate_value);
+                        result = ptq1_0_ks_glu(fusion.glu_op, result, gate_value, fusion.glu_limit);
                     }
                 }
             }
