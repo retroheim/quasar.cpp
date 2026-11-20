@@ -469,6 +469,51 @@ static void test_ckpt_spill(testing & t) {
     fs::remove_all(spill_test_dir("x").parent_path(), ec);
 }
 
+// a recurrent checkpoint: one position, the last token it covers
+static std::shared_ptr<const common_prompt_checkpoint> make_rec_ckpt(int64_t n_tokens) {
+    common_prompt_checkpoint c = make_ckpt(n_tokens, 1);
+    c.pos_min = n_tokens - 1;
+    return std::make_shared<const common_prompt_checkpoint>(std::move(c));
+}
+
+// a checkpoint found outside the prompt (spill directory) goes through the same bounds as a resident one [TAG_QUASAR_CKPT_SPILL]
+static void test_reuse_ckpt(testing & t) {
+    server_prompt p;
+    p.tokens = server_tokens(seq_tokens(100), false);
+
+    t.test("live state", [&](testing & t) {
+        const auto r = p.get_reuse(90, true, 0, 0);
+        t.assert_true("no checkpoint needed", !r.need_ckpt && !r.ckpt);
+        t.assert_equal("n_past", 90, r.n_past);
+    });
+
+    t.test("resident, then a closer spilled one", [&](testing & t) {
+        p.checkpoints = { make_rec_ckpt(40) };
+        auto r = p.get_reuse(90, true, 0, 99);
+        t.assert_true("need", r.need_ckpt);
+        t.assert_equal("thold", 90, r.pos_min_thold);
+        t.assert_equal("pos_next_max", 90, r.pos_next_max);
+        t.assert_equal("resident n_past", 40, r.n_past);
+        t.assert_equal("resident pos_next", 40, r.pos_next);
+
+        p.use_ckpt(r, make_rec_ckpt(80));
+        t.assert_equal("spilled n_past", 80, r.n_past);
+        t.assert_equal("spilled pos_next", 80, r.pos_next);
+        t.assert_equal("spilled ckpt", (int64_t) 80, r.ckpt->n_tokens);
+    });
+
+    t.test("no resident checkpoint", [&](testing & t) {
+        p.checkpoints.clear();
+        auto r = p.get_reuse(90, true, 0, 99);
+        t.assert_true("need", r.need_ckpt && !r.ckpt);
+        t.assert_equal("n_past", 0, r.n_past);
+
+        p.use_ckpt(r, make_rec_ckpt(60));
+        t.assert_equal("spilled n_past", 60, r.n_past);
+        t.assert_equal("spilled pos_next", 60, r.pos_next);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -483,6 +528,7 @@ int main(int argc, char ** argv) {
 
     t.test("reasoning_strip",  test_reasoning_strip);
     t.test("slot_select",      test_slot_select);
+    t.test("reuse_ckpt",       test_reuse_ckpt);
     t.test("trim_checkpoints", test_trim_checkpoints);
     t.test("ckpt_spill",       test_ckpt_spill);
 

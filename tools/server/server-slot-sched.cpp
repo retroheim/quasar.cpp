@@ -27,6 +27,10 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
         return res;
     }
 
+    res.need_ckpt     = true;          // quasar [TAG_QUASAR_CKPT_SPILL]
+    res.pos_min_thold = pos_min_thold;
+    res.pos_next_max  = res.pos_next;
+
     // search for a context checkpoint
     const auto it = std::find_if(
         checkpoints.rbegin(),
@@ -49,13 +53,17 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
         return res;
     }
 
-    const auto & cur = **it;
-
-    res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
-    res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
-    res.ckpt     = *it;
+    use_ckpt(res, *it);
 
     return res;
+}
+
+void server_prompt::use_ckpt(server_prompt_reuse & res, std::shared_ptr<const common_prompt_checkpoint> ckpt) const {
+    const auto & cur = *ckpt;
+
+    res.pos_next = std::min(res.pos_next_max, std::max(cur.pos_min + 1, cur.pos_max));
+    res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
+    res.ckpt     = std::move(ckpt);
 }
 
 //

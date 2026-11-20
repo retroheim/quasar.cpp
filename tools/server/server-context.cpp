@@ -2797,6 +2797,8 @@ private:
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
+            spill_checkpoint(slot, cur); // quasar [TAG_QUASAR_CKPT_SPILL]
+
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
@@ -2806,7 +2808,6 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
-                    spill_checkpoint(slot, **it); // quasar [TAG_QUASAR_CKPT_SPILL]
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
                     ++it;
@@ -4329,6 +4330,21 @@ private:
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
+                                // quasar: a spilled checkpoint closer to the shared prefix than any resident one [TAG_QUASAR_CKPT_SPILL]
+                                const int64_t t_disk = ggml_time_us();
+                                bool from_disk = false;
+                                if (reuse.need_ckpt && ckpt_spill.enabled() && !slot.prompt.tokens.has_mtmd) {
+                                    const int64_t n_ram = reuse.ckpt ? reuse.ckpt->n_tokens : 0;
+                                    const auto * e = ckpt_spill.find(slot.prompt.tokens.get_tokens(), n_prefix, [&](const server_ckpt_spill::entry & cur) {
+                                        return cur.n_tokens > n_ram && cur.pos_max <= reuse.pos_next_max && (cur.pos_min < reuse.pos_min_thold || cur.pos_min == 0);
+                                    });
+                                    common_prompt_checkpoint ckpt_disk;
+                                    if (e && ckpt_spill.load(*e, slot.prompt.tokens.get_tokens(), ckpt_disk)) {
+                                        slot.prompt.use_ckpt(reuse, std::make_shared<const common_prompt_checkpoint>(std::move(ckpt_disk)));
+                                        from_disk = true;
+                                    }
+                                }
+
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
@@ -4338,14 +4354,18 @@ private:
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
                                         }
-                                        // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
-                                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                                        // restored from a slot file or the spill directory, not guaranteed to load - fall back to full prompt re-processing
+                                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file or the spill directory\n");
                                         reuse = {};
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                        if (from_disk) {
+                                            SLT_INF(slot, "restored spilled context checkpoint (n_tokens = %" PRId64 ", n_past = %d, %.3f MiB) in %.2f ms\n",
+                                                    cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024, (ggml_time_us() - t_disk) / 1000.0);
+                                        }
                                     }
                                 }
 

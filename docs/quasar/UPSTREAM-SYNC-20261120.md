@@ -30,7 +30,9 @@ PrismML had last synced ggml at d854d98ba (2026-10-26), so ggml was merged direc
 - Server: prompt cache and slot selection moved to `server-slot-sched.*` upstream; our checkpoint trimming
   (ik_llama.cpp #2641), reasoning-aware prompt matching (prompt cache and `server_slot_sched::select`) and checkpoint
   spill were ported into it, and `update_prompt_cache` again keeps the slot state when the cache save failed and
-  nothing better loaded. Checkpoints are `shared_ptr<const common_prompt_checkpoint>` now.
+  nothing better loaded. The spill lookup runs after `server_prompt::get_reuse` (which now reports the bounds it
+  checked), and the slot cap spills the checkpoint it evicts again. Checkpoints are
+  `shared_ptr<const common_prompt_checkpoint>` now.
 - Upstream supersedes two ik ports: **xing4_0** (upstream #31589; our `src/models/xing4.cpp`, its arch/enum/gguf-py entries,
   quant rules and `scripts/ik-compat/gen-xing4-gguf.py` are removed) and the **gemma4 shared-KV row prune** (upstream version kept).
 

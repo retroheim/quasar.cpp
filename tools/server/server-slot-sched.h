@@ -16,6 +16,11 @@ struct server_prompt_reuse {
 
     // restore this checkpoint first, nullptr when the live state is used as it is
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
+
+    // quasar: the bounds get_reuse() checked, for a checkpoint found outside the prompt (spill directory) [TAG_QUASAR_CKPT_SPILL]
+    bool      need_ckpt     = false; // the live state cannot be used as it is
+    llama_pos pos_min_thold = 0;     // a checkpoint is usable when pos_min < pos_min_thold or pos_min == 0
+    llama_pos pos_next_max  = 0;     // pos_next of the shared prefix, a usable checkpoint ends at or before it
 };
 
 struct server_prompt {
@@ -51,6 +56,9 @@ struct server_prompt {
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+
+    // quasar: point res at ckpt, which must pass the res.pos_min_thold / res.pos_next_max checks [TAG_QUASAR_CKPT_SPILL]
+    void use_ckpt(server_prompt_reuse & res, std::shared_ptr<const common_prompt_checkpoint> ckpt) const;
 };
 
 struct server_prompt_data {
