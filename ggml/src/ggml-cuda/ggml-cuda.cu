@@ -3106,6 +3106,27 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         }
     }
 
+    // quasar: the ik_llama.cpp / PrismML types only have some of the dequantizers; fall back to a compute type
+    // whose src0 converter exists (row-scaled types dequantize through convert_iqk_rows and are not affected)
+    if (ggml_row_meta_size(src0->type) == 0 && src0->type != GGML_TYPE_F32) {
+        const auto has_convert = [&](ggml_type ct) {
+            switch (ct) {
+                case GGML_TYPE_F32:  return src0->type == GGML_TYPE_F32  || ggml_get_to_fp32_cuda(src0->type) != nullptr;
+                case GGML_TYPE_BF16: return src0->type == GGML_TYPE_BF16 || ggml_get_to_bf16_cuda(src0->type) != nullptr;
+                case GGML_TYPE_F16:  return src0->type == GGML_TYPE_F16  || ggml_get_to_fp16_cuda(src0->type) != nullptr;
+                default:             return false;
+            }
+        };
+        if (!has_convert(compute_type)) {
+            for (ggml_type ct : { GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+                if (has_convert(ct)) {
+                    compute_type = ct;
+                    break;
+                }
+            }
+        }
+    }
+
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
 
