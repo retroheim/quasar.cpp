@@ -160,6 +160,16 @@ usual Vulkan-vs-CUDA difference; the fused Hadamard paths are in that graph.
 | Bonsai 2 9B PQ2_0, `-fa 0` | 1.3e-3 | | upstream's cuBLAS F16 batched compute-type selection for KQ/KQV; serving uses FA |
 | Qwen3-30B-A3B IQ4_XS, `-ncmoe 14` (6 chunks) | 2.2e-3 | 97.8% | PPL ratio 1.003 +/- 0.003; the first divergence is the Q5_K `attn_v` MMQ, and the sync build is the one closer to the CPU backend (layer-0 Vcur mean abs diff to CPU 6.4e-5 vs 1.5e-4, logits 0.064 vs 0.087) |
 
-Speed (llama-bench, `-fa 1`, the box was shared with load 80-290, so only paired rounds count): Bonsai 27B PQ2_0 /
-PTQ1_0 within -1..-4% pp512, -1..-2% tg128; Bonsai 9B pp2048 even, pp512 -4% in paired runs; Qwen3-30B-A3B with
-`-ncmoe 14` faster (pp512 419 vs 308, tg128 4.9 vs 2.7, noisy). Recheck pp512 on a quiet box before landing.
+Speed (llama-bench `-fa 1`, pp512 / tg128). The A4000 throttles thermally under sustained load (93 C, SM clock down
+to 1155 of 2100 MHz, reason SW thermal slowdown), so block A/B rounds drift by up to 17% for the same build. The
+numbers below alternate the two builds on every repetition (`-r 1`, order flipped each pair, CPU load ~15) and give the
+median of the per-pair ratios branch / pre-sync main:
+
+| model | pairs | pp512 | tg128 |
+|---|---|---|---|
+| Bonsai 2 27B PQ2_0 | 8 | 0.997 | 0.998 |
+| Bonsai 2 27B PTQ1_0 | 8 | 1.006 | 0.997 |
+| Bonsai 2 9B PQ2_0 | 10 | 1.015 | 1.003 |
+
+PQ2_0 matmuls at the 9B and 27B shapes (N = 512) time the same on both builds (within 1%). An earlier -6% on 9B pp512
+did not reproduce. Qwen3-30B-A3B with `-ncmoe 14` is CPU-bound and too noisy to compare this way (+-10% per run).
