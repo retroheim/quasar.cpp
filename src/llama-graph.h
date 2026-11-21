@@ -54,7 +54,6 @@ enum llm_fused_op {
     LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
     LLM_FUSED_OP_GDN_AR, // prism: fused gated delta net probes (removed upstream)
     LLM_FUSED_OP_GDN_CH,
-    LLM_FUSED_OP_LIGHTNING_INDEXER,
     LLM_FUSED_OP_DSV4_HC_PRE,
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,

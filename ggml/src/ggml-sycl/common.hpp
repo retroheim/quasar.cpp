@@ -74,6 +74,7 @@ extern int g_ggml_sycl_quant_f16_gemm;
 extern int g_ggml_sycl_quant_s4_gemm;
 extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_enable_esimd;
+extern int g_ggml_sycl_mmid_esimd;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;

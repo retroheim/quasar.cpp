@@ -764,13 +764,10 @@ llama_kv_cache::llama_kv_cache(
             ggml_is_quantized(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
 
-        // always create Hadamard rotation tensors for DeepSeek lightning indexers: a functional requirement of
-        // the model, not optional tuning, so it overrides the default-off policy and llama_model_set_attn_rot
-        // (the DSA graphs multiply by the indexer rotation unconditionally, as upstream)
-        if ((model.arch == LLM_ARCH_DEEPSEEK32 || model.arch == LLM_ARCH_DEEPSEEK4 ||
-                model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_DOTS3NOTE ||
-                model.arch == LLM_ARCH_MISTRAL_LARGE4) &&
-                hparams.n_embd_head_k_full == hparams.indexer_head_size) {
+        // always create Hadamard rotation tensors for lightning indexer keys: a functional requirement of the
+        // model, not optional tuning, so it overrides the default-off policy and llama_model_set_attn_rot (the DSA
+        // graphs multiply by the indexer rotation unconditionally); which models have one is model.lid_k_hdmd()
+        if (model.lid_k_hdmd() && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
             attn_rot_k = true;
         }
 
