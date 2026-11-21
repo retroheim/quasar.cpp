@@ -126,6 +126,22 @@ The merged cases also found: the NVFP4 MUL_MAT -> MUL(scale) MMQ fusion of #3129
 until the tile_spec port), and the filter pre-check building every case in a 128-tensor context (`-o GATED_DELTA_NET_REPLAY`
 aborted; now sized by `ctx_tensors()`).
 
+### MoE offload end to end (Qwen3-30B-A3B IQ4_XS, all experts on the CPU with `-cmoe`, A4000)
+
+| mode | pre-sync main | this branch |
+|---|---|---|
+| `--moe-cache-mib 6000` (6 chunks) | PPL 5.2122 | PPL 5.2165, KLD 2.2e-3, same top-1 97.8% |
+| `--expert-ram-mib 20000 --expert-vram-mib 6000` (residency) | PPL 5.2122 | was PPL 6.5e7 (fixed, see below), now 5.2165, KLD 2.2e-3 |
+| greedy generation, plain `-cmoe` | | first 32 tokens identical to main, decode 25.1 vs 20.8 t/s |
+| greedy generation, residency tiers | | same text as main |
+| residency with a small RAM tier and `--expert-blob-dir` | CUDA illegal memory access | the same (pre-existing, open) |
+
+The residency regression: upstream #31188's fused MMQ gate/up/GLU for MUL_MAT_ID read the gate experts from the
+tensor while residency serves them through a per-expert pointer table. MUL_MAT_IDs with a table stay unfused in MMQ,
+and the scale/bias epilogue fusions now pass the table on. `test_mul_mat_id_table_glu` had never run a fusion (node by
+node comparison, VIEW nodes between gate and up); it runs the whole graph now, with a Qwen3-30B-A3B shaped case that
+fails without the fix.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds
