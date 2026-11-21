@@ -134,12 +134,13 @@ aborted; now sized by `ctx_tensors()`).
 | `--expert-ram-mib 20000 --expert-vram-mib 6000` (residency) | PPL 5.2122 | was PPL 6.5e7 (fixed, see below), now 5.2165, KLD 2.2e-3 |
 | greedy generation, plain `-cmoe` | | first 32 tokens identical to main, decode 25.1 vs 20.8 t/s |
 | greedy generation, residency tiers | | same text as main |
-| residency with a small RAM tier and `--expert-blob-dir` | CUDA illegal memory access | the same (pre-existing, open) |
+| residency stream mode (`--expert-ram-mib 8000` / `3000`, also with `--expert-blob-dir`) | CUDA illegal memory access | fixed (pre-existing bug): KLD 2.2e-3 in every mode |
 
-Open, pre-existing (also on pre-sync main): expert residency **stream mode** on CUDA, i.e. any `--expert-ram-mib` below
-the expert size (Qwen3-30B-A3B: 3000 or 8000 MiB against 14.4 GiB, with or without `--expert-blob-dir`), aborts in a
-MUL_MAT_ID with an illegal memory access on the first batch; `GGML_CUDA_DISABLE_FUSION=1` does not help. Resident mode
-(T1 holds every expert) works. This blocks the SSD tier on CUDA and belongs with the InferSSD adoption work.
+Stream mode (T1 smaller than the experts) crashed on pre-sync main as well: the scheduler placed the residency matmuls
+by their neighbours, because their placeholder weights are not WEIGHTS buffers. The CPU miss branch ran on CUDA, where its
+NULL table entries ("skip this expert") are wild pointers; pinned to the CPU alone, the device branch then moved to the CPU
+and read device pointers. `llama-moe-offload` now pins both branches of stream mode explicitly (device branch to the device
+of its placeholder, CPU branch to the CPU). Resident mode keeps the scheduler's placement.
 
 The residency regression: upstream #31188's fused MMQ gate/up/GLU for MUL_MAT_ID read the gate experts from the
 tensor while residency serves them through a per-expert pointer table. MUL_MAT_IDs with a table stay unfused in MMQ,

@@ -137,6 +137,32 @@ public:
             return nullptr;
         }
 
+        // Each branch must run where its table is valid: the device branch on the device of its placeholder (the
+        // entries are T0 slots and pinned T1 addresses for that device), the stream-mode CPU branch on the CPU (its
+        // NULL entries mean "skip", which only the CPU MUL_MAT_ID understands). The placeholders are not WEIGHTS
+        // buffers, so the scheduler would place these nodes by their neighbours (and op offload could move a CPU
+        // branch to a GPU); pin them explicitly.
+        const auto pin = [&](ggml_tensor * t, ggml_backend_dev_t dev) {
+            if (b.sched == nullptr || dev == nullptr) {
+                return;
+            }
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(b.sched); ++i) {
+                ggml_backend_t be = ggml_backend_sched_get_backend(b.sched, i);
+                if (be != nullptr && ggml_backend_get_device(be) == dev) {
+                    ggml_backend_sched_set_tensor_backend(b.sched, t, be);
+                    return;
+                }
+            }
+        };
+        const auto pin_buf = [&](ggml_tensor * t, const ggml_tensor * placeholder) {
+            if (placeholder != nullptr && placeholder->buffer != nullptr) {
+                pin(t, ggml_backend_buft_get_device(ggml_backend_buffer_get_type(placeholder->buffer)));
+            }
+        };
+        const auto pin_cpu = [&](ggml_tensor * t) {
+            pin(t, ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        };
+
         if (bnd.host_experts != nullptr) {
             if (l == nullptr || l->slots == nullptr || l->slots_host == nullptr) {
                 return nullptr; // a large graph: the model tensors, offloaded like without residency
@@ -154,6 +180,9 @@ public:
         ggml_tensor * res = ggml_mul_mat_id(b.ctx, bnd.experts, cur, ids);
         ggml_mul_mat_id_set_expert_table(res, bnd.table);
         set_prec(res);
+        if (bnd.cpu_table != nullptr || bnd.n_waves > 1) {
+            pin_buf(res, bnd.experts); // stream mode only: resident mode places these by its usual rules
+        }
 
         ggml_tensor * res_cpu = nullptr;
         if (bnd.cpu_table != nullptr) {
@@ -162,6 +191,7 @@ public:
             res_cpu = ggml_mul_mat_id(b.ctx, bnd.cpu_experts, cur, ids);
             ggml_mul_mat_id_set_expert_table(res_cpu, bnd.cpu_table);
             set_prec(res_cpu);
+            pin_cpu(res_cpu);
         } else if (bnd.n_waves > 1) {
             // the missing experts do not fit in T1 at once: the CPU branch runs in waves of disjoint experts
             ggml_tensor * prev = nullptr;
@@ -169,6 +199,7 @@ public:
                 ggml_tensor * mm = ggml_mul_mat_id(b.ctx, bnd.cpu_experts, cur, ids);
                 ggml_mul_mat_id_set_expert_table(mm, rt.cpu_wave_table(b.ctx, w, k, prev));
                 set_prec(mm);
+                pin_cpu(mm);
                 res_cpu = res_cpu ? ggml_add(b.ctx, res_cpu, mm) : mm;
                 prev = mm;
             }
