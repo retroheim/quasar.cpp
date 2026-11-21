@@ -3609,6 +3609,13 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
+    // quasar: with expert residency the experts are read through per-expert pointer tables
+    // (ggml_mul_mat_id_set_expert_table). The fused MMQ kernel (upstream #31188) applies the table to the up weights only
+    // and reads the gate weights from the tensor itself, so these MUL_MAT_IDs stay unfused, as before the sync.
+    if (ggml_mul_mat_id_get_expert_table(up) != nullptr || ggml_mul_mat_id_get_expert_table(gate) != nullptr) {
+        return false;
+    }
+
     // ik_llama.cpp types: no MMQ (fused or not) when it is switched off, see ggml_cuda_mul_mat
     if (ggml_cuda_is_iqk_type(x_up->type) &&
         (!ggml_cuda_iqk_mmq_enabled() || !ggml_cuda_iqk_fusion_enabled() || !ggml_cuda_iqk_mmq_fusion_enabled())) {
@@ -8754,6 +8761,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_cuda_mm_fusion_args_host fusion_data{};
             fusion_data.x_bias  = bias;
             fusion_data.x_scale = scale;
+            // quasar: MMVQ/MMVF read the expert table from the fusion args when they get them (expert residency)
+            fusion_data.x_table = ggml_mul_mat_id_get_expert_table(mm_node);
 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, out_node, &fusion_data);
@@ -8850,6 +8859,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
         fusion_data.x_bias = bias_tensor;
+        // quasar: MMVQ/MMVF read the expert table from the fusion args when they get them (expert residency)
+        fusion_data.x_table = ggml_mul_mat_id_get_expert_table(mm_node);
 
         if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
             cuda_ctx->fusion_stats.mul_mat_bias++;

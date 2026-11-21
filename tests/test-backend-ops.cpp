@@ -7853,18 +7853,23 @@ struct test_mul_mat_id_table_glu : public test_case {
         return 5e-4;
     }
 
+    // the point of this case is the fused gate/up/GLU, which a node-by-node comparison never runs
+    bool run_whole_graph() override { return true; }
+
     test_mul_mat_id_table_glu(ggml_type type_a = GGML_TYPE_Q4_0, int n_mats = 16, int n_used = 4,
             int64_t m = 128, int64_t n = 1, int64_t k = 256, bool skip = false)
         : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), skip(skip) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        pool_up   = ggml_new_tensor_3d(ctx, type_a, k, m, 2*n_mats);
-        pool_gate = ggml_new_tensor_3d(ctx, type_a, k, m, 2*n_mats);
+        // the experts are the pool tensors themselves (no views: a VIEW node between gate and up keeps the backend from
+        // seeing gate, up and the GLU as one fusable pattern); the tables send expert e to a shuffled slice of its pool
+        pool_up   = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        pool_gate = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
         ggml_set_name(pool_up, "pool_up");
         ggml_set_name(pool_gate, "pool_gate");
 
-        ggml_tensor * as_up   = ggml_view_3d(ctx, pool_up,   k, m, n_mats, pool_up->nb[1],   pool_up->nb[2],   0);
-        ggml_tensor * as_gate = ggml_view_3d(ctx, pool_gate, k, m, n_mats, pool_gate->nb[1], pool_gate->nb[2], 0);
+        ggml_tensor * as_up   = pool_up;
+        ggml_tensor * as_gate = pool_gate;
 
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
         ggml_set_name(ids, "ids");
@@ -7897,7 +7902,7 @@ struct test_mul_mat_id_table_glu : public test_case {
 
         std::default_random_engine rng(4321);
         for (auto [pool, table] : { std::pair{pool_up, table_up}, std::pair{pool_gate, table_gate} }) {
-            std::vector<int64_t> slices(2*n_mats);
+            std::vector<int64_t> slices(n_mats);
             std::iota(slices.begin(), slices.end(), 0);
             std::shuffle(slices.begin(), slices.end(), rng);
             std::vector<int64_t> entries(n_mats);
@@ -15301,14 +15306,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_table(ta, GGML_TYPE_F32, 16, 4, false, 128, n, 256));
         }
     }
-    // fused gate/up/GLU over two tables (CUDA fuses at small batch), with and without skipped (-1) ids
+    // fused gate/up/GLU over two tables (CUDA fuses at small batch), with and without skipped (-1) ids;
+    // n = 64 and 512 reach the MMQ gate/up fusion (upstream #31188), which must not take tables (it read the gate from the tensor)
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
                          GGML_TYPE_PQ2_0, GGML_TYPE_MXFP4}) {
-        for (int n : {1, 2, 8}) {
+        for (int n : {1, 2, 8, 64, 512}) {
             for (bool skip : {false, true}) {
                 test_cases.emplace_back(new test_mul_mat_id_table_glu(ta, 16, 4, 128, n, 256, skip));
             }
         }
+    }
+    // Qwen3-30B-A3B expert shapes (128 experts, 8 used, ffn 768, embd 2048) at a prompt batch: big enough that the
+    // fused MMQ gate/up path is the efficient choice, so a table that the fused kernel ignores shows up here
+    for (ggml_type ta : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        test_cases.emplace_back(new test_mul_mat_id_table_glu(ta, 128, 8, 768, 512, 2048, false));
     }
 
     for (ggml_type type_a : all_types) {
