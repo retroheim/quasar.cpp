@@ -10,6 +10,17 @@ Branch `sync/upstreams-20261120` (from `main` 07db91daa). Three merges, in order
 
 PrismML had last synced ggml at d854d98ba (2026-10-26), so ggml was merged directly this time.
 
+Follow-up merges on 2026-11-21 (same branch):
+
+| source | ref | commits | notes |
+|---|---|---|---|
+| PrismML-Eng/llama.cpp | `prism` d12ca13bb | 3 | `pq2_0m` KV type at **159** here (PrismML uses 145 = ik IQ2_KS; KV-only, never in a GGUF); its Vulkan FA has no coopmat2 decode, so it takes coopmat1/scalar like the TurboQuant types |
+| ggml-org/llama.cpp | `master` 1fdda89a4 | 49 | graph node budget in the model classes, indexer gating removed, chunked Vulkan GDN (only without PrismML's GDN extensions), packed GDN rows |
+
+TheTom had nothing new. A4000 after both: CUDA GDN/replay/MUL_MAT_ID and Vulkan GDN all pass, Bonsai 2 9B KLD against
+pre-sync main 0 (CUDA) / 7.8e-4 (Vulkan), ctest 100/104 (environment only); `-p pq2_0m` CUDA 1509/1509, Vulkan
+1518/1520 (two f16-source SET_ROWS round ties differently).
+
 ## ABI
 
 - `GGML_TYPE_F8_E4M3` landed upstream at **43**, the slot we had reserved. ggml ftype 29, llama ftype 42.
