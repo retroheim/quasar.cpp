@@ -136,6 +136,11 @@ aborted; now sized by `ctx_tensors()`).
 | greedy generation, residency tiers | | same text as main |
 | residency with a small RAM tier and `--expert-blob-dir` | CUDA illegal memory access | the same (pre-existing, open) |
 
+Open, pre-existing (also on pre-sync main): expert residency **stream mode** on CUDA, i.e. any `--expert-ram-mib` below
+the expert size (Qwen3-30B-A3B: 3000 or 8000 MiB against 14.4 GiB, with or without `--expert-blob-dir`), aborts in a
+MUL_MAT_ID with an illegal memory access on the first batch; `GGML_CUDA_DISABLE_FUSION=1` does not help. Resident mode
+(T1 holds every expert) works. This blocks the SSD tier on CUDA and belongs with the InferSSD adoption work.
+
 The residency regression: upstream #31188's fused MMQ gate/up/GLU for MUL_MAT_ID read the gate experts from the
 tensor while residency serves them through a per-expert pointer table. MUL_MAT_IDs with a table stay unfused in MMQ,
 and the scale/bias epilogue fusions now pass the table on. `test_mul_mat_id_table_glu` had never run a fusion (node by
