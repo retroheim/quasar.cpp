@@ -273,21 +273,29 @@ void ggml_cuda_mul_mat_q(
                 mmq_get_q8_1_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_D4));
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
+    // Fused scale (no gate): dst is the MUL that applies the NVFP4 weight scale to the MUL_MAT (upstream #26048).
     const ggml_tensor * gate_weight = fusion ? fusion->gate : nullptr;
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
-        GGML_ASSERT(gate_weight && !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale == !fusion->gate_scale);
-        GGML_ASSERT(gate_weight->type == src0->type && ggml_are_same_shape(gate_weight, src0) && ggml_are_same_stride(gate_weight, src0));
+        GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
         // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
         for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
             GGML_ASSERT(!scale || (src0->type == GGML_TYPE_NVFP4 && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
                 ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
         }
-        fusion_device.gate       = gate_weight->data;
-        fusion_device.x_scale    = fusion->x_scale    ? fusion->x_scale->data    : nullptr;
-        fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
-        fusion_device.glu_op     = fusion->glu_op;
-        fusion_device.glu_limit  = fusion->glu_limit;
+        if (gate_weight) {
+            GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
+            GGML_ASSERT(gate_weight->type == src0->type && ggml_are_same_shape(gate_weight, src0) && ggml_are_same_stride(gate_weight, src0));
+            // the fused gate weight has no expert table (mul_mat_q_fusion_matches rejects table MUL_MAT_IDs)
+            GGML_ASSERT(!fusion->x_table && !fusion->gate_table);
+            fusion_device.gate       = gate_weight->data;
+            fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
+            fusion_device.glu_op     = fusion->glu_op;
+            fusion_device.glu_limit  = fusion->glu_limit;
+        } else {
+            GGML_ASSERT(!fusion->gate_scale && fusion->x_scale);
+        }
+        fusion_device.x_scale = fusion->x_scale ? fusion->x_scale->data : nullptr;
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -338,8 +346,8 @@ void ggml_cuda_mul_mat_q(
 
     const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
-    // With fusion dst is the GLU output, not a MUL_MAT; the src1 precision requested by both fused MUL_MATs is in the fusion args.
-    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, gate_weight ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
+    // With fusion dst is the GLU output or the scale node, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
@@ -348,14 +356,10 @@ void ggml_cuda_mul_mat_q(
     int64_t ncols_opt = ne11;
     if (ids) {
         const int64_t n_expert_used = ids->ne[0];
-        ncols_opt = ne12;
 
-
-        // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
-        // On RDNA3 and RDNA4 it is faster to pick the tile size against this value instead of ne12.
-        if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
-            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
-        }
+        // Each expert only sees ne12*n_expert_used/ne02 tokens on average: pick the tile size against that (upstream
+        // #31047 made this general with the linear MoE tiles, it was RDNA3/RDNA4 only before).
+        ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
     }
     const ggml_cuda_mmq_tiling tiling = ggml_cuda_mmq_pick_tiling(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1);
     const int J_best = tiling.J;
@@ -438,7 +442,9 @@ void ggml_cuda_mul_mat_q(
 
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
-    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
+    // linear MoE tiles (upstream #31047): one per J columns of the compact rows, plus at most one partial tile per expert
+    const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
@@ -449,8 +455,8 @@ void ggml_cuda_mul_mat_q(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
-        ggml_cuda_launch_mm_ids_helper_bounds((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-            ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -496,18 +502,20 @@ void ggml_cuda_mul_mat_q(
     const int64_t s13 = ne12*s12;
 
     // per-expert pointer table (ggml_mul_mat_id_set_expert_table): the kernel reads expert e from table[e]
-    if (const ggml_tensor * expert_table = ggml_mul_mat_id_get_expert_table(dst)) {
+    // (with a fused scale dst is the MUL, the table of the MUL_MAT_ID comes with the fusion args)
+    if (const ggml_tensor * expert_table = fusion ? fusion->x_table : ggml_mul_mat_id_get_expert_table(dst)) {
         fusion_device.expert_table = (const int64_t *) expert_table->data;
     }
 
-    // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
+    // linear MoE tiles: one y channel, ntj tiles of J_best columns (ncols_max = ntj*J_best gives the launch ntj column tiles);
+    // the expert of each tile comes from tile_spec
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), expert_bounds.get(), dst_d,
+        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
-        ne02, ne02, s02, s12, s2,
+        ne02, 1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ne12, J_best, fusion_device};
+        (int64_t) ntj*J_best, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

@@ -21,7 +21,7 @@ All ports live on `feat/ik-ports-2026-11` (not pushed, not on `main`). CPU: `cte
 | B7 IQ1..4_KT | in | A4000: MUL_MAT 68/68, MUL_MAT_ID 28/28, GET_ROWS 32/32; IQ4_KT -9% pp/-18% tg vs IQ4_KS |
 | B8 server cache fixes, B9 `--cache-spill-dir` | in (spill off) | `test-server-quasar-cache` |
 | wave 2: EOG `--special`, draft offload reset, Ripple arch, gemma4 row prune | in (gemma4 row prune superseded by upstream's version, 2026-11-20) | see section E |
-| wave 2: `GGML_CUDA_MMQ_ID_BLOCKS` | in, **on** (NVIDIA) | A4000: 1421/1421, KLD identical, pp512 +3.0% |
+| wave 2: `GGML_CUDA_MMQ_ID_BLOCKS` | in, **on** (NVIDIA); **superseded 2026-11-21** by upstream #31047 (linear MoE tiles: the default launch picks the same one-block-per-tile grid), switch removed, see `UPSTREAM-SYNC-20261120.md` | A4000: 1421/1421, KLD identical, pp512 +3.0% |
 | wave 2: `--moe-cache-policy classlru` | in, **opt-in** | A4000: identical text, hit rate +0..+2.9 pts, no speed claim |
 | wave 2: `--estimate-imatrix` | in, off | `IK-TRIAGE-W2-QUANT.md` KLD tables |
 | ik #2834 IQ4_KSS fix | rejected | KLD worse |

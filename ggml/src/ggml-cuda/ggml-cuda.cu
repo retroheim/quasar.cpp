@@ -8778,11 +8778,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 return 1;
             }
 
-            // quasar: upstream #31296 also runs MUL_MAT -> MUL(NVFP4 weight scale) as one MMQ call without a gate. Our MMQ
-            // keeps the per-expert-bounds scheduler (no tile_spec port yet) and its plain write-back and fixups do not apply
-            // a gate-less x_scale, so this pair stays unfused (MMQ, then the MUL) until that port lands.
-            constexpr bool mmq_scale_only_fusion = false;
-            if (mmq_scale_only_fusion && !with_bias && src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 && mm_node->type == GGML_TYPE_F32) {
+            // MUL_MAT -> MUL(NVFP4 weight scale) as one MMQ call without a gate (upstream #26048): the write-back applies the
+            // scale of the tile's expert; an expert table comes with fusion_data.x_table
+            if (!with_bias && src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 && mm_node->type == GGML_TYPE_F32) {
                 const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
                 const bool is_id = op == GGML_OP_MUL_MAT_ID;
                 const int64_t ncols = is_id ? src1->ne[2] : src1->ne[1];

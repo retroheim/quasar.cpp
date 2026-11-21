@@ -44,6 +44,18 @@ pre-sync main 0 (CUDA) / 7.8e-4 (Vulkan), ctest 100/104 (environment only); `-p 
   nothing better loaded. The spill lookup runs after `server_prompt::get_reuse` (which now reports the bounds it
   checked), and the slot cap spills the checkpoint it evicts again. Checkpoints are
   `shared_ptr<const common_prompt_checkpoint>` now.
+- MMQ MoE scheduling (follow-up on `feat/mmq-tile-spec`, after the merge): #31047 (linear MoE tiles, `tile_spec`) and
+  the four MMQ changes built on it: #26048 (NVFP4 weight scale of a fused MUL in the MMQ write-back; the gate-less
+  MMQ fusion is on again), #32344 (HIP: row tiles innermost for MoE), #32392 (shared-memory limit only for the launched
+  kernel), #30022 (GCN stream-k tuning; not built for GCN here, no such card), plus #31047's tile width against the
+  tokens per expert on every GPU; MoE row tiles run innermost on NVIDIA too (ours, see below). Ported onto our MMQ with the expert
+  table (the kernel reads expert `tile_spec[jt].expert` through it), the requant loaders, the iqk types and the PQ2_0
+  J=128 kernel (dense only). The per-expert-bounds helper (`mmid-bounds.cu`) is gone, and so is
+  `GGML_CUDA_MMQ_ID_BLOCKS` (ik_llama.cpp PR 2831): on linear tiles upstream's stream-k launch already runs one block
+  per tile when that fills 90% of the waves (the switch ran one block per row tile and expert on the old grid, with the
+  same 90% rule), and the row-tiles-innermost order keeps its block order. Both limits of the old helper are
+  fixed: duplicate expert ids in one row (MMQ gave wrong rows or an illegal access) and MoE MMQ batches above smpbo/4
+  tokens (~25k on sm_86, `GGML_ASSERT(nbytes_shared <= smpbo)`). Gate results under "MMQ MoE scheduling port" below.
 - Upstream supersedes two ik ports: **xing4_0** (upstream #31589; our `src/models/xing4.cpp`, its arch/enum/gguf-py entries,
   quant rules and `scripts/ik-compat/gen-xing4-gguf.py` are removed) and the **gemma4 shared-KV row prune** (upstream version kept).
 
@@ -51,7 +63,6 @@ pre-sync main 0 (CUDA) / 7.8e-4 (Vulkan), ctest 100/104 (environment only); `-p 
 
 | area | upstream | why ours | follow-up |
 |---|---|---|---|
-| MMQ MoE scheduling | #31047 MoE linearization (`tile_spec`), and #26048, #32344, #32392, #30022 that build on it | the expert table of the residency system and `GGML_CUDA_MMQ_ID_BLOCKS` are written against per-expert bounds | port onto `tile_spec`, A4000 gate. The old ids helper lives on as `ggml_cuda_launch_mm_ids_helper_bounds` (`mmid-bounds.cu`); upstream MMF uses the new one. Two limits stay with the old helper until then (both also on pre-sync main): duplicate expert ids in one row (upstream #32505 made them part of the op; MMQ gives wrong rows or an illegal access, `-ser` keeps them off CUDA), and MoE MMQ batches above smpbo/4 tokens (~25k on sm_86, `GGML_ASSERT(nbytes_shared <= smpbo)`) |
 | MoE cache | #30966 frequency-class LRU + `--moe-cache-cpu-share` | `llama-moe-offload` (residency adapter) uses the old cache API (`get_slot_map`, `backend(il)`) | port the adapter to `build_lookup`/`build_experts`; the option parses and warns for now |
 | DFlash / DSpark | #32016 refactor (variant files `dflash2.cpp`, `lilicorr.cpp`, `dspark.cpp`, DSV4 / Mistral-Large-4 drafters, `--spec-type draft-dflash2/lilicorr`) | PrismML's DFly/TreeFlash, beam selection and Hadamard-latent tables live in its own `dflash.cpp` / `dspark.cpp` / `common/speculative.cpp` | arrives through PrismML's next upstream merge |
 | fused GDN probes | removed upstream | PrismML's GDN raw-gate/replay paths read `cparams.fused_gdn_*` | none |
@@ -123,7 +134,8 @@ Regressions found and fixed here:
 Open: the 492 MUL_MAT_VEC_FUSION "did not fire" failures predate the sync; the 12 PrismML #397 cases test a PQ2_0
 multi-column fusion PrismML only implements on Ada/Hopper, so they cannot pass on sm_86.
 
-With upstream's test cases merged in (`-p '^(?!.*(dup=1|n=65536,k=256))'`, the two MoE MMQ limits listed above):
+With upstream's test cases merged in (`-p '^(?!.*(dup=1|n=65536,k=256))'`, the two MoE MMQ limits of the old ids
+helper, fixed since by the `tile_spec` port):
 38011/38698 on the A4000. Every failure is one of:
 - fusion guard only (our `required_fusion` check; the numbers compare fine): MUL_MAT_FUSION 674, of which 490 are the
   cases that already missed on pre-sync `main` (no case that fired there misses now), 169 F8_E4M3 (upstream's new type,
@@ -134,7 +146,7 @@ With upstream's test cases merged in (`-p '^(?!.*(dup=1|n=65536,k=256))'`, the t
   GLU op), now 0 numeric failures for ptq1_0.
 
 The merged cases also found: the NVFP4 MUL_MAT -> MUL(scale) MMQ fusion of #31296 asserting in our MMQ (left unfused
-until the tile_spec port), and the filter pre-check building every case in a 128-tensor context (`-o GATED_DELTA_NET_REPLAY`
+until the tile_spec port, fused again since), and the filter pre-check building every case in a 128-tensor context (`-o GATED_DELTA_NET_REPLAY`
 aborted; now sized by `ctx_tensors()`).
 
 ### MoE offload end to end (Qwen3-30B-A3B IQ4_XS, all experts on the CPU with `-cmoe`, A4000)
@@ -158,6 +170,35 @@ tensor while residency serves them through a per-expert pointer table. MUL_MAT_I
 and the scale/bias epilogue fusions now pass the table on. `test_mul_mat_id_table_glu` had never run a fusion (node by
 node comparison, VIEW nodes between gate and up); it runs the whole graph now, with a Qwen3-30B-A3B shaped case that
 fails without the fix.
+
+### MMQ MoE scheduling port (`feat/mmq-tile-spec`, A4000)
+
+What changed against the merge: the linear MoE tiles of #31047 and its four MMQ follow-ups (list under "Where upstream
+was adopted"), the MoE tile width picked against the tokens per expert on every GPU (the second half of #31047; it was
+RDNA3/RDNA4 only, so NVIDIA picked J for all tokens of the batch and ran mostly empty columns at 32-512 tokens), and one
+deliberate difference to upstream: the MoE blocks run row tiles innermost on NVIDIA as well (upstream: HIP only, #32344),
+in the tiled grid and in the stream-k tile order, which is the block order ik_llama.cpp PR 2831 gave our MoE MMQ before.
+
+Gates (all on the A4000):
+
+| gate | result |
+|---|---|
+| `MUL_MAT_ID`, whole op, no filter (dup=1 and n=65536 included) | 1613/1613 |
+| `-p table=1` (expert table, all ops) | 126/126 `MUL_MAT_ID`, table GLU included in the full run |
+| `MUL_MAT_FUSION` | 0 numeric failures; 674 guard-only, the same set as before the port |
+| NVFP4 MUL_MAT -> MUL(scale) | fires again (MMQ called with the MUL as dst, dense n=11/150 and `MUL_MAT_ID` n=150), passes |
+| Qwen3-30B-A3B IQ4_XS KLD vs the resident base (6 x 512) | `-cmoe`, resident, `--moe-cache-mib`, `-ncmoe 14`: 0.002217, identical to before; stream mode 0.00215-0.00227, which it also varies between two runs of one build |
+| ROCm gfx1201 | compiles; not run (the 9070 XT is not used for tests) |
+
+Speed, kernel level (`test-backend-ops perf`, IQ4_XS, 128 experts top-8, Qwen3-30B-A3B shapes, interleaved, time ratio
+pre-port `main` / this branch, so > 1 is faster here): up 768x2048 and down 2048x768 at 64 tokens 2.0-2.1x, at 512 tokens
+1.5-1.6x, fused gate/up 1.15x (32), 2.1x (64), 1.75x (256), 1.5x (512); 16 tokens (down) 1.04x; 2048 tokens 0.94-0.98x.
+Row tiles innermost gives 1-7% over upstream's NVIDIA order at every shape. These cases route uniformly at random; a
+real router is skewed, so end to end moves less: 24-layer copy of Qwen3-30B-A3B fully on the GPU, `llama-bench -fa 1
+-ub 2048`, 10 interleaved pairs, under a CPU load of ~35: pp16 0.97, pp64 1.08, pp512 1.11, pp2048 1.06, tg32 1.01
+(spread +-10-25% per pair at that load, so read these as "no regression", not as the gain). The 2048-token kernel gap is
+what `GGML_CUDA_MMQ_ID_BLOCKS` gave on the old grid (one block per row tile and expert walking that expert's column tiles);
+on linear tiles one block runs per tile.
 
 ### Vulkan and ROCm
 
