@@ -307,6 +307,9 @@ struct llama_expert_runtime::impl {
     uint32_t n_ubatch     = 0;
     uint32_t n_used_max   = 1;
     uint32_t remap_max_tokens = 16; // slot-remap flavor: graphs of more tokens read the model tensors (offload as before)
+    // table flavor, resident mode: graphs of at least this many tokens read the model tensors (offload), 0 = never.
+    // 32 is the CUDA backend's op offload batch size: a smaller graph would leave the matmul on the CPU
+    uint32_t offload_min_tokens = 32;
     ggml_context_ptr ctx_views; // copy_experts: views of the T0 slot array and of the destination
     uint64_t max_upload   = 512ull << 20; // bytes uploaded per device per batch
     // recency-weighted heat: decayed per batch, so it tracks recent reuse rather than all-time frequency (upstream
@@ -1131,6 +1134,9 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
     if (const char * env = opts.get("remap_max_tokens", "LLAMA_EXPERT_REMAP_MAX_TOKENS")) {
         p.remap_max_tokens = (uint32_t) std::max(1, atoi(env));
     }
+    if (const char * env = opts.get("offload_min_tokens", "LLAMA_EXPERT_OFFLOAD_MIN_TOKENS")) {
+        p.offload_min_tokens = (uint32_t) std::max(0, atoi(env));
+    }
 
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
@@ -1630,6 +1636,10 @@ llama_expert_runtime::~llama_expert_runtime() {
             s.selections ? 100.0*s.hits_zc/s.selections : 0.0,
             (unsigned long long) s.promotions, (unsigned long long) s.demotions, s.bytes_uploaded/1024.0/1024.0,
             s.slots_used, s.slots_total);
+    if (s.bytes_copied_t0 > 0) {
+        // graphs that read the model tensors (prompt sizes, slot-remap flavor): experts taken from T0 on the device
+        LLAMA_LOG_INFO("%s: offloaded graphs: %.2f MiB of experts copied from T0 on the device\n", __func__, s.bytes_copied_t0/1024.0/1024.0);
+    }
     if (pimpl->stream) {
         LLAMA_LOG_INFO("%s: stream: %llu CPU layer computes, %llu CPU experts (%llu loaded), routes: %llu zero-copy, %llu cpu, "
                 "%llu upload\n", __func__,
@@ -1656,6 +1666,11 @@ bool llama_expert_runtime::empty() const {
 
 bool llama_expert_runtime::stream_mode() const {
     return pimpl->stream;
+}
+
+bool llama_expert_runtime::use_model_tensors(int64_t n_tokens) const {
+    // stream mode: T1 does not hold every expert, so the model tensors are not a complete copy to upload from
+    return !pimpl->stream && pimpl->offload_min_tokens > 0 && n_tokens >= (int64_t) pimpl->offload_min_tokens;
 }
 
 bool llama_expert_runtime::bind(const ggml_tensor * w, ggml_tensor ** experts, ggml_tensor ** table) const {
@@ -1758,12 +1773,35 @@ int64_t llama_expert_runtime::copy_experts(ggml_backend_t backend, const ggml_te
     }
     auto & L  = p.layers[it->second.first];
     auto & pb = L.parts[it->second.second];
-    if (!L.remap || e < 0 || e > last || last >= L.n_expert || ggml_backend_get_device(backend) != p.devices[L.dev].dev) {
+    if (e < 0 || e > last || last >= L.n_expert || ggml_backend_get_device(backend) != p.devices[L.dev].dev) {
         return 0;
     }
     const int32_t slot = L.slot_of[e];
     if (slot < 0) {
         return 0;
+    }
+    if (!L.remap) {
+        // pointer-table layer (resident mode, a graph that reads the model tensors): the expert's part sits at
+        // slot*slot_bytes + slot_off of the T0 pool; slot_of is only set once its upload has finished
+        auto & d = p.devices[L.dev];
+        if (pb.nbytes != (size_t) dst->nb[2]) {
+            return 0;
+        }
+        if (!p.ctx_views) {
+            p.ctx_views.reset(ggml_init({ 4*ggml_tensor_overhead(), nullptr, true }));
+        }
+        ggml_reset(p.ctx_views.get());
+        // a byte copy: the destination is seen through an I8 header so both views have the same layout
+        ggml_tensor * dst_bytes = ggml_new_tensor_1d(p.ctx_views.get(), GGML_TYPE_I8, (int64_t) ggml_nbytes(dst));
+        dst_bytes->buffer = dst->buffer;
+        dst_bytes->data   = dst->data;
+        ggml_tensor * src_view = ggml_view_1d(p.ctx_views.get(), d.pool,    (int64_t) pb.nbytes, (size_t) slot*d.slot_bytes + pb.slot_off);
+        ggml_tensor * dst_view = ggml_view_1d(p.ctx_views.get(), dst_bytes, (int64_t) pb.nbytes, (size_t) e*dst->nb[2]);
+        ggml_backend_view_init(src_view);
+        ggml_backend_view_init(dst_view);
+        ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+        p.st.bytes_copied_t0 += pb.nbytes;
+        return 1;
     }
     // the slots of consecutive experts are not consecutive in memory (a slot holds all parts of an expert), so one at a time;
     // both views get the expert stride of the destination, which the copy requires to be the same layout

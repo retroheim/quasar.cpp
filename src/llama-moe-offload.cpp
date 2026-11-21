@@ -176,6 +176,11 @@ public:
             return ggml_add(b.ctx, res_t0, res_zc);
         }
 
+        // resident mode, prompt-size graph: the model tensors, offloaded like without residency (see use_model_tensors)
+        if (bnd.cpu_table == nullptr && bnd.n_waves <= 1 && rt.use_model_tensors(ids->ne[1])) {
+            return nullptr;
+        }
+
         // device branch: the experts are read through the layer's pointer table (T0 slot or pinned T1)
         ggml_tensor * res = ggml_mul_mat_id(b.ctx, bnd.experts, cur, ids);
         ggml_mul_mat_id_set_expert_table(res, bnd.table);

@@ -67,7 +67,7 @@ struct llama_expert_runtime_stats {
     uint64_t promotions     = 0;
     uint64_t demotions      = 0;
     uint64_t bytes_uploaded = 0;
-    uint64_t bytes_copied_t0 = 0; // slot-remap flavor: expert bytes copied from T0 for large graphs instead of crossing PCIe
+    uint64_t bytes_copied_t0 = 0; // graphs that read the model tensors (prompt sizes): expert bytes copied from T0 instead of crossing PCIe
     uint32_t slots_used     = 0;
     uint32_t slots_total    = 0;
 
@@ -134,6 +134,11 @@ public:
 
     bool empty()       const; // no layer is bound
     bool stream_mode() const;
+
+    // resident mode, pointer-table layers: a graph of at least this many tokens reads the model tensors instead (the
+    // scheduler offloads the matmul and uploads the experts it uses, T0 experts copied on the device), because the
+    // zero-copy reads of the T0 misses from inside the kernels are far slower at prompt sizes
+    bool use_model_tensors(int64_t n_tokens) const;
 
     //
     // graph build

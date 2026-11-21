@@ -172,7 +172,7 @@ What changed:
   mmap path (13.7), the remaining gap is the residency routing on the CPU.
 - **Options (F9).** The `LLAMA_EXPERT_*` variables are now context options:
   `llama_context_params::expert_opts` / `--expert-opt key=value[,...]` with the keys `route, prefill_route,
-  prefill_min_tokens, prefill_slots, skip_weight, upload_mib, upload_per_layer, heat_decay, score_gain,
+  prefill_min_tokens, prefill_slots, skip_weight, upload_mib, upload_per_layer, heat_decay, score_gain, offload_min_tokens,
   prefetch, prefetch_alpha, prefetch_tau, prefetch_depth, prefetch_temporal_depth, prefetch_decay,
   prefetch_max, prefetch_inflight`. The variables remain as deprecated fallbacks, and the `--moe-stream-*` and
   `--prefetch-experts` flags set options instead of the environment.
@@ -244,3 +244,23 @@ above; the GPU was shared with the desktop, about 3 GiB in use):
 Not done: stream mode (model larger than T1) on Vulkan still uses the upstream cache, because the CPU branch needs the
 pointer-table CPU matmul and the zero-copy branch needs every expert in pinned memory. A zero-copy `mul_mm_id` for prefill
 sizes would need a shader that reads the host range with better access patterns than the tile loaders do.
+
+## Resident mode: prompt-size graphs read the model tensors (CUDA pointer tables, 2026-11-21)
+
+In resident mode (T1 holds every expert) a prompt-size graph used to read its T0 misses zero-copy from inside the
+MMQ kernels, about 1 GB/s on the A4000. Graphs of at least `offload_min_tokens` tokens (`--expert-opt
+offload_min_tokens=N`, `LLAMA_EXPERT_OFFLOAD_MIN_TOKENS`, default 32 = the CUDA op-offload batch size, 0 = off) now
+take the model tensors instead, like the slot-remap flavor already did on Vulkan: the scheduler offloads the matmul,
+uploads only the experts the batch uses, and takes the ones in T0 from the pool on the device (`copy_experts`, logged
+as "offloaded graphs: ... MiB of experts copied from T0"). Decode graphs keep the pointer tables. Stream mode is
+unchanged (T1 is not a complete copy there).
+
+Qwen3-30B-A3B IQ4_XS, `-cmoe`, `--expert-ram-mib 20000 --expert-vram-mib 6000`, RTX A4000:
+
+| | before | after |
+|---|---|---|
+| 603-token prompt (llama-completion) | 77 t/s | 128.5 t/s (same as plain `-cmoe` offload) |
+| perplexity, 4 x 512 tokens per pass | 17.8 s/pass | 13.0 s/pass |
+| KLD against pre-sync main | 2.217e-3 | 2.217e-3 (same text in greedy generation) |
+
+Over 12 perplexity chunks 5.3 GiB of experts came from T0 on the device instead of crossing PCIe.
