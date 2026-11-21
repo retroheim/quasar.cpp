@@ -1056,24 +1056,28 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        // --moe-cache-policy: which expert a miss of the MoE cache evicts (slru, classlru; LLAMA_MOE_CACHE_POLICY)
-        llama_moe_cache_policy_detail::kind moe_cache_policy = llama_moe_cache_policy_detail::kind::slru;
+        // --moe-cache-policy (LLAMA_MOE_CACHE_POLICY): which expert a miss of the MoE cache evicts, slru (default) or
+        // classlru (upstream's only policy since #31233); lru is an alias of slru
+        bool moe_cache_slru = true;
         {
             const char * str = llama_expert_opts::parse(params.expert_opts).get("moe_cache_policy", "LLAMA_MOE_CACHE_POLICY");
-            if (str != nullptr && !llama_moe_cache_policy_detail::parse_kind(str, moe_cache_policy)) {
-                LLAMA_LOG_WARN("%s: unknown MoE cache policy '%s' (slru, classlru), using slru\n", __func__, str);
-            }
-            if (str != nullptr && (cparams.moe_cache_size == 0 || moe_offload)) {
-                LLAMA_LOG_WARN("%s: the MoE cache policy only applies to the MoE cache (--moe-cache-mib without expert residency), ignored\n", __func__);
+            if (str != nullptr) {
+                if (strcmp(str, "classlru") == 0) {
+                    moe_cache_slru = false;
+                } else if (strcmp(str, "slru") != 0 && strcmp(str, "lru") != 0) {
+                    LLAMA_LOG_WARN("%s: unknown MoE cache policy '%s' (slru, classlru), using slru\n", __func__, str);
+                }
+                if (cparams.moe_cache_size == 0 || moe_offload) {
+                    LLAMA_LOG_WARN("%s: the MoE cache policy only applies to the MoE cache (--moe-cache-mib without expert residency), ignored\n", __func__);
+                }
             }
         }
 
         if (cparams.moe_cache_size > 0 && !moe_offload) {
-            moe_cache   = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft, cparams.moe_cache_size, moe_cache_policy);
+            moe_cache   = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, moe_cache_slru);
             moe_offload = llama_moe_offload_from_cache(*moe_cache);
-            if (cparams.moe_cache_cpu_share > 0.0f) {
-                LLAMA_LOG_WARN("%s: --moe-cache-cpu-share is not supported by the quasar MoE cache yet (upstream #30966 pending port), ignored\n", __func__);
-            }
+        } else if (cparams.moe_cache_cpu_share > 0.0f && moe_offload) {
+            LLAMA_LOG_WARN("%s: --moe-cache-cpu-share applies to the MoE cache only; expert residency has its own CPU branch, ignored\n", __func__);
         }
 
         sched_reserve();

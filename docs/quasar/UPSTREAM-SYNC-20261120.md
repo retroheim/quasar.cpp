@@ -56,6 +56,14 @@ pre-sync main 0 (CUDA) / 7.8e-4 (Vulkan), ctest 100/104 (environment only); `-p 
   same 90% rule), and the row-tiles-innermost order keeps its block order. Both limits of the old helper are
   fixed: duplicate expert ids in one row (MMQ gave wrong rows or an illegal access) and MoE MMQ batches above smpbo/4
   tokens (~25k on sm_86, `GGML_ASSERT(nbytes_shared <= smpbo)`). Gate results under "MMQ MoE scheduling port" below.
+- MoE cache (follow-up on `feat/moe-cache-30966`, after the merge): upstream's cache as of the sync (ClassLRU #31233,
+  CPU share of the misses #30966, graph helpers `build_lookup` / `build_experts` of #32157) replaces ours. Kept from ours:
+  the free-memory clamp of the budget (`LLAMA_MOE_CACHE_HEADROOM_MIB`), pinned host experts or a pinned staging buffer for
+  the uploads (`LLAMA_MOE_CACHE_STAGE_MIB`), the 16-token ubatch limit (`LLAMA_MOE_CACHE_MAX_BATCH`, upstream 32), the
+  stats for the `llama_moe_offload` line, and SLRU, now a mode of upstream's policy lists (`src/llama-moe-cache-lru.h`,
+  upstream's `moe_cache_lru` moved into a header for `test-moe-cache-policy`), still the default. The cache reaches the
+  graph through our `llama_moe_offload` adapter (`begin_layer` = `build_lookup`, the new `build_experts` hook builds the
+  expert FFN twice with a CPU share). `llama-moe-cache-policy.h` is gone. Results under "MoE cache port" below.
 - Upstream supersedes two ik ports: **xing4_0** (upstream #31589; our `src/models/xing4.cpp`, its arch/enum/gguf-py entries,
   quant rules and `scripts/ik-compat/gen-xing4-gguf.py` are removed) and the **gemma4 shared-KV row prune** (upstream version kept).
 
@@ -63,7 +71,6 @@ pre-sync main 0 (CUDA) / 7.8e-4 (Vulkan), ctest 100/104 (environment only); `-p 
 
 | area | upstream | why ours | follow-up |
 |---|---|---|---|
-| MoE cache | #30966 frequency-class LRU + `--moe-cache-cpu-share` | `llama-moe-offload` (residency adapter) uses the old cache API (`get_slot_map`, `backend(il)`) | port the adapter to `build_lookup`/`build_experts`; the option parses and warns for now |
 | DFlash / DSpark | #32016 refactor (variant files `dflash2.cpp`, `lilicorr.cpp`, `dspark.cpp`, DSV4 / Mistral-Large-4 drafters, `--spec-type draft-dflash2/lilicorr`) | PrismML's DFly/TreeFlash, beam selection and Hadamard-latent tables live in its own `dflash.cpp` / `dspark.cpp` / `common/speculative.cpp` | arrives through PrismML's next upstream merge |
 | fused GDN probes | removed upstream | PrismML's GDN raw-gate/replay paths read `cparams.fused_gdn_*` | none |
 
@@ -199,6 +206,23 @@ real router is skewed, so end to end moves less: 24-layer copy of Qwen3-30B-A3B 
 (spread +-10-25% per pair at that load, so read these as "no regression", not as the gain). The 2048-token kernel gap is
 what `GGML_CUDA_MMQ_ID_BLOCKS` gave on the old grid (one block per row tile and expert walking that expert's column tiles);
 on linear tiles one block runs per tile.
+
+### MoE cache port (`feat/moe-cache-30966`, A4000)
+
+- `test-moe-cache-policy`: the SLRU mode makes the same decisions as the SLRU of the cache before the port, slot for
+  slot (synthetic traces, 1-5 tokens per ubatch, 40-120 slots), and upstream's ClassLRU the same as the copy of ik's;
+  a new case checks the CPU share (zero slots distinct per token, a miss without one is cached, a hot expert stays).
+- Qwen3-30B-A3B IQ4_XS, `-cmoe`, 2 x 512 tokens in 4-token ubatches: default SLRU gives the hits, misses, uploaded bytes
+  and PPL of the pre-port build exactly (3000 MiB: 54.32%, 249 GB; 6000 MiB: 88.30%, 63.8 GB; PPL 4.3818). ClassLRU:
+  62.16% / 206 GB at 3000 MiB, 85.60% / 78.5 GB at 6000 MiB. CPU share 0.5 at 6000 MiB: 11649 of 25826 misses on the
+  CPU, 33.9 GB uploaded, PPL 4.3954.
+- KLD vs the resident base (6 x 512): `-cmoe`, resident, `--moe-cache-mib 6000`, `-ncmoe 14` all 0.002217 as before;
+  8-token ubatches with the cache 0.0020, with CPU share 0.5 0.0019 (no cache 0.0027).
+- ctest: the same 4 environment-only failures as before.
+- Speed not measured: the box ran at a load average of 30-70 from other builds during this work, and decode pairs
+  scattered by 0.45-1.13x. Default settings change nothing in the cache's decisions or the graph's numbers.
+- Same as before the port (not changed here): the cache uses the pinned staging buffer even when the model was loaded
+  into pinned host buffers (the check for pinned experts does not see them).
 
 ### Vulkan and ROCm
 

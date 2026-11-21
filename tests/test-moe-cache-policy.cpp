@@ -1,23 +1,25 @@
-// Replacement policies of the MoE device slot cache (src/llama-moe-cache-policy.h) on expert-access traces.
+// Replacement policy of the MoE device slot cache (src/llama-moe-cache-lru.h, upstream's ClassLRU) on expert-access traces.
 //
-//   test-moe-cache-policy                      self test: invariants of the production SLRU and of the reference
-//                                              policies on synthetic traces (this is the ctest entry)
-//   test-moe-cache-policy --trace a.csv ...    hit rates of LRU, SLRU (production), ClassLRU and Belady's OPT on
-//                                              recorded traces (llama-moe-trace output, one "layer,expert" row per
-//                                              routed activation, one token per ubatch), one table row per
-//                                              (scenario, cache size)
+//   test-moe-cache-policy                      self test: invariants of the production ClassLRU (with and without the CPU
+//                                              share of the misses) and of the reference policies on synthetic traces
+//                                              (this is the ctest entry)
+//   test-moe-cache-policy --trace a.csv ...    hit rates of LRU, SLRU and ClassLRU (production), ClassLRU of ik_llama.cpp
+//                                              at other half-lives and Belady's OPT on recorded traces (llama-moe-trace output,
+//                                              one "layer,expert" row per routed activation, one token per ubatch), one
+//                                              table row per (scenario, cache size)
 //
 // Options for trace mode: --k N (experts per token, default 8), --layers N, --experts N, --fracs f1,f2,...
 // (cache size as a fraction of layers*experts), --seqs 1,2,4 (merge that many traces into one batched request
-// stream, token i of every sequence in the same ubatch), --halflife h1,h2,... (extra ClassLRU half-lives)
+// stream, token i of every sequence in the same ubatch), --halflife h1,h2,... (extra ClassLRU half-lives, run on the
+// ik copy: the production half-life is a constant)
 //
-// SLRU and ClassLRU are the production policies of src/llama-moe-cache-policy.h (--moe-cache-policy). LRU (the policy
-// of ik_llama.cpp before PR 2861) and an independent copy of ik's ClassLRU (MIT, Copyright (c) 2023-2026 The
-// ik_llama.cpp authors) are kept here as references: LRU as a baseline, the copy to check that the port makes the
-// same decisions as ik's code.
+// The production policy is upstream's moe_cache_lru (ggml-org/llama.cpp #31233, #30966) with its two modes, ClassLRU and
+// SLRU (quasar). References: LRU (the policy of ik_llama.cpp before PR 2861) as a baseline, the SLRU of the cache before
+// #31233 to check the SLRU mode, and an independent copy of ik's ClassLRU (MIT, Copyright (c) 2023-2026 The
+// ik_llama.cpp authors) to check that upstream's ClassLRU makes the same decisions as ik's.
 // Hit rate = cached experts / distinct experts requested, counted per (ubatch, layer) request, as the cache counts it.
 
-#include "llama-moe-cache-policy.h"
+#include "llama-moe-cache-lru.h"
 
 #include <algorithm>
 #include <array>
@@ -39,14 +41,13 @@ static int n_failed = 0;
 
 namespace {
 
-using llama_moe_cache_policy_detail::slru;
-using llama_moe_cache_policy_detail::classlru;
+using llama_moe_cache_detail::moe_cache_lru;
 
 // ---------------------------------------------------------------------------------------------------------------
 // reference policies
 // ---------------------------------------------------------------------------------------------------------------
 
-using fill_t = llama_moe_cache_policy_detail::fill;
+using fill_t = moe_cache_lru::fill;
 
 // the cache before PR 2861 (and what the PR calls "lru"): plain LRU, hits and fills go to the most recent end
 struct ref_lru {
@@ -124,7 +125,103 @@ struct ref_lru {
     }
 };
 
-// ClassLRU of ik_llama.cpp PR 2861, as ik wrote it (see classlru in src/llama-moe-cache-policy.h for the port). Every (layer, expert) has a combined recency/frequency value crf (a use adds 1 to
+// the SLRU of the MoE cache before upstream #31233 (src/llama-moe-cache-policy.h until 2026-11-21): probation and protected
+// lists, hits promote to protected (at most half of the slots), fills go to probation, victims come from probation first
+struct ref_slru {
+    int32_t n_expert = 0;
+    int32_t n_slots  = 0;
+    std::vector<int32_t *> slot_map;
+    std::vector<int32_t> key_of, prev, next;
+    int32_t head[2] = { -1, -1 };
+    int32_t tail[2] = { -1, -1 };
+    std::vector<bool> is_protected;
+    int32_t n_protected = 0;
+    std::vector<uint32_t> seen;
+    uint32_t seen_gen = 0;
+    std::vector<int32_t> uniq;
+
+    void init(int32_t n_layer, int32_t n_expert_, int32_t n_slots_) {
+        n_expert = n_expert_;
+        n_slots  = n_slots_;
+        slot_map.assign(n_layer, nullptr);
+        key_of.assign(n_slots, -1);
+        prev.resize(n_slots);
+        next.resize(n_slots);
+        for (int32_t s = 0; s < n_slots; ++s) {
+            prev[s] = s - 1;
+            next[s] = s + 1 < n_slots ? s + 1 : -1;
+        }
+        head[0] = 0;
+        tail[0] = n_slots - 1;
+        is_protected.assign(n_slots, false);
+        seen.assign(n_expert, 0);
+    }
+
+    void move(int32_t s, bool protect) {
+        const bool from = is_protected[s];
+        if (from == protect && s == tail[from]) return;
+        if (prev[s] >= 0) next[prev[s]] = next[s]; else head[from] = next[s];
+        if (next[s] >= 0) prev[next[s]] = prev[s]; else tail[from] = prev[s];
+        prev[s] = tail[protect];
+        next[s] = -1;
+        if (tail[protect] >= 0) next[tail[protect]] = s; else head[protect] = s;
+        tail[protect] = s;
+        is_protected[s] = protect;
+        n_protected += int(protect) - int(from);
+    }
+
+    void touch(int32_t s) {
+        move(s, true);
+        if (n_protected > n_slots/2) move(head[1], false);
+    }
+
+    int32_t victim(int32_t il) const {
+        for (int segment = 0; segment < 2; ++segment) {
+            for (int32_t s = head[segment]; s >= 0; s = next[s]) {
+                const int32_t key = key_of[s];
+                if (key < 0 || key / n_expert != il || seen[key % n_expert] != seen_gen) return s;
+            }
+        }
+        GGML_ABORT("no SLRU victim");
+    }
+
+    bool plan(int32_t il, const int32_t * ids, size_t n_ids, std::vector<fill_t> & fills, size_t & n_hit) {
+        fills.clear();
+        n_hit = 0;
+        if (++seen_gen == 0) {
+            std::fill(seen.begin(), seen.end(), 0);
+            seen_gen = 1;
+        }
+        uniq.clear();
+        for (size_t i = 0; i < n_ids; ++i) {
+            if (seen[ids[i]] != seen_gen) {
+                seen[ids[i]] = seen_gen;
+                uniq.push_back(ids[i]);
+            }
+        }
+        if (uniq.size() > (size_t) n_slots) return false;
+        int32_t * slots = slot_map[il];
+        for (int32_t e : uniq) {
+            if (slots[e] >= 0) {
+                touch(slots[e]);
+                n_hit++;
+            }
+        }
+        std::sort(uniq.begin(), uniq.end());
+        for (int32_t e : uniq) {
+            if (slots[e] >= 0) continue;
+            const int32_t s = victim(il);
+            if (key_of[s] >= 0) slot_map[key_of[s] / n_expert][key_of[s] % n_expert] = -1;
+            key_of[s] = il*n_expert + e;
+            slots[e] = s;
+            move(s, false);
+            fills.push_back({ e, s });
+        }
+        return true;
+    }
+};
+
+// ClassLRU of ik_llama.cpp PR 2861, as ik wrote it (upstream's moe_cache_lru in src/llama-moe-cache-lru.h is the same policy). Every (layer, expert) has a combined recency/frequency value crf (a use adds 1 to
 // the value decayed by 2^-(dt/half_life), dt in tokens of that layer, and it survives eviction). A slot sits in
 // class min(n_class-1, floor(log2(crf))) of its expert, LRU order inside the class. The victim is the first
 // unselected slot of the class with the highest age * 2^-class.
@@ -392,14 +489,32 @@ static std::vector<request_t> requests_of(const steps_t & steps) {
     return reqs;
 }
 
-// full consistency of the slot maps and the slot table (production slru and the references share the layout)
+// a slot map entry of a cached expert: the references mark the others with -1, the production cache with n_slots or more
+static bool is_cached(int32_t s, int32_t n_slots) {
+    return s >= 0 && s < n_slots;
+}
+
+// the slot maps with -1 for the experts that are not cached
+static std::vector<std::vector<int32_t>> normalized(std::vector<std::vector<int32_t>> maps, int32_t n_slots) {
+    for (auto & m : maps) for (int32_t & s : m) if (!is_cached(s, n_slots)) s = -1;
+    return maps;
+}
+
+// the production policy without a CPU share: every miss is cached
+static bool prod_plan(moe_cache_lru & p, int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, std::vector<fill_t> & fills, size_t & n_hit) {
+    std::vector<fill_t> cpu;
+    const int32_t n_used = n_tokens > 0 ? (int32_t) (n_ids/n_tokens) : (int32_t) n_ids;
+    return p.plan(il, ids, n_ids, n_tokens, n_used, /*n_zero =*/ 0, [](size_t) { return (size_t) 0; }, fills, cpu, n_hit);
+}
+
+// full consistency of the slot maps and the slot table (the production cache and the references share the layout)
 template <class P>
 static bool consistent(const P & p, const std::vector<std::vector<int32_t>> & maps) {
     int n_mapped = 0;
     for (size_t il = 0; il < maps.size(); ++il) {
         for (size_t e = 0; e < maps[il].size(); ++e) {
             const int32_t s = maps[il][e];
-            if (s < 0) continue;
+            if (!is_cached(s, p.n_slots)) continue;
             n_mapped++;
             if (s >= p.n_slots || p.key_of[s] != (int32_t) (il*p.n_expert + e)) return false;
         }
@@ -409,7 +524,7 @@ static bool consistent(const P & p, const std::vector<std::vector<int32_t>> & ma
     return n_mapped == n_used;
 }
 
-enum class kind_t { lru, slru, classlru };
+enum class kind_t { lru, slru, classlru, ik_classlru };
 
 struct sim_opts {
     float half_life = 128.0f;
@@ -417,35 +532,38 @@ struct sim_opts {
 };
 
 static stats_t simulate(kind_t kind, const std::vector<request_t> & reqs, int n_layer, int n_expert, int n_slots, const sim_opts & o) {
-    std::vector<std::vector<int32_t>> maps(n_layer, std::vector<int32_t>(n_expert, -1));
+    const bool prod = kind == kind_t::slru || kind == kind_t::classlru;
+    std::vector<std::vector<int32_t>> maps(n_layer, std::vector<int32_t>(n_expert, prod ? n_slots : -1));
     ref_lru       lru;
-    slru          sl;
-    classlru      cl;
-    cl.half_life = o.half_life;
+    moe_cache_lru cl;
+    ref_classlru  ik;
+    ik.half_life = o.half_life;
+    cl.slru = kind == kind_t::slru;
     switch (kind) {
-        case kind_t::lru:      lru.init(n_layer, n_expert, n_slots); for (int i = 0; i < n_layer; ++i) lru.slot_map[i] = maps[i].data(); break;
-        case kind_t::slru:     sl.init (n_layer, n_expert, n_slots); for (int i = 0; i < n_layer; ++i) sl.slot_map[i]  = maps[i].data(); break;
-        case kind_t::classlru: cl.init (n_layer, n_expert, n_slots); for (int i = 0; i < n_layer; ++i) cl.slot_map[i]  = maps[i].data(); break;
+        case kind_t::lru:         lru.init(n_layer, n_expert, n_slots); for (int i = 0; i < n_layer; ++i) lru.slot_map[i] = maps[i].data(); break;
+        case kind_t::slru:
+        case kind_t::classlru:    cl.init (n_layer, n_expert, n_slots); for (int i = 0; i < n_layer; ++i) cl.slot_map[i]  = maps[i].data(); break;
+        case kind_t::ik_classlru: ik.init (n_layer, n_expert, n_slots); for (int i = 0; i < n_layer; ++i) ik.slot_map[i]  = maps[i].data(); break;
     }
     stats_t st;
     std::vector<fill_t> fills_ref;
-    std::vector<slru::fill> fills_sl;
     std::vector<int32_t> uniq;
     for (size_t r = 0; r < reqs.size(); ++r) {
         const request_t & q = reqs[r];
         size_t n_hit = 0;
         bool ok = false;
         switch (kind) {
-            case kind_t::lru:      ok = lru.plan(q.il, q.ids->data(), q.ids->size(), fills_ref, n_hit); break;
-            case kind_t::slru:     ok = sl.plan (q.il, q.ids->data(), q.ids->size(), fills_sl,  n_hit); break;
-            case kind_t::classlru: ok = cl.plan (q.il, q.ids->data(), q.ids->size(), q.n_tokens, fills_ref, n_hit); break;
+            case kind_t::lru:         ok = lru.plan(q.il, q.ids->data(), q.ids->size(), fills_ref, n_hit); break;
+            case kind_t::slru:
+            case kind_t::classlru:    ok = prod_plan(cl, q.il, q.ids->data(), q.ids->size(), q.n_tokens, fills_ref, n_hit); break;
+            case kind_t::ik_classlru: ok = ik.plan (q.il, q.ids->data(), q.ids->size(), q.n_tokens, fills_ref, n_hit); break;
         }
         if (!ok) {
             fprintf(stderr, "request %zu does not fit in %d slots\n", r, n_slots);
             n_failed++;
             return st;
         }
-        const size_t n_fill = kind == kind_t::slru ? fills_sl.size() : fills_ref.size();
+        const size_t n_fill = fills_ref.size();
         st.hit += n_hit;
         st.miss += n_fill;
         if (r >= reqs.size()/2) {
@@ -459,12 +577,13 @@ static stats_t simulate(kind_t kind, const std::vector<request_t> & reqs, int n_
             std::sort(uniq.begin(), uniq.end());
             uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
             CHECK(n_hit + n_fill == uniq.size());
-            for (int32_t e : uniq) CHECK(maps[q.il][e] >= 0);
+            for (int32_t e : uniq) CHECK(is_cached(maps[q.il][e], n_slots));
             if (r % 53 == 0 || r + 1 == reqs.size()) {
                 switch (kind) {
-                    case kind_t::lru:      CHECK(consistent(lru, maps)); break;
-                    case kind_t::slru:     CHECK(consistent(sl, maps)); break;
-                    case kind_t::classlru: CHECK(consistent(cl, maps)); break;
+                    case kind_t::lru:         CHECK(consistent(lru, maps)); break;
+                    case kind_t::slru:
+                    case kind_t::classlru:    CHECK(consistent(cl, maps)); break;
+                    case kind_t::ik_classlru: CHECK(consistent(ik, maps)); break;
                 }
             }
         }
@@ -546,120 +665,167 @@ static stats_t simulate_opt(const std::vector<request_t> & reqs, int n_layer, in
 
 static void test_slru_unit() {
     // 2 layers x 8 experts, 4 slots
-    slru p;
+    moe_cache_lru p;
+    p.slru = true;
     p.init(2, 8, 4);
-    std::vector<int32_t> m0(8, -1), m1(8, -1);
+    std::vector<int32_t> m0(8, p.empty), m1(8, p.empty);
     p.slot_map[0] = m0.data();
     p.slot_map[1] = m1.data();
-    std::vector<slru::fill> fills;
+    std::vector<fill_t> fills;
     size_t hit = 0;
 
     const int32_t a[] = { 0, 1, 1 };
-    CHECK(p.plan(0, a, 3, fills, hit));
+    CHECK(prod_plan(p, 0, a, 3, 1, fills, hit));
     CHECK(hit == 0 && fills.size() == 2);
     CHECK(m0[0] == 0 && m0[1] == 1); // consecutive experts get consecutive slots, so uploads can be merged
 
     const int32_t b[] = { 1, 2 };
-    CHECK(p.plan(0, b, 2, fills, hit));
+    CHECK(prod_plan(p, 0, b, 2, 1, fills, hit));
     CHECK(hit == 1 && fills.size() == 1 && fills[0].expert == 2);
 
     // a request never evicts its own experts and a new layer evicts from probation first
     const int32_t c[] = { 3, 4, 5 };
-    CHECK(p.plan(1, c, 3, fills, hit));
+    CHECK(prod_plan(p, 1, c, 3, 1, fills, hit));
     CHECK(hit == 0 && fills.size() == 3);
-    CHECK(m0[1] >= 0);            // expert 1 of layer 0 was hit twice: protected, survives the scan
-    CHECK(m1[3] >= 0 && m1[4] >= 0 && m1[5] >= 0);
+    CHECK(is_cached(m0[1], 4)); // expert 1 of layer 0 was hit: protected, survives the scan
+    CHECK(is_cached(m1[3], 4) && is_cached(m1[4], 4) && is_cached(m1[5], 4));
     CHECK(consistent(p, std::vector<std::vector<int32_t>>{ m0, m1 }));
 
     // more distinct experts than slots is refused and leaves the cache untouched
     const int32_t d[] = { 0, 1, 2, 3, 4 };
     const auto before = p.key_of;
-    CHECK(!p.plan(0, d, 5, fills, hit));
+    CHECK(!prod_plan(p, 0, d, 5, 1, fills, hit));
     CHECK(before == p.key_of);
 }
 
+// the SLRU mode decides exactly like the SLRU of the cache before upstream #31233
+static void test_slru_equivalence() {
+    const int n_layer = 6, n_expert = 32, k = 4;
+    for (int tps : { 1, 2, 5 }) {
+        const steps_t tr = synth_trace(n_layer, n_expert, k, 150, 199 + tps, tps);
+        const auto reqs = requests_of(tr);
+        for (int n_slots : { 40, 64, 120 }) {
+            std::vector<std::vector<int32_t>> ma(n_layer, std::vector<int32_t>(n_expert, n_slots));
+            std::vector<std::vector<int32_t>> mb(n_layer, std::vector<int32_t>(n_expert, -1));
+            moe_cache_lru a;
+            ref_slru      b;
+            a.slru = true;
+            a.init(n_layer, n_expert, n_slots);
+            b.init(n_layer, n_expert, n_slots);
+            for (int i = 0; i < n_layer; ++i) { a.slot_map[i] = ma[i].data(); b.slot_map[i] = mb[i].data(); }
+            std::vector<fill_t> fa, fb;
+            for (const request_t & q : reqs) {
+                size_t ha = 0, hb = 0;
+                const bool oka = prod_plan(a, q.il, q.ids->data(), q.ids->size(), q.n_tokens, fa, ha);
+                const bool okb = b.plan(q.il, q.ids->data(), q.ids->size(), fb, hb);
+                CHECK(oka && okb && ha == hb && fa.size() == fb.size());
+                for (size_t i = 0; i < fa.size() && i < fb.size(); ++i) CHECK(fa[i].expert == fb[i].expert && fa[i].slot == fb[i].slot);
+            }
+            CHECK(normalized(ma, n_slots) == mb);
+            CHECK(a.key_of == b.key_of);
+            CHECK(a.n_protected == b.n_protected);
+        }
+    }
+}
+
 static void test_classlru_unit() {
-    classlru p;
+    moe_cache_lru p;
     p.init(2, 8, 3);
-    std::vector<int32_t> m0(8, -1), m1(8, -1);
+    std::vector<int32_t> m0(8, p.empty), m1(8, p.empty);
     p.slot_map[0] = m0.data();
     p.slot_map[1] = m1.data();
     std::vector<fill_t> fills;
     size_t hit = 0;
     // three tokens with one expert each
     const int32_t a[] = { 0, 1, 2 };
-    CHECK(p.plan(0, a, 3, 3, fills, hit));
+    CHECK(prod_plan(p, 0, a, 3, 3, fills, hit));
     CHECK(hit == 0 && fills.size() == 3 && p.clock[0] == 3);
     // two tokens: expert 0 is a hit, expert 3 evicts one of the others and never expert 0
     const int32_t b[] = { 0, 3 };
-    CHECK(p.plan(0, b, 2, 2, fills, hit));
-    CHECK(hit == 1 && fills.size() == 1 && fills[0].expert == 3 && m0[0] >= 0 && m0[3] >= 0);
-    CHECK(m0[1] < 0 || m0[2] < 0);
+    CHECK(prod_plan(p, 0, b, 2, 2, fills, hit));
+    CHECK(hit == 1 && fills.size() == 1 && fills[0].expert == 3 && is_cached(m0[0], 3) && is_cached(m0[3], 3));
+    CHECK(!is_cached(m0[1], 3) || !is_cached(m0[2], 3));
     CHECK(p.crf[0] > 1.0f && p.crf[3] >= 1.0f); // the frequency of a re-used expert grows
     CHECK(consistent(p, std::vector<std::vector<int32_t>>{ m0, m1 }));
-    // the token count only advances the clock: any value is accepted, a missing one counts as one token
+    // the token count advances the clock
     const int64_t clock0 = p.clock[0];
-    CHECK(p.plan(0, a, 3, 2, fills, hit) && p.clock[0] == clock0 + 2);
-    CHECK(p.plan(0, a, 3, 0, fills, hit) && p.clock[0] == clock0 + 3);
+    CHECK(prod_plan(p, 0, a, 3, 2, fills, hit) && p.clock[0] == clock0 + 2);
     CHECK(consistent(p, std::vector<std::vector<int32_t>>{ m0, m1 }));
     // more distinct experts than slots is refused and leaves the cache untouched
     const int32_t many[] = { 0, 1, 2, 3 };
     const auto before = p.key_of;
-    CHECK(!p.plan(0, many, 4, 4, fills, hit) && before == p.key_of);
+    CHECK(!prod_plan(p, 0, many, 4, 4, fills, hit) && before == p.key_of);
 }
 
-// the port decides exactly like ik's code
+// CPU share (upstream #30966): the misses left to the CPU read zero slots n_slots + z, distinct per token, and are not cached
+static void test_cpu_share() {
+    const int32_t n_slots = 6, n_zero = 2, n_used = 2;
+    moe_cache_lru p;
+    p.init(1, 16, n_slots);
+    std::vector<int32_t> m0(16, p.empty);
+    p.slot_map[0] = m0.data();
+    std::vector<fill_t> fills, cpu;
+    size_t hit = 0;
+    // fill the cache: 3 tokens x 2 experts, every miss cached
+    const int32_t warm[] = { 0, 1, 2, 3, 4, 5 };
+    CHECK(p.plan(0, warm, 6, 3, n_used, n_zero, [](size_t) { return (size_t) 0; }, fills, cpu, hit));
+    CHECK(fills.size() == 6 && cpu.empty() && p.n_filled == n_slots);
+    // reuse expert 0 a lot, so its CRF is high
+    const int32_t hot[] = { 0, 1 };
+    for (int i = 0; i < 4; ++i) {
+        CHECK(p.plan(0, hot, 2, 1, n_used, n_zero, [](size_t) { return (size_t) 0; }, fills, cpu, hit));
+    }
+    // 2 tokens, 4 misses (8, 9, 10, 11), all of them left to the CPU if they get a zero slot
+    const int32_t req[] = { 8, 9, 10, 11 };
+    CHECK(p.plan(0, req, 4, 2, n_used, n_zero, [](size_t n) { return n; }, fills, cpu, hit));
+    CHECK(hit == 0 && fills.size() + cpu.size() == 4);
+    // token 0 reads experts 8 and 9, token 1 reads 10 and 11: each token has two zero slots, so all four fit
+    CHECK(cpu.size() == 4 && fills.empty());
+    std::vector<int32_t> z_of(16, -1);
+    for (const auto & f : cpu) {
+        CHECK(f.slot >= n_slots && f.slot < n_slots + n_zero);
+        CHECK(m0[f.expert] == f.slot && !is_cached(m0[f.expert], n_slots));
+        z_of[f.expert] = f.slot;
+    }
+    CHECK(z_of[8] != z_of[9] && z_of[10] != z_of[11]); // distinct zero slots within a token
+    CHECK(consistent(p, std::vector<std::vector<int32_t>>{ m0 }));
+    // one token with three misses and two zero slots: the third miss is cached instead
+    const int32_t req3[] = { 12, 13, 14 };
+    CHECK(p.plan(0, req3, 3, 1, 3, n_zero, [](size_t n) { return n; }, fills, cpu, hit));
+    CHECK(cpu.size() == 2 && fills.size() == 1);
+    CHECK(is_cached(m0[fills[0].expert], n_slots));
+    // the hot expert stays cached through all of this
+    CHECK(is_cached(m0[0], n_slots));
+    CHECK(consistent(p, std::vector<std::vector<int32_t>>{ m0 }));
+}
+
+// upstream's ClassLRU decides exactly like ik's code
 static void test_classlru_equivalence() {
     const int n_layer = 6, n_expert = 32, k = 4;
     for (int tps : { 1, 2, 5 }) {
         const steps_t tr = synth_trace(n_layer, n_expert, k, 150, 99 + tps, tps);
         const auto reqs = requests_of(tr);
         for (int n_slots : { 40, 64, 120 }) {
-            std::vector<std::vector<int32_t>> ma(n_layer, std::vector<int32_t>(n_expert, -1)), mb = ma;
-            classlru     a;
-            ref_classlru b;
+            std::vector<std::vector<int32_t>> ma(n_layer, std::vector<int32_t>(n_expert, n_slots));
+            std::vector<std::vector<int32_t>> mb(n_layer, std::vector<int32_t>(n_expert, -1));
+            moe_cache_lru a;
+            ref_classlru  b;
             a.init(n_layer, n_expert, n_slots);
             b.init(n_layer, n_expert, n_slots);
             for (int i = 0; i < n_layer; ++i) { a.slot_map[i] = ma[i].data(); b.slot_map[i] = mb[i].data(); }
-            std::vector<classlru::fill> fa;
+            std::vector<fill_t> fa;
             std::vector<fill_t> fb;
             for (const request_t & q : reqs) {
                 size_t ha = 0, hb = 0;
-                const bool oka = a.plan(q.il, q.ids->data(), q.ids->size(), q.n_tokens, fa, ha);
+                const bool oka = prod_plan(a, q.il, q.ids->data(), q.ids->size(), q.n_tokens, fa, ha);
                 const bool okb = b.plan(q.il, q.ids->data(), q.ids->size(), q.n_tokens, fb, hb);
                 CHECK(oka && okb && ha == hb && fa.size() == fb.size());
                 for (size_t i = 0; i < fa.size() && i < fb.size(); ++i) CHECK(fa[i].expert == fb[i].expert && fa[i].slot == fb[i].slot);
             }
-            CHECK(ma == mb);
+            CHECK(normalized(ma, n_slots) == mb);
             CHECK(a.key_of == b.key_of);
         }
     }
-}
-
-static void test_request_tokens() {
-    ggml_init_params params = { 8*ggml_tensor_overhead(), nullptr, true };
-    ggml_context * ctx = ggml_init(params);
-    CHECK(ctx != nullptr);
-    if (!ctx) return;
-    ggml_tensor * sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 5);
-    ggml_tensor * flat = ggml_reshape_1d(ctx, sel, 40);
-    using llama_moe_cache_policy_detail::request_tokens;
-    CHECK(request_tokens(flat, 40, 8) == 5);   // from the geometry of the reshape source
-    CHECK(request_tokens(sel, 40, 8) == 5);    // a plain tensor: ids per token
-    CHECK(request_tokens(nullptr, 24, 8) == 3);
-    CHECK(request_tokens(nullptr, 3, 8) == 1);
-    CHECK(request_tokens(flat, 24, 8) == 3);   // the ids do not match the source: fall back
-    ggml_free(ctx);
-
-    using llama_moe_cache_policy_detail::kind;
-    using llama_moe_cache_policy_detail::parse_kind;
-    kind k = kind::classlru;
-    CHECK(parse_kind("slru", k) && k == kind::slru);
-    CHECK(parse_kind("classlru", k) && k == kind::classlru);
-    CHECK(parse_kind("lru", k) && k == kind::slru);
-    k = kind::classlru;
-    CHECK(!parse_kind("bogus", k) && k == kind::classlru);
-    CHECK(!parse_kind(nullptr, k));
 }
 
 static void test_synthetic() {
@@ -670,18 +836,21 @@ static void test_synthetic() {
         for (int n_slots : { 3*k*tps > 24 ? 3*k*tps : 24, 48, 96, 160 }) {
             sim_opts o;
             o.check = true;
-            const stats_t lru = simulate(kind_t::lru,      reqs, n_layer, n_expert, n_slots, o);
-            const stats_t sl  = simulate(kind_t::slru,     reqs, n_layer, n_expert, n_slots, o);
-            const stats_t cl  = simulate(kind_t::classlru, reqs, n_layer, n_expert, n_slots, o);
+            const stats_t lru = simulate(kind_t::lru,         reqs, n_layer, n_expert, n_slots, o);
+            const stats_t sl  = simulate(kind_t::slru,        reqs, n_layer, n_expert, n_slots, o);
+            const stats_t cl  = simulate(kind_t::classlru,    reqs, n_layer, n_expert, n_slots, o);
+            const stats_t ik  = simulate(kind_t::ik_classlru, reqs, n_layer, n_expert, n_slots, o);
             const stats_t opt = simulate_opt(reqs, n_layer, n_expert, n_slots);
             // every policy sees the same distinct experts
-            CHECK(lru.hit + lru.miss == sl.hit + sl.miss);
-            CHECK(cl.hit + cl.miss == sl.hit + sl.miss);
-            CHECK(opt.hit + opt.miss == sl.hit + sl.miss);
+            CHECK(lru.hit + lru.miss == cl.hit + cl.miss);
+            CHECK(sl.hit + sl.miss == cl.hit + cl.miss);
+            CHECK(ik.hit + ik.miss == cl.hit + cl.miss);
+            CHECK(opt.hit + opt.miss == cl.hit + cl.miss);
+            CHECK(ik.hit == cl.hit);
             // nothing beats OPT, which here is also a lower bound of the cold misses
             CHECK(opt.hit >= lru.hit && opt.hit >= sl.hit && opt.hit >= cl.hit);
             // a cache that holds everything only misses once per expert
-            if (n_slots >= n_layer*n_expert) CHECK(sl.miss == opt.miss);
+            if (n_slots >= n_layer*n_expert) CHECK(cl.miss == opt.miss);
         }
     }
     // a cache of all layers*experts slots: misses are exactly the distinct (layer, expert) pairs
@@ -758,7 +927,7 @@ static int run_traces(int argc, char ** argv) {
         fprintf(stderr, "trace %zu: %s: %zu ubatches, %zu routed activations\n", i, paths[i].c_str(), traces[i].size(), rows);
     }
 
-    printf("| scenario | cache | slots | LRU | SLRU (ours) | ClassLRU");
+    printf("| scenario | cache | slots | LRU | SLRU | ClassLRU");
     for (double h : half_lives) printf(" | ClassLRU hl=%g", h);
     printf(" | OPT | ClassLRU-SLRU |\n|---|---|---:|---:|---:|---:");
     for (size_t i = 0; i < half_lives.size(); ++i) printf("|---:");
@@ -805,7 +974,7 @@ static int run_traces(int argc, char ** argv) {
                 for (double h : half_lives) {
                     sim_opts oh;
                     oh.half_life = (float) h;
-                    printf(" | %.1f", simulate(kind_t::classlru, reqs, n_layer, n_expert, n_slots, oh).rate());
+                    printf(" | %.1f", simulate(kind_t::ik_classlru, reqs, n_layer, n_expert, n_slots, oh).rate());
                 }
                 printf(" | %.1f | %+.2f |\n", opt.rate(), cl.rate() - sl.rate());
                 fflush(stdout);
@@ -833,9 +1002,10 @@ int main(int argc, char ** argv) {
         return run_traces(argc, argv);
     }
     test_slru_unit();
+    test_slru_equivalence();
     test_classlru_unit();
+    test_cpu_share();
     test_classlru_equivalence();
-    test_request_tokens();
     test_trace_parser();
     test_synthetic();
     if (n_failed) {

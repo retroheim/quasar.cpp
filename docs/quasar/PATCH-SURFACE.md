@@ -104,12 +104,14 @@ Every line we change in a file owned by a source fork is a potential conflict on
 - **Draft offload reset** (ik_llama.cpp #2838): `common_speculative_reset_draft_offload_defaults()` in
   `common/speculative.{h,cpp}`, called by `common_base_params_to_speculative()` and by
   `examples/speculative/speculative.cpp`; test `tests/test-speculative-draft-params.cpp`.
-- **MoE cache replacement policy** (`--moe-cache-policy`, ik_llama.cpp #2861 ported): the SLRU of the upstream
-  `llama_moe_cache` now lives in `src/llama-moe-cache-policy.h` (moved unchanged, plus the opt-in `classlru`) so
-  `tests/test-moe-cache-policy.cpp` drives the production code. Hooks in `src/llama-moe-cache.cpp` (the `group`
-  members, the `plan` call in `copy`, the constructor argument), `src/llama-context.cpp` (reads
-  `moe_cache_policy` from `expert_opts`) and `common/arg.cpp`. If a sync conflicts in `llama-moe-cache.cpp` on the
-  old `moe_cache_slru` struct, take PrismML's body and apply it to the header instead.
+- **MoE cache** (upstream ClassLRU #31233 + CPU share #30966 since 2026-11-21): upstream's `moe_cache_lru` lives in
+  `src/llama-moe-cache-lru.h` (moved out of `llama-moe-cache.cpp`, plus the SLRU mode behind `--moe-cache-policy`,
+  marked `quasar`) so `tests/test-moe-cache-policy.cpp` drives the production code. Other quasar hunks in
+  `src/llama-moe-cache.cpp`, marked `quasar`: the budget clamp, `init_uploads` (pinned experts / staging), the staged
+  copy in `copy`, `max_batch` 16 with its env, `get_stats`, the `slru` constructor argument. Graph side: our
+  `llama_moe_offload` adapter calls `build_lookup` / `build_experts` (`src/llama-moe-offload.cpp`), `build_moe_ffn`
+  wraps the expert FFN in a `build_experts` lambda. If a sync conflicts in `llama-moe-cache.cpp` on `moe_cache_lru`,
+  take upstream's body and apply it to the header, keeping `promote` / `place` / the SLRU branch of `victim`.
 - **gemma4 computes only the output rows in the KV-shared layers** (ik_llama.cpp #2837, graph part;
   `src/models/gemma4.cpp`, `prune_shared`). If upstream lands its own version of the TODO there,
   take theirs and keep `test-llama-archs --shared-kv-prune`. The MTP part of #2837 is not ported

@@ -41,7 +41,7 @@ We have three eviction policies, only one of them is ClassLRU's counterpart:
 
 | layer | file | policy | ClassLRU applies? |
 |---|---|---|---|
-| upstream MoE cache (`--moe-cache-mib`), device slots, demand fill in the copy callback | `src/llama-moe-cache.cpp` (SLRU, now `src/llama-moe-cache-policy.h`) | recency only: probation + protected, a hit promotes | **yes, this is the port** |
+| upstream MoE cache (`--moe-cache-mib`), device slots, demand fill in the copy callback | `src/llama-moe-cache.cpp` (SLRU; since 2026-11-21 a mode of upstream's ClassLRU lists in `src/llama-moe-cache-lru.h`) | recency only: probation + protected, a hit promotes | **yes, this is the port** |
 | residency T0 (VRAM tier, pointer tables or slot remap) | `llama-expert-runtime.cpp:312-316,610-700` | per-expert `heat` decayed per batch (0.9) plus router weight, coldest resident replaced only if the candidate is hotter by `HEAT_MARGIN`, async promotion priced by the cost model | no: already frequency-aware, and not demand fill |
 | residency T1 (RAM tier) | `llama-expert-cache.h` (`llama_expert_ram_cache`) | SLRU with a router-score window | no: byte budget, router weights, not slots |
 

@@ -2882,9 +2882,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
         {"--moe-cache-policy"}, "NAME",
-        "which expert a miss of the --moe-cache-mib cache evicts: slru (default; recency only), classlru (recency and frequency, "
-        "ported from ik_llama.cpp; keeps frequently used experts when the cache is smaller than the experts of a few tokens, "
-        "see docs/quasar/IK-TRIAGE-W2-MOE.md); lru is accepted as an alias of slru",
+        "which expert a miss of the --moe-cache-mib cache evicts: slru (default; recency only, the better hit rate when the "
+        "cache holds a large share of the experts), classlru (recency and frequency, upstream's policy; the better hit rate "
+        "when the cache is small, see docs/quasar/UPSTREAM-SYNC-20261120.md); lru is accepted as an alias of slru",
         [](common_params & params, const std::string & value) {
             if (value != "slru" && value != "lru" && value != "classlru") {
                 throw std::invalid_argument("invalid value: expected slru or classlru");
@@ -2993,7 +2993,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
-        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f; upstream option, not supported by the quasar MoE cache yet)", (double) params.moe_cache_cpu_share),
+        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f; see docs/moe-cache.md)", (double) params.moe_cache_cpu_share),
         [](common_params & params, const std::string & value) {
             const float share = std::stof(value);
             if (share < 0.0f || share > 1.0f) {

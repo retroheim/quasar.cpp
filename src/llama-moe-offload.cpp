@@ -18,40 +18,17 @@ public:
 
     const char * name() const override { return "moe_cache"; }
 
+    // the slot lookup of upstream's llama_moe_cache::build_lookup: the slots of the selected experts, and with a CPU share
+    // the ids of the misses the CPU computes from the host experts
     layer begin_layer(const build_ctx & b, int il, ggml_tensor * selected, ggml_tensor * /*weights*/,
-            ggml_tensor * /*x*/, int /*gating_op*/,
+            ggml_tensor * /*x*/, int /*gating_op*/, bool weight_before_ffn,
             ggml_tensor * w_up, ggml_tensor * w_gate, ggml_tensor * w_down, ggml_tensor * w_gate_up) override {
+        GGML_ASSERT(b.g != nullptr);
+        const llama_moe_cache_lookup lookup = cache.build_lookup(*b.g, { il, w_up, w_gate, w_down, w_gate_up, weight_before_ffn }, selected);
         layer l;
-
-        ggml_tensor * slot_map = cache.get_slot_map(il, selected->ne[1], selected->ne[0]);
-        if (slot_map == nullptr) {
-            return l;
-        }
-        for (ggml_tensor * w : { w_up, w_gate, w_down, w_gate_up }) {
-            if (w != nullptr && cache.get_experts(w) == nullptr) {
-                return l;
-            }
-        }
-
-        ggml_tensor * ids = selected;
-        if (!ggml_is_contiguous(ids)) {
-            ids = ggml_cont(b.ctx, ids);
-        }
-        ids = ggml_reshape_1d(b.ctx, ids, ggml_nelements(ids));
-
-        // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
-        // the callback reads the selected experts, uploads the missing ones and updates the slot map
-        ggml_tensor * slots = ggml_get_rows(b.ctx, slot_map, ids); // [1, n_expert_used*n_tokens]
-        if (!ggml_backend_supports_op(cache.backend(il), slots)) {
-            return l;
-        }
-        ggml_backend_sched_set_tensor_backend(b.sched, slots, cache.backend(il));
-        b.cb(slots, "ffn_moe_slots", il);
-
-        // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
-        ggml_build_forward_expand(b.gf, slots);
-
-        l.slots = ggml_reshape_2d(b.ctx, slots, selected->ne[0], selected->ne[1]); // [n_expert_used, n_tokens]
+        l.slots   = lookup.slots;
+        l.cpu_ids = lookup.cpu_ids;
+        l.il      = il;
         return l;
     }
 
@@ -60,10 +37,30 @@ public:
         if (l == nullptr || l->slots == nullptr) {
             return nullptr;
         }
-        // the experts in the MoE cache are selected by their slots
-        ggml_tensor * res = ggml_mul_mat_id(b.ctx, cache.get_experts(w), cur, l->slots);
+        // the experts in the MoE cache are selected by their slots; the CPU part reads the host experts by its ids
+        ggml_tensor * res = ggml_mul_mat_id(b.ctx, l->cached ? cache.get_experts(w) : w, cur, l->slots);
         set_prec(res);
         return res;
+    }
+
+    // upstream's llama_moe_cache::build_experts: the cached experts, plus the misses of the CPU share from the host experts
+    ggml_tensor * build_experts(const build_ctx & b, const layer & l, const build_experts_fn & build) override {
+        if (l.slots == nullptr) {
+            return build(&l);
+        }
+        struct trampoline {
+            const layer *            base;
+            const build_experts_fn * build;
+        } tr = { &l, &build };
+        const llama_moe_cache_lookup lookup = { l.il, l.slots, l.cpu_ids };
+        return cache.build_experts(*b.g, lookup, /*cur =*/ nullptr, /*selected_experts =*/ nullptr,
+                [](ggml_tensor * /*cur*/, ggml_tensor * /*ids*/, ggml_tensor * mm_ids, bool cached, void * user_data) {
+                    const trampoline & t = *static_cast<const trampoline *>(user_data);
+                    layer part = *t.base;
+                    part.slots  = mm_ids;
+                    part.cached = cached;
+                    return (*t.build)(&part);
+                }, &tr);
     }
 
     const ggml_tensor * alias(const ggml_tensor * w) const override {
@@ -83,11 +80,12 @@ public:
     }
 
     stats_t stats() const override {
-        size_t hits = 0, misses = 0, bytes = 0;
-        cache.get_stats(hits, misses, bytes);
+        size_t hits = 0, misses = 0, cpu = 0, bytes = 0;
+        cache.get_stats(hits, misses, cpu, bytes);
         stats_t st;
         st.selections     = hits + misses;
         st.device_hits    = hits;
+        st.cpu_experts    = cpu;
         st.bytes_uploaded = bytes;
         return st;
     }
@@ -107,7 +105,7 @@ public:
     const char * name() const override { return "expert_residency"; }
 
     layer begin_layer(const build_ctx & b, int il, ggml_tensor * selected, ggml_tensor * weights,
-            ggml_tensor * x, int gating_op,
+            ggml_tensor * x, int gating_op, bool /*weight_before_ffn*/,
             ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *) override {
         layer l;
 

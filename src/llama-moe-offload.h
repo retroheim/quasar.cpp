@@ -8,10 +8,14 @@
 
 class llama_moe_cache;
 class llama_expert_runtime;
+struct llm_graph_context;
 
 // per-layer state from llama_moe_offload::begin_layer, passed to each mul_mat_id of the layer
 struct llama_moe_offload_layer {
     ggml_tensor * slots = nullptr; // MoE cache: slots of the selected experts [n_used, n_tokens]
+    ggml_tensor * cpu_ids = nullptr; // MoE cache with a CPU share: misses computed from the host experts, -1 for the others
+    bool          cached  = true;  // MoE cache: slots index the cache (false: the CPU part, slots index the host experts)
+    int           il      = -1;    // MoE cache: the layer of the lookup
     bool          bound = false;   // expert residency: the layer reads its experts through pointer tables
     ggml_tensor * slots_host = nullptr; // expert residency, slot-remap flavor: ids of the zero-copy branch (slots = T0 branch)
 };
@@ -36,6 +40,7 @@ public:
         ggml_cgraph *        gf;
         ggml_backend_sched_t sched;
         std::function<void(ggml_tensor *, const char *, int)> cb;
+        const llm_graph_context * g; // the whole graph context, for the upstream MoE cache graph helpers
     };
 
     using layer = llama_moe_offload_layer;
@@ -43,9 +48,17 @@ public:
     // after routing, before the expert matmuls of layer il; may add nodes to the graph
     //   selected - [n_used, n_tokens] expert ids, weights - [1, n_used, n_tokens] (optional),
     //   x - the FFN input [n_embd, n_tokens] (optional), w_* - the expert tensors of the layer (nullptr if absent)
+    //   weight_before_ffn - the router weights scale the expert input
     virtual layer begin_layer(const build_ctx & b, int il, ggml_tensor * selected, ggml_tensor * weights,
-            ggml_tensor * x, int gating_op,
+            ggml_tensor * x, int gating_op, bool weight_before_ffn,
             ggml_tensor * w_up, ggml_tensor * w_gate, ggml_tensor * w_down, ggml_tensor * w_gate_up) = 0;
+
+    // the routed experts of a layer up to the down projection [n_embd, n_used, n_tokens]: build(l) builds them with the
+    // expert matmuls of layer state l; the MoE cache with a CPU share builds them twice (cache and host experts) and adds
+    using build_experts_fn = std::function<ggml_tensor *(const layer * l)>;
+    virtual ggml_tensor * build_experts(const build_ctx & /*b*/, const layer & l, const build_experts_fn & build) {
+        return build(&l);
+    }
 
     // the routed-expert matmul of w for layer state l, nullptr to use the plain ggml_mul_mat_id
     // l is nullptr for expert matmuls outside build_moe_ffn; set_prec applies the precision policy to every matmul node
@@ -69,7 +82,7 @@ public:
     struct stats_t {
         uint64_t selections     = 0; // expert selections the offload resolved
         uint64_t device_hits    = 0; // of which a device already held the expert
-        uint64_t cpu_experts    = 0; // experts computed by the CPU (expert residency stream mode)
+        uint64_t cpu_experts    = 0; // experts computed by the CPU (expert residency stream mode, MoE cache CPU share)
         uint64_t bytes_uploaded = 0; // host -> device expert bytes
     };
     virtual stats_t stats() const = 0;
