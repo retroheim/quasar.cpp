@@ -34,3 +34,14 @@ None of these port: each patches ik-only code that quasar does not carry.
 - #2914, #2737 (reverted), #2900, #2903 new archs: take them from upstream when they land there.
 - #2886, #2890 AVX-512 only; #2944 NEON only; #2880 Blackwell only; #2884 P100 only.
 - #2929 remove split mode 'attn', #2926 warmup API, typo/doc rounds, jinja, mtmd, convert scripts: ik-internal.
+
+## Addendum 2026-11-21 (06a141f3b..13b44efd2, 10 commits)
+
+| ik PR | what | result |
+|---|---|---|
+| #2957, #2966 | fused multi-add / mul-unary / scale op and its bound check | N/A: needs ik's MULTI_ADD op (see #2940 above) |
+| #2960 | retire Q4_0_4_4 / Q4_0_4_8 / Q4_0_8_8 | N/A: not in this tree (upstream removed them earlier) |
+| #2954 | expand q8_0/q4_0 KV tiles in place in MMA decode | follow-up of #2946: same open speed A/B against PrismML's quantized-KV MMA path |
+| #2955, #2950, #2952, b1e78c235 | scheduler input copies, merged layers, gemma4 per-layer inputs | N/A: ik's scheduler and model code |
+| 2ecf12ddc | Raon-1 nano load / MTP fixes | N/A: ik-only arch |
+| 876846478 | dup byte count, K-shift with -khad, quantized V without FA | N/A: ik's dup path and -khad option (our K rotation is upstream's) |
