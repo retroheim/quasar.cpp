@@ -2,6 +2,7 @@
 
 #include "../tools/server/server-quasar-cache.h"
 #include "../tools/server/server-task.h"
+#include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -31,7 +32,7 @@ static server_prompt_cache_state make_state(const llama_tokens & tokens, size_t 
     server_prompt_cache_state s;
     s.prompt.tokens = server_tokens(tokens, false);
     for (const auto & [n, sz] : ckpts) {
-        s.prompt.checkpoints.push_back(make_ckpt(n, sz));
+        s.prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_ckpt(n, sz)));
     }
     s.data.main.resize(data_size);
     return s;
@@ -40,7 +41,7 @@ static server_prompt_cache_state make_state(const llama_tokens & tokens, size_t 
 static std::vector<int64_t> ckpt_tokens(const server_prompt_cache_state & s) {
     std::vector<int64_t> res;
     for (const auto & c : s.prompt.checkpoints) {
-        res.push_back(c.n_tokens);
+        res.push_back(c->n_tokens);
     }
     return res;
 }
@@ -78,6 +79,47 @@ static void test_reasoning_strip(testing & t) {
         t.assert_equal("lcp", (size_t) 5, m.lcp);
         t.assert_equal("n_a", (size_t) 5, m.n_a);
         t.assert_equal("n_b", (size_t) 7, m.n_b);
+    });
+}
+
+// slot choice by LCP similarity with reasoning spans excluded [TAG_QUASAR_REASONING_STRIP]
+static void test_slot_select(testing & t) {
+    server_reasoning_strip rs;
+    rs.beg = 100;
+    rs.end = 101;
+    rs.ws_after_end.insert(10);
+
+    // slot 0 holds the last turn with its reasoning, slot 1 another conversation and is the least recently used
+    server_prompt p0;
+    p0.tokens = server_tokens(llama_tokens{1, 2, 3, 100, 50, 51, 52, 53, 54, 55, 101, 10, 7, 8}, false);
+    server_prompt p1;
+    p1.tokens = server_tokens(llama_tokens{1, 2, 3, 9, 9, 9, 9}, false);
+
+    std::vector<server_slot_info> slots(2);
+    slots[0].id = 0; slots[0].t_last_used = 2; slots[0].prompt = &p0;
+    slots[1].id = 1; slots[1].t_last_used = 1; slots[1].prompt = &p1;
+
+    // the client resends the answer without the reasoning
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens = server_tokens(llama_tokens{1, 2, 3, 7, 8, 4, 5}, false);
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.5f;
+
+    t.test("raw", [&](testing & t) {
+        // raw LCP 3/7 is under the threshold: LRU picks slot 1 and caches its prompt
+        const auto plan = sched.select(slots, task, {});
+        t.assert_equal("slot", 1, plan.id_slot);
+        t.assert_true("update cache", plan.update_cache);
+    });
+
+    t.test("stripped", [&](testing & t) {
+        // LCP 5/7 without the reasoning span: slot 0 keeps all of its 5 stripped tokens
+        sched.reasoning_strip = &rs;
+        const auto plan = sched.select(slots, task, {});
+        sched.reasoning_strip = nullptr;
+        t.assert_equal("slot", 0, plan.id_slot);
+        t.assert_true("no cache update", !plan.update_cache);
     });
 }
 
@@ -130,7 +172,7 @@ static void test_trim_checkpoints(testing & t) {
         server_prompt prompt;
         prompt.tokens = server_tokens(llama_tokens{1, 2, 3}, false);
         for (int64_t n : {10, 20, 30, 40}) {
-            prompt.checkpoints.push_back(make_ckpt(n, MiB));
+            prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_ckpt(n, MiB)));
         }
         auto * s = cache.alloc(prompt, MiB, 0);
         t.assert_true("allocated", s != nullptr);
@@ -144,7 +186,7 @@ static void test_trim_checkpoints(testing & t) {
         cache.states.push_back(make_state({7, 8, 9}, MiB, {{10, MiB/2}, {20, MiB/2}}));
         server_prompt prompt;
         prompt.tokens = server_tokens(llama_tokens{1, 2, 3}, false);
-        prompt.checkpoints.push_back(make_ckpt(10, MiB/2));
+        prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_ckpt(10, MiB/2)));
         auto * s = cache.alloc(prompt, MiB, 0);
         t.assert_true("allocated", s != nullptr);
         t.assert_equal("old state kept", (size_t) 2, cache.states.size());
@@ -396,7 +438,7 @@ static void test_ckpt_spill(testing & t) {
         cache.spill = &sp;
         auto st = make_state(seq_tokens(60), MiB, {});
         for (int64_t n : {10, 20, 30, 40}) {
-            st.prompt.checkpoints.push_back(make_spill_ckpt(n, MiB/2, (uint8_t) n));
+            st.prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_spill_ckpt(n, MiB/2, (uint8_t) n)));
         }
         cache.states.push_back(std::move(st));
         cache.update();
@@ -417,7 +459,7 @@ static void test_ckpt_spill(testing & t) {
         server_prompt prompt;
         prompt.tokens = server_tokens(seq_tokens(60), false);
         for (int64_t n : {10, 20, 30, 40}) {
-            prompt.checkpoints.push_back(make_spill_ckpt(n, MiB/2, (uint8_t) n));
+            prompt.checkpoints.push_back(std::make_shared<const common_prompt_checkpoint>(make_spill_ckpt(n, MiB/2, (uint8_t) n)));
         }
         t.assert_true("allocated", cache.alloc(prompt, MiB, 0) != nullptr);
         t.assert_equal("three spilled", (size_t) 3, sp.entries().size());
@@ -425,6 +467,51 @@ static void test_ckpt_spill(testing & t) {
 
     std::error_code ec;
     fs::remove_all(spill_test_dir("x").parent_path(), ec);
+}
+
+// a recurrent checkpoint: one position, the last token it covers
+static std::shared_ptr<const common_prompt_checkpoint> make_rec_ckpt(int64_t n_tokens) {
+    common_prompt_checkpoint c = make_ckpt(n_tokens, 1);
+    c.pos_min = n_tokens - 1;
+    return std::make_shared<const common_prompt_checkpoint>(std::move(c));
+}
+
+// a checkpoint found outside the prompt (spill directory) goes through the same bounds as a resident one [TAG_QUASAR_CKPT_SPILL]
+static void test_reuse_ckpt(testing & t) {
+    server_prompt p;
+    p.tokens = server_tokens(seq_tokens(100), false);
+
+    t.test("live state", [&](testing & t) {
+        const auto r = p.get_reuse(90, true, 0, 0);
+        t.assert_true("no checkpoint needed", !r.need_ckpt && !r.ckpt);
+        t.assert_equal("n_past", 90, r.n_past);
+    });
+
+    t.test("resident, then a closer spilled one", [&](testing & t) {
+        p.checkpoints = { make_rec_ckpt(40) };
+        auto r = p.get_reuse(90, true, 0, 99);
+        t.assert_true("need", r.need_ckpt);
+        t.assert_equal("thold", 90, r.pos_min_thold);
+        t.assert_equal("pos_next_max", 90, r.pos_next_max);
+        t.assert_equal("resident n_past", 40, r.n_past);
+        t.assert_equal("resident pos_next", 40, r.pos_next);
+
+        p.use_ckpt(r, make_rec_ckpt(80));
+        t.assert_equal("spilled n_past", 80, r.n_past);
+        t.assert_equal("spilled pos_next", 80, r.pos_next);
+        t.assert_equal("spilled ckpt", (int64_t) 80, r.ckpt->n_tokens);
+    });
+
+    t.test("no resident checkpoint", [&](testing & t) {
+        p.checkpoints.clear();
+        auto r = p.get_reuse(90, true, 0, 99);
+        t.assert_true("need", r.need_ckpt && !r.ckpt);
+        t.assert_equal("n_past", 0, r.n_past);
+
+        p.use_ckpt(r, make_rec_ckpt(60));
+        t.assert_equal("spilled n_past", 60, r.n_past);
+        t.assert_equal("spilled pos_next", 60, r.pos_next);
+    });
 }
 
 int main(int argc, char ** argv) {
@@ -440,6 +527,8 @@ int main(int argc, char ** argv) {
     }
 
     t.test("reasoning_strip",  test_reasoning_strip);
+    t.test("slot_select",      test_slot_select);
+    t.test("reuse_ckpt",       test_reuse_ckpt);
     t.test("trim_checkpoints", test_trim_checkpoints);
     t.test("ckpt_spill",       test_ckpt_spill);
 

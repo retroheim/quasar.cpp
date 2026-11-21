@@ -20,12 +20,12 @@ All ports live on `feat/ik-ports-2026-11` (not pushed, not on `main`). CPU: `cte
 | B6 fused iqk up/gate | in, **on** (mat-vec and, since the gate, MMQ) | A4000: 84/84, KLD bit-identical, pp512 +4.5..+12.5%, tg128 +4.8..+8.5% |
 | B7 IQ1..4_KT | in | A4000: MUL_MAT 68/68, MUL_MAT_ID 28/28, GET_ROWS 32/32; IQ4_KT -9% pp/-18% tg vs IQ4_KS |
 | B8 server cache fixes, B9 `--cache-spill-dir` | in (spill off) | `test-server-quasar-cache` |
-| wave 2: EOG `--special`, draft offload reset, Ripple arch, gemma4 row prune | in | see section E |
+| wave 2: EOG `--special`, draft offload reset, Ripple arch, gemma4 row prune | in (gemma4 row prune superseded by upstream's version, 2026-11-20) | see section E |
 | wave 2: `GGML_CUDA_MMQ_ID_BLOCKS` | in, **on** (NVIDIA) | A4000: 1421/1421, KLD identical, pp512 +3.0% |
 | wave 2: `--moe-cache-policy classlru` | in, **opt-in** | A4000: identical text, hit rate +0..+2.9 pts, no speed claim |
 | wave 2: `--estimate-imatrix` | in, off | `IK-TRIAGE-W2-QUANT.md` KLD tables |
 | ik #2834 IQ4_KSS fix | rejected | KLD worse |
-| Xing4.0 arch `xing4_0` (#2832, #2847, #2863, #2866) | in (5 commits, additive); HF converter and MTP layer not ported; **correctness vs a real checkpoint UNVERIFIED** | 20 random-weight fixtures vs ik's own `llama-perplexity` agree to 3e-6..8e-5 per chunk (1.7e-4 on a saturated-clamp fixture); `test-llama-archs` 144/144; A4000 vs CPU NMSE 1.7e-8; `IK-PORT-XING4.md` |
+| Xing4.0 arch `xing4_0` (#2832, #2847, #2863, #2866) | **superseded 2026-11-20** by upstream ggml-org #31589 (our port removed, see UPSTREAM-SYNC-20261120.md); was: in (5 commits, additive); HF converter and MTP layer not ported; **correctness vs a real checkpoint UNVERIFIED** | 20 random-weight fixtures vs ik's own `llama-perplexity` agree to 3e-6..8e-5 per chunk (1.7e-4 on a saturated-clamp fixture); `test-llama-archs` 144/144; A4000 vs CPU NMSE 1.7e-8; `IK-PORT-XING4.md` |
 | GLM-OCR MTP draft head (#2814) | in (5 commits); no behaviour change without a nextn layer (byte-identical logits); **accept rate / speedup UNVERIFIED** (no real checkpoint) | draft-head logits vs ik 1.3e-8..1.6e-8 NMSE, top-1 24/24; CPU vs A4000 1.1e-7; `test-glm-ocr-mtp` 62 checks CPU / 86 with CUDA0; `IK-PORT-GLM-OCR-MTP.md` |
 
 Known limits found on the way: a token whose top-k lists one expert twice breaks the CUDA MMQ `MUL_MAT_ID` path (wrong output, sometimes
@@ -217,3 +217,5 @@ MoE cache policy (#2861), the fused up/gate work buffer (#2871), the iqk top-k a
 (#2831) and the DeepSeek-V4/4.1 fixes are triaged in [IK-TRIAGE-W2-MOE.md](IK-TRIAGE-W2-MOE.md): ClassLRU ported as an opt-in with
 a trace-simulation table, MoE MMQ launch ported as a default-off knob (compile-only), the rest not applicable to our tree with the
 evidence.
+
+Wave 3 (ik 308fb08df..06a141f3b): see IK-TRIAGE-W3.md.

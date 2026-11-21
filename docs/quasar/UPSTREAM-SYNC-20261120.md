@@ -1,0 +1,208 @@
+# Upstream sync, 2026-11-20
+
+Branch `sync/upstreams-20261120` (from `main` 07db91daa). Three merges, in order:
+
+| source | ref | commits | result |
+|---|---|---|---|
+| PrismML-Eng/llama.cpp | `prism` cec7baeff | 9 | 1 conflict (`server-context.cpp`: `--checkpoint-every-nt` spacing next to our checkpoint spill) |
+| TheTom/llama-cpp-turboquant | `feature/turboquant-kv-cache` 4185b90a0 | 7 | clean |
+| ggml-org/llama.cpp | `master` 8bf88ba93 | 669 | 99 files / ~400 hunks, resolved by hand |
+
+PrismML had last synced ggml at d854d98ba (2026-10-26), so ggml was merged directly this time.
+
+Follow-up merges on 2026-11-21 (same branch):
+
+| source | ref | commits | notes |
+|---|---|---|---|
+| PrismML-Eng/llama.cpp | `prism` d12ca13bb | 3 | `pq2_0m` KV type at **159** here (PrismML uses 145 = ik IQ2_KS; KV-only, never in a GGUF); its Vulkan FA has no coopmat2 decode, so it takes coopmat1/scalar like the TurboQuant types |
+| ggml-org/llama.cpp | `master` 1fdda89a4 | 49 | graph node budget in the model classes, indexer gating removed, chunked Vulkan GDN (only without PrismML's GDN extensions), packed GDN rows |
+
+TheTom had nothing new. A4000 after both: CUDA GDN/replay/MUL_MAT_ID and Vulkan GDN all pass, Bonsai 2 9B KLD against
+pre-sync main 0 (CUDA) / 7.8e-4 (Vulkan), ctest 100/104 (environment only); `-p pq2_0m` CUDA 1509/1509, Vulkan
+1518/1520 (two f16-source SET_ROWS round ties differently).
+
+## ABI
+
+- `GGML_TYPE_F8_E4M3` landed upstream at **43**, the slot we had reserved. ggml ftype 29, llama ftype 42.
+  No other type id moved (TheTom 44-53, PQ2_0 142, PTQ1_0 143, ik types unchanged).
+- `GGML_OP_COUNT` = **101**: upstream's 100 (it added `GGML_OP_SLEEP`) plus our `GGML_OP_GATED_DELTA_NET_REPLAY`,
+  appended after `SLEEP` so the upstream op ids match upstream. `ggml-rpc.h` asserts 101.
+- `GGML_CUDA_CC_DGX_SPARK` is now an alias of upstream's `GGML_CUDA_CC_GB10`.
+
+## Where upstream was adopted on top of our code
+
+- CUDA graphs: upstream `graph.cuh` (instances with the cluster-dims check) plus ours: `uint64` graph keys
+  (`ggml_cuda_graph_get_key`, the prefill key), the LRU cap of 64 graphs, recoverable instantiation, `kv_stream_generation`.
+- MMQ: upstream #31188 (MoE gate/up/GLU fusion), #31373 (RDNA4_M), #31296 (NVFP4 weight-scale fusion), #32067 (empty MoE
+  tiles in the fixup), #32504 (MMQ for MoE on V100), #32374 (64-bit dst offsets) replayed onto our MMQ.
+- MoE `mul_mat_id` duplicate expert ids (#32505), CUDA FA `kv_rows` (#29510), KV rotation constants on the GPU (#31073,
+  replaces our device copies of the Hadamard matrices), `llama_memory_bufs` / `no_alloc` model loading.
+- `prec_policy` is upstream's reference to `model.prec_policy`.
+- Server: prompt cache and slot selection moved to `server-slot-sched.*` upstream; our checkpoint trimming
+  (ik_llama.cpp #2641), reasoning-aware prompt matching (prompt cache and `server_slot_sched::select`) and checkpoint
+  spill were ported into it, and `update_prompt_cache` again keeps the slot state when the cache save failed and
+  nothing better loaded. The spill lookup runs after `server_prompt::get_reuse` (which now reports the bounds it
+  checked), and the slot cap spills the checkpoint it evicts again. Checkpoints are
+  `shared_ptr<const common_prompt_checkpoint>` now.
+- Upstream supersedes two ik ports: **xing4_0** (upstream #31589; our `src/models/xing4.cpp`, its arch/enum/gguf-py entries,
+  quant rules and `scripts/ik-compat/gen-xing4-gguf.py` are removed) and the **gemma4 shared-KV row prune** (upstream version kept).
+
+## Kept ours, upstream deferred (follow-ups)
+
+| area | upstream | why ours | follow-up |
+|---|---|---|---|
+| MMQ MoE scheduling | #31047 MoE linearization (`tile_spec`), and #26048, #32344, #32392, #30022 that build on it | the expert table of the residency system and `GGML_CUDA_MMQ_ID_BLOCKS` are written against per-expert bounds | port onto `tile_spec`, A4000 gate. The old ids helper lives on as `ggml_cuda_launch_mm_ids_helper_bounds` (`mmid-bounds.cu`); upstream MMF uses the new one. Two limits stay with the old helper until then (both also on pre-sync main): duplicate expert ids in one row (upstream #32505 made them part of the op; MMQ gives wrong rows or an illegal access, `-ser` keeps them off CUDA), and MoE MMQ batches above smpbo/4 tokens (~25k on sm_86, `GGML_ASSERT(nbytes_shared <= smpbo)`) |
+| MoE cache | #30966 frequency-class LRU + `--moe-cache-cpu-share` | `llama-moe-offload` (residency adapter) uses the old cache API (`get_slot_map`, `backend(il)`) | port the adapter to `build_lookup`/`build_experts`; the option parses and warns for now |
+| DFlash / DSpark | #32016 refactor (variant files `dflash2.cpp`, `lilicorr.cpp`, `dspark.cpp`, DSV4 / Mistral-Large-4 drafters, `--spec-type draft-dflash2/lilicorr`) | PrismML's DFly/TreeFlash, beam selection and Hadamard-latent tables live in its own `dflash.cpp` / `dspark.cpp` / `common/speculative.cpp` | arrives through PrismML's next upstream merge |
+| fused GDN probes | removed upstream | PrismML's GDN raw-gate/replay paths read `cparams.fused_gdn_*` | none |
+
+## Merge losses found afterwards
+
+Every line that a fork-only commit (in `main`, not in ggml master) added and that `main` still had was looked up in
+the branch tree (`tools`, `common`, `src`, `include`, `ggml`, `examples`). What was missing and is restored:
+
+- server: reasoning-aware slot choice, the failed-save guard in `update_prompt_cache`, the spill directory read-back
+  at the reuse site and the spill of checkpoints the slot cap evicts, the drop of empty (non-serializable) checkpoints.
+- `test-backend-ops.cpp`: upstream's 72 test commits (they had been left out). Our `test_mul_mat_cr` and
+  `test_mul_mat_w4a8` now override `build_graph(ctx, ctx_weights)`: upstream's `test_mul_mat` builds its weights in a
+  weight context, so an override of `build_graph(ctx)` alone is never called. `test_mul_mat_vec_fusion` is
+  upstream's `test_mul_mat_fusion` now; the fusion guard (`required_fusion`) is kept and upstream's determinism
+  self-compare runs next to it.
+
+Everything else the scan listed is superseded upstream (grammar clone is a copy now, CPU concat rewrite #31179,
+upstream FWHT/GDN MMA/rotation code, Vulkan MUL_MAT ne3 broadcast) or reworded (model graph API, `build_attn_mha`,
+set-rows templates). PrismML #312 (reuse evicted checkpoint buffers) is not ported: checkpoints are shared
+`shared_ptr<const>` now, and upstream's no-init allocator already removes the zero fill.
+
+SYCL and Metal were merged but not built here (no hardware). The SYCL PQ2_0/PTQ1_0 mat-vec launchers were regenerated
+with upstream's `launch_mul_mat_vec_q`.
+
+## Build and test status
+
+Build: CPU + CUDA (nvcc 12.4, sm_86) Release, every target, no errors. Not built: Vulkan, ROCm, SYCL, Metal.
+
+### ctest (A4000, real driver)
+
+98/103 pass. The 5 failures are the environment: `numpy` missing (test-jinja-py, test-conversion-fp8,
+test-kv-cache-scales), vocab files not downloaded (test-tokenizers-ggml-vocabs). test-kv-mean-center writes its GGUF
+keys with a test-side `kv_writer` now (upstream removed `llama_model_saver(arch, ctx)`) and passes as on pre-sync main.
+
+Fixed on the way (merge regressions or pre-existing failures the new upstream tests exposed):
+
+| symptom | cause | fix |
+|---|---|---|
+| test-llama-context segfault on deepseek32 / dots3note / mistral-large4 | `llama_model_set_attn_rot(false)` dropped the lightning-indexer rotation the DSA graphs always multiply by | indexer rotation is always created (as upstream) |
+| test-llama-context `unexpected graph reallocation` (upstream's new `GGML_SCHED_DEBUG_REALLOC` guard) on every MoE and recurrent model | TheTom's decode-only MoE permute+sum_rows, and PrismML's single-state recurrent fast path, made the decode graph outgrow the reserved tg graph | the MoE sum is opt-in (`LLAMA_MOE_DECODE_SUM=1`); the recurrent fast path only runs with `n_seq_max == 1` |
+| test-moe-weighted-reduce `x_in_dst` | upstream #25952 fusion's range check skips graph inputs | explicit dst/input overlap check |
+| test-chat corrupted tool call accepted | upstream's parser takes the raw bytes on the first pass, so PrismML's retry-only guard never ran | the guard also runs when the input had malformed UTF-8 |
+| test-drama3-rope | TheTom's Drama-3 rope rule for QWEN35MOE was lost in an earlier merge | restored |
+| test-gguf handcrafted files | the test sized row-scaled (ik) types as `ggml_row_size(type, total_ne)` | per-row size times rows |
+| test-generate-models | upstream's generator builds every arch; PrismML's draft-only `dspark` needs draft keys | skipped there |
+| test-kv-stream-cuda-set-rows | the KV classification test asserted on weight-only ik / Prism types | skipped |
+
+### test-backend-ops (A4000, `-p '^(?!.*dup=1)'`)
+
+Compared op by op against pre-sync `main` (07db91daa) on the same card:
+
+| op | pre-sync main | this branch |
+|---|---|---|
+| FLASH_ATTN_EXT | all pass | 19331/19331 (after fixing the rotated K/V order, see below) |
+| MUL_MAT | | 3770/3770 (after the cuBLAS converter fallback) |
+| MUL_MAT_VEC_FUSION | 1216/1708 | 492 failures = the same 492 as main, + 12 new PrismML #397 cases |
+| GET_ROWS | 372/380 | 372/380 (iq6_k tolerance, pre-existing) |
+| MUL_MAT_RESIDUAL_FUSION | 23/24 | 23/24 |
+| TOPK_MOE | 576/576 | 576/576 |
+
+Regressions found and fixed here:
+- FA MMA with native q8_0/q4_0 KV returned NaN rows when the Q batch was not a tile multiple: upstream's rotated
+  K/V read order (#32407) was gated on the f16 stage count, the quantized path loads synchronously.
+- MMVQ GLU fusion stopped firing for PTQ1_0 MUL_MAT_ID: the merged predicate checked `src1->ne[1]` (expert slots)
+  against PTQ1_0's 4-column MMVQ cap.
+- cuBLAS fallback asserted (`convert_func != nullptr`) for ik types: upstream now picks the compute type first.
+
+Open: the 492 MUL_MAT_VEC_FUSION "did not fire" failures predate the sync; the 12 PrismML #397 cases test a PQ2_0
+multi-column fusion PrismML only implements on Ada/Hopper, so they cannot pass on sm_86.
+
+With upstream's test cases merged in (`-p '^(?!.*(dup=1|n=65536,k=256))'`, the two MoE MMQ limits listed above):
+38011/38698 on the A4000. Every failure is one of:
+- fusion guard only (our `required_fusion` check; the numbers compare fine): MUL_MAT_FUSION 674, of which 490 are the
+  cases that already missed on pre-sync `main` (no case that fired there misses now), 169 F8_E4M3 (upstream's new type,
+  no fused path on sm_86), the 12 PrismML #397 PQ2_0 cases, 2 NVFP4, and one q4_K K=2048 case that upstream routes to
+  few-row MMQ on purpose; MUL_MAT_FUSION_W4A8 2; MUL_MAT_RESIDUAL_FUSION 1 (as before).
+- GET_ROWS 8 (iq6_k tolerance, as before).
+- MUL_MAT_FUSION ptq1_0 + SWIGLU_CLAMP decode, 2: fixed after that run (the PTQ1_0 fused mat-vec lacked upstream's new
+  GLU op), now 0 numeric failures for ptq1_0.
+
+The merged cases also found: the NVFP4 MUL_MAT -> MUL(scale) MMQ fusion of #31296 asserting in our MMQ (left unfused
+until the tile_spec port), and the filter pre-check building every case in a 128-tensor context (`-o GATED_DELTA_NET_REPLAY`
+aborted; now sized by `ctx_tensors()`).
+
+### MoE offload end to end (Qwen3-30B-A3B IQ4_XS, all experts on the CPU with `-cmoe`, A4000)
+
+| mode | pre-sync main | this branch |
+|---|---|---|
+| `--moe-cache-mib 6000` (6 chunks) | PPL 5.2122 | PPL 5.2165, KLD 2.2e-3, same top-1 97.8% |
+| `--expert-ram-mib 20000 --expert-vram-mib 6000` (residency) | PPL 5.2122 | was PPL 6.5e7 (fixed, see below), now 5.2165, KLD 2.2e-3 |
+| greedy generation, plain `-cmoe` | | first 32 tokens identical to main, decode 25.1 vs 20.8 t/s |
+| greedy generation, residency tiers | | same text as main |
+| residency stream mode (`--expert-ram-mib 8000` / `3000`, also with `--expert-blob-dir`) | CUDA illegal memory access | fixed (pre-existing bug): KLD 2.2e-3 in every mode |
+
+Stream mode (T1 smaller than the experts) crashed on pre-sync main as well: the scheduler placed the residency matmuls
+by their neighbours, because their placeholder weights are not WEIGHTS buffers. The CPU miss branch ran on CUDA, where its
+NULL table entries ("skip this expert") are wild pointers; pinned to the CPU alone, the device branch then moved to the CPU
+and read device pointers. `llama-moe-offload` now pins both branches of stream mode explicitly (device branch to the device
+of its placeholder, CPU branch to the CPU). Resident mode keeps the scheduler's placement.
+
+The residency regression: upstream #31188's fused MMQ gate/up/GLU for MUL_MAT_ID read the gate experts from the
+tensor while residency serves them through a per-expert pointer table. MUL_MAT_IDs with a table stay unfused in MMQ,
+and the scale/bias epilogue fusions now pass the table on. `test_mul_mat_id_table_glu` had never run a fusion (node by
+node comparison, VIEW nodes between gate and up); it runs the whole graph now, with a Qwen3-30B-A3B shaped case that
+fails without the fix.
+
+### Vulkan and ROCm
+
+Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds
+never compile the Vulkan shaders, so the first Vulkan build found a merge break: our PQ2_0 / PTQ1_0 coopmat1 int8 MMQ
+loaders lacked the `in_bounds` argument of upstream #30283.
+
+test-backend-ops on Vulkan runs on the A4000 with only the NVIDIA ICD loaded (`VK_DRIVER_FILES=.../nvidia_icd.json`,
+`VK_LOADER_DRIVERS_DISABLE` unset for that process), so the 9070 XT is never touched. Compared op by op with pre-sync
+`main` built for Vulkan:
+
+| op | pre-sync main | this branch |
+|---|---|---|
+| everything else | | 38744/38776 overall before the fix below |
+| ADD_RMS_NORM_HADAMARD, MUL_MAT_HADAMARD (rms) | all pass | all pass (were 44/58 and 2 failures: the fused RMS_NORM -> Hadamard pipeline left the new BLOCK_SIZE / UNROLL specialization constants at their defaults, wrong for every row after the first on the NVIDIA driver; now specialized to 512 / 1) |
+| RMS_NORM_HADAMARD_LOOKAHEAD | 4 fail (n_tokens 33) | 8 fail (n_tokens 8 and 33); NMSE ~7e-7 against 1e-7, the same with every fusion off: f32 MUL_MAT rounding of the unrelated branch of the graph |
+| GATED_DELTA_NET_REPLAY | 7/14 (`exact=1` bit identity) | 7/14, same cases |
+| ELEM_CHAIN_FUSION | 1 fail | the same case |
+
+The cm1 int8 MMQ path (RDNA3/4) cannot run on the A4000; it is compile-checked only.
+
+End to end, Bonsai 2 9B PQ2_0 on Vulkan (A4000, `-fa 1`, wikitext-2, ctx 512, 12 chunks) against the pre-sync CUDA logits:
+this branch KLD 7.7e-4 +/- 1.1e-4, same top-1 98.2%; pre-sync `main` on Vulkan KLD 1.4e-3 +/- 7.4e-4, 98.4%. Both are the
+usual Vulkan-vs-CUDA difference; the fused Hadamard paths are in that graph.
+
+### KLD and speed against pre-sync main (A4000, wikitext-2 valid, ctx 512)
+
+| model | KLD | same top-1 | note |
+|---|---|---|---|
+| Bonsai 2 27B PQ2_0 | 0 | 100% | bit-identical |
+| Bonsai 2 27B PTQ1_0 | 0 | 100% | bit-identical |
+| Bonsai 2 9B PQ2_0 (12 chunks) | 0 with FA | 100% | was 3e-4 before the FA rotation became opt-in |
+| Bonsai 2 9B PQ2_0, `-fa 0` | 1.3e-3 | | upstream's cuBLAS F16 batched compute-type selection for KQ/KQV; serving uses FA |
+| Qwen3-30B-A3B IQ4_XS, `-ncmoe 14` (6 chunks) | 2.2e-3 | 97.8% | PPL ratio 1.003 +/- 0.003; the first divergence is the Q5_K `attn_v` MMQ, and the sync build is the one closer to the CPU backend (layer-0 Vcur mean abs diff to CPU 6.4e-5 vs 1.5e-4, logits 0.064 vs 0.087) |
+
+Speed (llama-bench `-fa 1`, pp512 / tg128). The A4000 throttles thermally under sustained load (93 C, SM clock down
+to 1155 of 2100 MHz, reason SW thermal slowdown), so block A/B rounds drift by up to 17% for the same build. The
+numbers below alternate the two builds on every repetition (`-r 1`, order flipped each pair, CPU load ~15) and give the
+median of the per-pair ratios branch / pre-sync main:
+
+| model | pairs | pp512 | tg128 |
+|---|---|---|---|
+| Bonsai 2 27B PQ2_0 | 8 | 0.997 | 0.998 |
+| Bonsai 2 27B PTQ1_0 | 8 | 1.006 | 0.997 |
+| Bonsai 2 9B PQ2_0 | 10 | 1.015 | 1.003 |
+
+PQ2_0 matmuls at the 9B and 27B shapes (N = 512) time the same on both builds (within 1%). An earlier -6% on 9B pp512
+did not reproduce. Qwen3-30B-A3B with `-ncmoe 14` is CPU-bound and too noisy to compare this way (+-10% per run).

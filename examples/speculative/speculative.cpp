@@ -104,6 +104,9 @@ int main(int argc, char ** argv) {
     params.tensor_buft_overrides     = params.speculative.draft.tensor_buft_overrides;
     common_speculative_reset_draft_offload_defaults(params);
 
+    // the MoE cache is only used by the target context
+    params.moe_cache_size = 0;
+
     auto llama_init_dft = common_init_from_params(params);
 
     model_dft = llama_init_dft->model();
