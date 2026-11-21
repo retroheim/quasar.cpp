@@ -9,7 +9,7 @@
 static const std::unordered_set<std::string> llama_expert_opt_keys = {
     "route", "prefill_route", "prefill_min_tokens", "prefill_slots", "skip_weight", "upload_mib", "upload_per_layer",
     "heat_decay", "score_gain", "offload_min_tokens", "prefetch", "prefetch_alpha", "prefetch_tau", "prefetch_depth",
-    "prefetch_temporal_depth", "prefetch_decay", "prefetch_max", "prefetch_inflight",
+    "prefetch_temporal_depth", "prefetch_decay", "prefetch_max", "prefetch_inflight", "heat_file",
     "moe_cache_policy", // read by the upstream MoE cache (llama-moe-cache.cpp), not by the residency runtime
 };
 

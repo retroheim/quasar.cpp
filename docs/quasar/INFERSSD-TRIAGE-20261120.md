@@ -27,3 +27,24 @@ Codex-compatible server are left out.
 ## Skip
 
 macOS/Metal-only items (#208, #218), Windows laptop SSD (#155), Gemma PLE margin (#206), CI and docs.
+
+## Ported (2026-11-21)
+
+- **Warm start** (idea of #194 / #170, own implementation, `feat/expert-warm-start`): `--expert-opt heat_file=PATH`
+  (`LLAMA_EXPERT_HEAT_FILE`) saves the selections of every expert of the bound layers when the context ends and seeds
+  the heat of the next start with them (half weight per older run, the most used expert at 1, decaying like any heat).
+  The first batch promotes the seeded experts into T0 without the per-batch upload budget; the stream mode also queues
+  the hottest experts that fit in half of T1 as prefetch loads. InferSSD fills its tiers with each layer's first
+  experts when it has nothing better; we only seed from saved selections (no file: no change). A file whose layers,
+  expert counts or expert sizes do not match the model is ignored with a warning.
+  Qwen3-30B-A3B IQ4_XS, A4000, resident (`-cmoe --expert-ram-mib 20000 --expert-vram-mib 6000`), `llama-batched-bench
+  -npp 128 -ntg 64`: cold T0 hit rate 28.3%, decode 22.9-23.7 tok/s; heat saved from 1024 tokens of other text
+  (wikitext) 60.9%, 29.8-30.4 tok/s (+28%); heat saved from the same prompt 88.2%, 29.5 tok/s. KLD unchanged (0.002002
+  with and without, 8-token ubatches). Stream mode (`--expert-ram-mib 8000 --expert-vram-mib 2000`): 1673 experts
+  queued for T1, prompt 40 -> 50 and 18 -> 31 tok/s, decode inconclusive (the box was at a load average of 30-70 and
+  one cold run decoded at 2.2 tok/s); its T0 hit rate does not change, because the seeded heat decays before the T1
+  loads land. #300 (seeds that survive a prompt's passes) is how our heat already behaves within one process.
+- Prefetch cost gate (#201) and prefill lookahead (#183): not ported yet. #201's rule (read a predicted expert while
+  p(use) beats the share of its read left at the end of the measured idle window) needs per-rank use statistics,
+  measured read times and idle windows in `llama-expert-residency`; our router lookahead already reads ahead in prefill
+  graphs (`prefetch_depth`).

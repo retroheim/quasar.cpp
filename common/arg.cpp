@@ -2938,7 +2938,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "[EXPERIMENTAL] expert residency tuning option(s), e.g. route=cpu,upload_mib=256 (keys: route, prefill_route, "
         "prefill_min_tokens, prefill_slots, skip_weight, upload_mib, upload_per_layer, heat_decay, score_gain, prefetch, "
         "prefetch_alpha, prefetch_tau, prefetch_depth, prefetch_temporal_depth, prefetch_decay, prefetch_max, "
-        "prefetch_inflight; each defaults to its LLAMA_EXPERT_* environment variable)",
+        "prefetch_inflight, heat_file; each defaults to its LLAMA_EXPERT_* environment variable). heat_file=PATH saves "
+        "the selections of each expert at the end and seeds the next start with them (warm start)",
         [](common_params & params, const std::string & value) {
             params.expert_opts += params.expert_opts.empty() ? value : "," + value;
         }

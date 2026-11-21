@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -176,6 +177,7 @@ struct llama_expert_runtime::impl {
 
         std::vector<int32_t> slot_of; // expert -> T0 slot, -1 if not in T0
         std::vector<float>   heat;
+        std::vector<float>   uses;    // selections since the start, plus half of the saved counts (heat_file)
 
         // resident mode: every expert, by id; stream mode: the experts the device reads zero-copy in this batch
         std::vector<llama_expert_ref> pins;
@@ -315,6 +317,12 @@ struct llama_expert_runtime::impl {
     // recency-weighted heat: decayed per batch, so it tracks recent reuse rather than all-time frequency (upstream
     // #27861 found strong temporal reuse but no useful static hot set for large expert counts)
     float    heat_decay   = 0.9f;
+
+    // warm start (the idea of InferSSD #194/#170, own implementation): the selections of each expert are saved at the
+    // end (heat_file / LLAMA_EXPERT_HEAT_FILE) and seed the heat of the next start, so its first batch fills T0 with
+    // the experts used most last time, and the stream mode starts loading them into T1
+    std::string heat_file;
+    bool        warm_pending = false; // the next promotions have no per-batch budget (the seeded heat)
     // hybrid heat: each selection adds 1 + score_gain * its router weight (LLAMA_EXPERT_SCORE_GAIN, 0 = counts only)
     float    score_gain   = 1.0f;
     // stream mode: misses whose router weight is below this are not computed (LLAMA_EXPERT_SKIP_MISS_WEIGHT, 0 = off)
@@ -450,6 +458,122 @@ struct llama_expert_runtime::impl {
         }
     }
 
+    // heat file: "QXH1", u32 n_layers, then per layer i32 il, i32 n_expert, u64 expert_bytes, f32 uses[n_expert]
+    bool load_heat() {
+        FILE * f = fopen(heat_file.c_str(), "rb");
+        if (f == nullptr) {
+            LLAMA_LOG_INFO("%s: no expert heat file %s yet, it is written at the end\n", __func__, heat_file.c_str());
+            return false;
+        }
+        bool ok = false;
+        char magic[4] = {};
+        uint32_t n_layers = 0;
+        if (fread(magic, 1, 4, f) == 4 && memcmp(magic, "QXH1", 4) == 0 && fread(&n_layers, sizeof(n_layers), 1, f) == 1 &&
+                n_layers == layers.size()) {
+            std::vector<std::vector<float>> uses(layers.size());
+            ok = true;
+            for (size_t li = 0; li < layers.size() && ok; ++li) {
+                int32_t il = -1, n_expert = 0;
+                uint64_t expert_bytes = 0;
+                ok = fread(&il, sizeof(il), 1, f) == 1 && fread(&n_expert, sizeof(n_expert), 1, f) == 1 &&
+                     fread(&expert_bytes, sizeof(expert_bytes), 1, f) == 1 &&
+                     il == layers[li].il && n_expert == layers[li].n_expert && expert_bytes == layers[li].expert_bytes;
+                if (ok) {
+                    uses[li].resize(n_expert);
+                    ok = fread(uses[li].data(), sizeof(float), n_expert, f) == (size_t) n_expert;
+                }
+            }
+            if (ok) {
+                for (size_t li = 0; li < layers.size(); ++li) {
+                    for (int32_t e = 0; e < layers[li].n_expert; ++e) {
+                        const float u = uses[li][e];
+                        layers[li].uses[e] = std::isfinite(u) && u > 0.0f ? 0.5f*u : 0.0f; // older runs count half
+                    }
+                }
+            }
+        }
+        fclose(f);
+        if (!ok) {
+            LLAMA_LOG_WARN("%s: expert heat file %s does not match this model's bound layers, ignored\n", __func__, heat_file.c_str());
+        }
+        return ok;
+    }
+
+    void save_heat() const {
+        const std::string tmp = heat_file + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "wb");
+        if (f == nullptr) {
+            LLAMA_LOG_WARN("%s: cannot write the expert heat file %s\n", __func__, tmp.c_str());
+            return;
+        }
+        bool ok = fwrite("QXH1", 1, 4, f) == 4;
+        const uint32_t n_layers = (uint32_t) layers.size();
+        ok = ok && fwrite(&n_layers, sizeof(n_layers), 1, f) == 1;
+        for (const auto & L : layers) {
+            const uint64_t expert_bytes = L.expert_bytes;
+            ok = ok && fwrite(&L.il, sizeof(L.il), 1, f) == 1 && fwrite(&L.n_expert, sizeof(L.n_expert), 1, f) == 1 &&
+                 fwrite(&expert_bytes, sizeof(expert_bytes), 1, f) == 1 &&
+                 fwrite(L.uses.data(), sizeof(float), L.n_expert, f) == (size_t) L.n_expert;
+        }
+        ok = (fclose(f) == 0) && ok;
+        if (!ok || std::rename(tmp.c_str(), heat_file.c_str()) != 0) {
+            LLAMA_LOG_WARN("%s: cannot write the expert heat file %s\n", __func__, heat_file.c_str());
+            std::remove(tmp.c_str());
+            return;
+        }
+        LLAMA_LOG_INFO("%s: expert heat saved to %s\n", __func__, heat_file.c_str());
+    }
+
+    // seed the heat from the saved selections (the most used expert gets 1, a fresh selection adds 1 and the seed decays
+    // with the heat), so the first promotions fill T0 with the experts used most last time; the stream mode also starts
+    // loading the hottest experts that fit in half of T1
+    void warm_start() {
+        if (!load_heat()) {
+            return;
+        }
+        float u_max = 0.0f;
+        for (const auto & L : layers) {
+            for (float u : L.uses) {
+                u_max = std::max(u_max, u);
+            }
+        }
+        if (!(u_max > 0.0f)) {
+            return;
+        }
+        struct cand { float u; int32_t li; int32_t e; };
+        std::vector<cand> cands;
+        for (auto & L : layers) {
+            for (int32_t e = 0; e < L.n_expert; ++e) {
+                L.heat[e] = L.uses[e]/u_max;
+                if (L.uses[e] > 0.0f) {
+                    cands.push_back({ L.uses[e], L.li, e });
+                }
+            }
+        }
+        warm_pending = true;
+        size_t n_load = 0;
+        if (stream) {
+            std::sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) { return a.u > b.u; });
+            uint64_t room = mgr.params().ram_size/2;
+            std::vector<std::vector<int32_t>> per_layer(layers.size());
+            for (const cand & c : cands) {
+                const uint64_t nbytes = layers[c.li].expert_bytes;
+                if (nbytes > room) {
+                    break;
+                }
+                room -= nbytes;
+                per_layer[c.li].push_back(c.e);
+            }
+            for (size_t li = 0; li < layers.size(); ++li) {
+                if (!per_layer[li].empty()) {
+                    n_load += mgr.prefetch(layers[li].il, per_layer[li].data(), per_layer[li].size());
+                }
+            }
+        }
+        LLAMA_LOG_INFO("%s: warm start from %s: %zu experts with saved selections%s\n", __func__, heat_file.c_str(), cands.size(),
+                stream ? (", " + std::to_string(n_load) + " queued for T1").c_str() : "");
+    }
+
     llama_expert_runtime_stats st;
 
     impl(const llama_model & model, llama_expert_residency & mgr) : model(model), mgr(mgr) {}
@@ -502,6 +626,7 @@ struct llama_expert_runtime::impl {
             }
             const float wi = w && std::isfinite(w[i]) ? std::max(0.0f, w[i]) : 0.0f;
             L.heat[e] += 1.0f + score_gain*wi;
+            L.uses[e] += 1.0f;
             st.selections++;
             if (L.slot_of[e] >= 0) {
                 st.hits_t0++;
@@ -629,9 +754,9 @@ struct llama_expert_runtime::impl {
         }
         std::sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) { return a.heat > b.heat; });
 
-        uint64_t budget = max_upload;
+        uint64_t budget = warm_pending ? UINT64_MAX : max_upload;
         std::vector<uint32_t> per_layer(layers.size(), 0);
-        const uint32_t layer_cap = max_upload_per_layer > 0 ? max_upload_per_layer : n_used_max;
+        const uint32_t layer_cap = warm_pending ? UINT32_MAX : max_upload_per_layer > 0 ? max_upload_per_layer : n_used_max;
         for (const cand & c : cands) {
             layer_rt & L = layers[c.layer];
             const uint64_t nbytes = L.expert_bytes;
@@ -1230,6 +1355,7 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         L.dev = it->second;
         L.slot_of.assign(L.n_expert, -1);
         L.heat.assign(L.n_expert, 0.0f);
+        L.uses.assign(L.n_expert, 0.0f);
 
         p.layer_of_il[cl.il] = (int32_t) p.layers.size();
         p.devices[L.dev].layers.push_back((int32_t) p.layers.size());
@@ -1613,11 +1739,19 @@ llama_expert_runtime::llama_expert_runtime(const llama_model & model, llama_expe
         }
         p.write_tables(L);
     }
+
+    if (const char * hf = opts.get("heat_file", "LLAMA_EXPERT_HEAT_FILE"); hf != nullptr && *hf != '\0') {
+        p.heat_file = hf;
+        p.warm_start();
+    }
 }
 
 llama_expert_runtime::~llama_expert_runtime() {
     if (!pimpl || pimpl->layers.empty()) {
         return;
+    }
+    if (!pimpl->heat_file.empty() && pimpl->st.selections > 0) {
+        pimpl->save_heat();
     }
     for (auto & d : pimpl->devices) {
         if (d.upload) {
@@ -2037,6 +2171,7 @@ void llama_expert_runtime::begin_batch(uint32_t n_tokens) {
     for (int32_t di = 0; di < (int32_t) p.devices.size(); ++di) {
         p.plan_promotions(di, n_tokens);
     }
+    p.warm_pending = false;
     if (p.stream) {
         p.plan_zero_copy(n_tokens);
     }

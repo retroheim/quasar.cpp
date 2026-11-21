@@ -8,7 +8,8 @@
 // alias. Keys (see docs/quasar/BENCH-MOE-HELIOS.md and the CLI help):
 //   route, prefill_route, prefill_min_tokens, prefill_slots, skip_weight, upload_mib, upload_per_layer,
 //   heat_decay, score_gain, prefetch, prefetch_alpha, prefetch_tau, prefetch_depth, prefetch_temporal_depth,
-//   prefetch_decay, prefetch_max, prefetch_inflight
+//   prefetch_decay, prefetch_max, prefetch_inflight, heat_file (warm start: per-expert selections saved at the end,
+//   seeding the heat of the next start)
 // and, for the upstream MoE cache (--moe-cache-mib) that shares this string: moe_cache_policy = slru | classlru
 struct llama_expert_opts {
     std::unordered_map<std::string, std::string> kv;
