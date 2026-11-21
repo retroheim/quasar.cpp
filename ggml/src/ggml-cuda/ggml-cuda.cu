@@ -11172,6 +11172,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_supports_mul_mat_id_expert_table") == 0) {
         return (void *)ggml_backend_cuda_supports_mul_mat_id_expert_table;
     }
+    // MUL_MAT_ID: an expert may appear twice in the ids of one token (MMVQ, MMQ with the linear MoE tiles, MMF and the
+    // generic path; upstream #32505 / #31047); read by llama's smart expert reduction (-ser), marker, never called
+    if (strcmp(name, "ggml_backend_mul_mat_id_dup_ids") == 0) {
+        return (void *)ggml_backend_cuda_reg_get_proc_address;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

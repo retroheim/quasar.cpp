@@ -59,6 +59,9 @@ llama_ser_caps llama_ser_backend_caps(ggml_backend_dev_t dev) {
     if (reg != nullptr && ggml_backend_reg_get_proc_address(reg, "ggml_backend_mul_mat_id_skip_ids") != nullptr) {
         return { true, true };
     }
+    if (reg != nullptr && ggml_backend_reg_get_proc_address(reg, "ggml_backend_mul_mat_id_dup_ids") != nullptr) {
+        return { false, true }; // CUDA/HIP/MUSA since the linear MoE tiles of the MMQ (upstream #31047)
+    }
     return { false, false };
 }
 
@@ -72,11 +75,13 @@ llama_ser_ids llama_ser_pick_ids(const std::vector<llama_ser_caps> & caps, bool 
     if (!has_offload && all_skip) {
         return LLAMA_SER_IDS_SKIP;
     }
+    // a repeated id re-reads an expert the token already uses, a spare expert costs one more (CUDA, Qwen3-30B-A3B: DUP
+    // decodes 6% faster than UNIQUE), so DUP goes first when every backend takes it
+    if (all_dup) {
+        return LLAMA_SER_IDS_DUP;
+    }
     if (!has_offload && !caps.empty() && can_unique) {
         return LLAMA_SER_IDS_UNIQUE;
-    }
-    if (has_offload && all_dup) {
-        return LLAMA_SER_IDS_DUP;
     }
     if (why != nullptr) {
         *why = has_offload ?

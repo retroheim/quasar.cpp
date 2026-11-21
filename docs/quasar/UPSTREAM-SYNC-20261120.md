@@ -224,6 +224,16 @@ on linear tiles one block runs per tile.
 - Same as before the port (not changed here): the cache uses the pinned staging buffer even when the model was loaded
   into pinned host buffers (the check for pinned experts does not see them).
 
+### `-ser` on CUDA after the port (`feat/ser-cuda-dup`, A4000)
+
+CUDA (and HIP/MUSA, same code) now advertises repeated expert ids (`ggml_backend_mul_mat_id_dup_ids`), and `-ser` in
+auto mode prefers a repeated id (`dup`) over a spare expert (`unique`) whenever every backend takes it. Qwen3-30B-A3B,
+`-ser 4,0.2`: `-ncmoe 14` KLD 0.0128 with `dup` vs 0.0136 with `unique` (same within the error, SER is lossy by design);
+on the fully resident 24-layer copy `dup` decodes 6% faster than `unique` (tg64, 8 interleaved pairs, all >= 1.007) and
+prefill pp512 +11% (noisy), though either is slower than no SER on CUDA (tg 0.91x and 0.85x). New: SER with the MoE cache
+(`-cmoe --moe-cache-mib 6000`, 4-token ubatches) and with expert residency, which it refused on CUDA before: KLD 0.0131
+and 0.0128, the cache uploads 11% less (215 vs 243 GB) at a slightly higher hit rate (88.6% vs 87.8%). `test-ser` 34/34.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds

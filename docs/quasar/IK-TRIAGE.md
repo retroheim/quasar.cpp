@@ -16,7 +16,7 @@ All ports live on `feat/ik-ports-2026-11` (not pushed, not on `main`). CPU: `cte
 | B2 CPU AVX2 tiles | in, on | CPU tests; 16-thread bench still blocked (C-list) |
 | B3 ring all-reduce, C1 `-sm` compare | not started | needs aurora (2x3090) |
 | B4 CPU R8 GEMM prefill | not started | C3 bench first |
-| B5 `-ser` | in, off unless `-ser` | CPU KLD ordering unique < skip < dup; A4000: auto = `unique`, KLD matches CPU, no Xid |
+| B5 `-ser` | in, off unless `-ser` | CPU KLD ordering unique < skip < dup; A4000: auto = `unique`, KLD matches CPU, no Xid; since 2026-11-21 auto = `dup` on CUDA (repeated ids work after upstream #31047), also with the MoE cache / expert residency |
 | B6 fused iqk up/gate | in, **on** (mat-vec and, since the gate, MMQ) | A4000: 84/84, KLD bit-identical, pp512 +4.5..+12.5%, tg128 +4.8..+8.5% |
 | B7 IQ1..4_KT | in | A4000: MUL_MAT 68/68, MUL_MAT_ID 28/28, GET_ROWS 32/32; IQ4_KT -9% pp/-18% tg vs IQ4_KS |
 | B8 server cache fixes, B9 `--cache-spill-dir` | in (spill off) | `test-server-quasar-cache` |
@@ -106,7 +106,7 @@ How a dropped slot is passed to MUL_MAT_ID. Three modes, picked per graph by `ll
 |---|---|---|---|
 | CPU | yes, writes a zero row | yes | `ggml-cpu.c:2046`, `repack.cpp:5161`, `spacemit/ime.cpp:687`, `ops.cpp:780` (ADD_ID); rows are grouped per slot |
 | Vulkan | yes | yes (a Vulkan run with slot-0 ids was identical to -1 in every digit) | `mul_mat_vec_base.glsl:78` (`expert_skip`), `add_id.comp:38`, `ggml-vulkan.cpp:8052` (count_experts zeroes the rows), `:17258` marker `ggml_backend_mul_mat_id_skip_ids` |
-| CUDA / HIP / MUSA | only for pointer-table nodes (expert residency) | **no** | -1: `mmvq.cu:796`, `:1321` return early only `if (use_expert_table)`; `ggml-cuda.cu:3470`, `:3490` clear dst only for table nodes; upstream `test-backend-ops.cpp:1236` `backend_lacks_skipped_ids`. Repeats: see below |
+| CUDA / HIP / MUSA | only for pointer-table nodes (expert residency) | **no** until 2026-11-21, **yes** since the tile_spec port (marker `ggml_backend_mul_mat_id_dup_ids`) | -1: `mmvq.cu:796`, `:1321` return early only `if (use_expert_table)`; `ggml-cuda.cu:3470`, `:3490` clear dst only for table nodes; upstream `test-backend-ops.cpp:1236` `backend_lacks_skipped_ids`. Repeats: see below |
 | Metal, SYCL, others | not checked | not checked | treated like CUDA |
 
 - `skip` (-1): all backends take it, no MoE cache / residency. Saves the work of the dropped slots.
@@ -115,6 +115,12 @@ How a dropped slot is passed to MUL_MAT_ID. Three modes, picked per graph by `ll
 - Off with one warning: any other backend with the MoE cache or expert residency. A spare expert there is not resident (a miss and an upload per dropped slot, which defeats the point), -1 breaks the slot map (`get_rows(slot_map, ids)`, `llama-moe-offload.cpp:44`) and the residency remap (`:129`), and a repeated id breaks the CUDA ids helper.
 
 CUDA/HIP duplicate-id limitation. `mm_ids_helper` (`ggml-cuda/mmid.cu`, used by MMQ and MMF for batches above `MMVQ_MAX_BATCH_SIZE`, so 9 tokens and up) keeps one `(token, slot)` record per token and expert (`iex_used`, `mmid.cu:49-59` and `:77-94`), but `nex_prev` counts every slot of the token (`:52`, `:78`). By reading the code (not stepped through a debugger), a token that lists an expert twice therefore leaves a hole in the compact rows (never written, or written by two lanes to the same `store[]` entry), the expert bounds disagree with the rows, the second slot's output is wrong and the stale row indices can read out of bounds. A4000 result (`IK-GPU-GATE-A4000.md`): `test_mul_mat_id_table` with `dup=1`, n=64 gives an error of about 0.33 for q4_0, q6_0, iq4_ks and, on the iqk types, `illegal memory access` (Xid 31). It is the MMQ ids path, not the iqk types or the pointer table. Upstream already keeps `test_mul_mat_id_dup` off for this (`[TAG_MUL_MAT_ID_DUPLICATE_ID]`, `test-backend-ops.cpp:14267`); the `test_mul_mat_id_table` `dup=true` cases (`:14292`) are not supported by the CUDA/HIP MMQ path either. The first version of the slot-0 mode ran into exactly this: it was only exercised on CPU and Vulkan. `test-ser` now asserts that the unique mode never repeats an id in a token and that the dup mode does (an emulation of a backend that keeps one slot per expert), and checks the mode per backend set (CUDA-like backends never get `dup`).
+
+Update 2026-11-21: the linear MoE tiles of upstream #31047 (ported in 750c8585b) replace `mm_ids_helper`'s per-expert bounds,
+and with them the hole above: `test_mul_mat_id` / `test_mul_mat_id_table` with `dup=1` pass on the A4000 (61 cases, whole
+op, no filter). CUDA now gets `dup` in auto mode, also with the MoE cache and expert residency (numbers in
+`UPSTREAM-SYNC-20261120.md`, "`-ser` on CUDA after the port"); that also settles "fewer misses" below for the cache: 11% less
+uploaded at `-ser 4,0.2`.
 
 Interaction with residency. `skip` and `unique` are never used with an offload. With `dup` (CPU/Vulkan) a dropped expert is not in the id list, so it cannot cause a residency miss or an upload; the duplicate of slot 0 is already selected. Not run: both offload paths need a GPU (`--moe-cache-mib`, `--expert-ram-mib`), so "fewer misses" stays UNVERIFIED, and so does the warning path on CUDA with an offload. Found on the way: the copy-experts callback (`llama-context.cpp:4272`) asserted `id >= 0`, so -1 ids aborted any hybrid CPU/GPU run; it now skips -1.
 

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 // llama-ser.cpp logs through llama_log_internal, which lives in libllama; this test links only ggml
@@ -198,16 +199,22 @@ int main() {
     // the mode follows what the backends of the schedule can do with the ids
     {
         const llama_ser_caps cpu = llama_ser_backend_caps(ggml_backend_get_device(backend));
-        const llama_ser_caps cuda_like = { false, false }; // CUDA, HIP, MUSA: no -1 on plain nodes, no repeated ids
+        const llama_ser_caps cuda_like = { false, true  }; // CUDA, HIP, MUSA: no -1 on plain nodes, repeated ids since upstream #31047
+        const llama_ser_caps no_ids    = { false, false }; // a backend that takes neither (Metal, SYCL, ... as far as is known)
         struct { const char * name; std::vector<llama_ser_caps> caps; bool offload; bool can_unique; llama_ser_ids want; } plan_cases[] = {
             { "cpu",                         { cpu },            false, true,  LLAMA_SER_IDS_SKIP   },
             { "cpu + vulkan-like",           { cpu, cpu },       false, true,  LLAMA_SER_IDS_SKIP   },
             { "cpu, offload",                { cpu },            true,  true,  LLAMA_SER_IDS_DUP    },
-            { "cuda-like",                   { cuda_like },      false, true,  LLAMA_SER_IDS_UNIQUE },
-            { "cuda-like + cpu",             { cuda_like, cpu }, false, true,  LLAMA_SER_IDS_UNIQUE },
-            { "cuda-like, no sorted ids",    { cuda_like },      false, false, LLAMA_SER_IDS_OFF    },
-            { "cuda-like, offload",          { cuda_like },      true,  true,  LLAMA_SER_IDS_OFF    },
-            { "cuda-like + cpu, offload",    { cuda_like, cpu }, true,  true,  LLAMA_SER_IDS_OFF    },
+            { "cuda-like",                   { cuda_like },      false, true,  LLAMA_SER_IDS_DUP    },
+            { "cuda-like + cpu",             { cuda_like, cpu }, false, true,  LLAMA_SER_IDS_DUP    },
+            { "cuda-like, no sorted ids",    { cuda_like },      false, false, LLAMA_SER_IDS_DUP    },
+            { "cuda-like, offload",          { cuda_like },      true,  true,  LLAMA_SER_IDS_DUP    },
+            { "cuda-like + cpu, offload",    { cuda_like, cpu }, true,  true,  LLAMA_SER_IDS_DUP    },
+            { "no-ids",                      { no_ids },         false, true,  LLAMA_SER_IDS_UNIQUE },
+            { "no-ids + cpu",                { no_ids, cpu },    false, true,  LLAMA_SER_IDS_UNIQUE },
+            { "no-ids, no sorted ids",       { no_ids },         false, false, LLAMA_SER_IDS_OFF    },
+            { "no-ids, offload",             { no_ids },         true,  true,  LLAMA_SER_IDS_OFF    },
+            { "no-ids + cpu, offload",       { no_ids, cpu },    true,  true,  LLAMA_SER_IDS_OFF    },
             { "no backend",                  { },                false, true,  LLAMA_SER_IDS_OFF    },
         };
         for (const auto & pc : plan_cases) {
@@ -222,6 +229,19 @@ int main() {
         if (!cpu.skip_ids || !cpu.dup_ids) {
             fprintf(stderr, "  FAIL the CPU backend must take -1 and repeated ids\n");
             n_fail++;
+        }
+        // the CUDA/HIP/MUSA builds advertise repeated ids
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            const char * rn = reg ? ggml_backend_reg_name(reg) : "";
+            if (strcmp(rn, "CUDA") == 0 || strcmp(rn, "ROCm") == 0 || strcmp(rn, "MUSA") == 0) {
+                n_run++;
+                if (!llama_ser_backend_caps(dev).dup_ids) {
+                    fprintf(stderr, "  FAIL %s must take repeated ids\n", ggml_backend_dev_name(dev));
+                    n_fail++;
+                }
+            }
         }
     }
     ggml_backend_free(backend);

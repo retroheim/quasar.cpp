@@ -10,8 +10,8 @@
 // of the top-k routed experts of a token (sorted by router score), keep slot i if i < min_experts or
 // score[i] >= thresh * score[0]; the weight of a dropped slot becomes 0. The id of a dropped slot is:
 //   - SKIP: -1 (MUL_MAT_ID and ADD_ID write zero rows), only if every backend of the schedule honours it
-//   - DUP:  the id of slot 0, so the token lists that expert twice. CPU and Vulkan take duplicates, CUDA/HIP do not
-//           (ggml-cuda/mmid.cu mm_ids_helper keeps one slot per token and expert), so DUP is for those two only
+//   - DUP:  the id of slot 0, so the token lists that expert twice. CPU, Vulkan and CUDA/HIP/MUSA (since the linear MoE
+//           tiles of the MMQ, upstream #31047) take duplicates; preferred over UNIQUE (no extra expert to read)
 //   - UNIQUE: the id at rank k+i of the full descending sort of the router scores, an expert that is not selected for
 //           the token: no id repeats, any backend takes it, the dropped slot still costs a full expert (no speedup) and
 //           the spare expert may not be resident, so it is not used with the MoE cache or expert residency
@@ -42,7 +42,8 @@ struct llama_ser_caps {
 };
 
 // CPU and ACCEL devices run MUL_MAT_ID in ggml-cpu; a device with the "ggml_backend_mul_mat_id_skip_ids" marker (Vulkan)
-// has both; any other backend (CUDA, HIP, MUSA, Metal, SYCL, ...) has neither as far as is known
+// has both, one with "ggml_backend_mul_mat_id_dup_ids" (CUDA, HIP, MUSA) dup_ids only; any other backend (Metal, SYCL,
+// ...) has neither as far as is known
 llama_ser_caps llama_ser_backend_caps(ggml_backend_dev_t dev);
 
 // the mode for a schedule with the given backends; has_offload = MoE cache or expert residency (their slot maps and
