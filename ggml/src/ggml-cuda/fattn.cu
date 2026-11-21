@@ -3159,6 +3159,22 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASE_TURBO(128, TURBO6_0, TURBO6_0)
     FATTN_VEC_CASE_TURBO(256, TURBO6_0, TURBO6_0)
 
+    FATTN_VEC_CASES_ALL_D(PQ2_0M, F16)
+    FATTN_VEC_CASES_ALL_D(PQ2_0M, BF16)
+    FATTN_VEC_CASES_ALL_D(PQ2_0M, Q4_0)
+    FATTN_VEC_CASES_ALL_D(PQ2_0M, Q4_1)
+    FATTN_VEC_CASES_ALL_D(PQ2_0M, Q5_0)
+    FATTN_VEC_CASES_ALL_D(PQ2_0M, Q5_1)
+    FATTN_VEC_CASES_ALL_D(PQ2_0M, Q8_0)
+    FATTN_VEC_CASES_ALL_D(PQ2_0M, PQ2_0M)
+    FATTN_VEC_CASES_ALL_D(F16,  PQ2_0M)
+    FATTN_VEC_CASES_ALL_D(BF16, PQ2_0M)
+    FATTN_VEC_CASES_ALL_D(Q4_0, PQ2_0M)
+    FATTN_VEC_CASES_ALL_D(Q4_1, PQ2_0M)
+    FATTN_VEC_CASES_ALL_D(Q5_0, PQ2_0M)
+    FATTN_VEC_CASES_ALL_D(Q5_1, PQ2_0M)
+    FATTN_VEC_CASES_ALL_D(Q8_0, PQ2_0M)
+
     return nullptr;
 }
 
@@ -3233,6 +3249,8 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_TURBO5_0:
             // turbo6/turbo5 KV types; their blocks hold 128 values, so the head dim must be a
             // multiple of 128 (checked in ggml_cuda_get_best_fattn_kernel)
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PQ2_0M:
             return true;
         default:
             return false;

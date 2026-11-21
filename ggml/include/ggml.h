@@ -293,7 +293,10 @@ extern "C" {
         GGML_TYPE_IQ3_KS  = 156, // 3.1875 bpw, row scale (f16)
         GGML_TYPE_IQ2_KL  = 157, // 2.6875 bpw, row scale (f16)
         GGML_TYPE_IQ1_KT  = 158, // trellis 1-bit, 1.75 bpw, row scale (f32)
-        GGML_TYPE_COUNT   = 159,
+        // Prism min/max (range-scale) Q2_0, group 128, KV-only (PrismML #428). PrismML numbers it 145, which is
+        // ik_llama.cpp IQ2_KS here (a weight type in GGUFs); as a KV-only type its id is never stored in a model file.
+        GGML_TYPE_PQ2_0M  = 159,
+        GGML_TYPE_COUNT   = 160,
     };
 
     // [TAG_GGML_PREC]
