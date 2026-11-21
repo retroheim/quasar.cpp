@@ -318,8 +318,7 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
-# quasar: disabled until ported to the upstream llama_model_saver(model) API (2026-11-20 sync)
-# llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
+llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

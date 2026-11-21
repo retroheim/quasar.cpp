@@ -73,8 +73,8 @@ Build: CPU + CUDA (nvcc 12.4, sm_86) Release, every target, no errors. Not built
 ### ctest (A4000, real driver)
 
 98/103 pass. The 5 failures are the environment: `numpy` missing (test-jinja-py, test-conversion-fp8,
-test-kv-cache-scales), vocab files not downloaded (test-tokenizers-ggml-vocabs). test-kv-mean-center is not built
-(it uses the removed `llama_model_saver(arch, ctx)`).
+test-kv-cache-scales), vocab files not downloaded (test-tokenizers-ggml-vocabs). test-kv-mean-center writes its GGUF
+keys with a test-side `kv_writer` now (upstream removed `llama_model_saver(arch, ctx)`) and passes as on pre-sync main.
 
 Fixed on the way (merge regressions or pre-existing failures the new upstream tests exposed):
 
