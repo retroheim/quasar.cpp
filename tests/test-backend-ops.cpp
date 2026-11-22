@@ -7277,7 +7277,11 @@ struct test_rms_norm_fwht_lookahead : public test_case {
 
         ggml_tensor * nw = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
         // between the norm and the transform: unrelated work and another reader of the normalized row
-        ggml_tensor * other = ggml_add(ctx, ggml_mul_mat(ctx, wa, nw), ggml_scale(ctx, y, 0.5f));
+        // F32 accumulation: this matmul only stands in for the ssm_alpha/ssm_beta reads; a backend free to accumulate it
+        // in f16 (Vulkan's f32 matmul at 8+ tokens) would otherwise fail the 1e-7 tolerance the transform is held to
+        ggml_tensor * mm_other = ggml_mul_mat(ctx, wa, nw);
+        ggml_prec_set_acc(mm_other, GGML_PREC_F32);
+        ggml_tensor * other = ggml_add(ctx, mm_other, ggml_scale(ctx, y, 0.5f));
         ggml_tensor * cur = ggml_mul(ctx, nw, s);
         cur = ggml_reshape_2d(ctx, cur, bw, n_tokens*n/bw);
         ggml_tensor * mm = ggml_mul_mat(ctx, h, cur);

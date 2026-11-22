@@ -320,6 +320,20 @@ to q8_1 and the CPU reference to q8_K. `test_mul_mat::err` now floors that denom
 0.05 * k per output, about half of what a k-term dot product of the uniform [-1, 1] test data squares to; a wrong
 result still scores ~1. 0 failures in 100 runs after, MUL_MAT 4055/4055.
 
+### Vulkan test-backend-ops leftovers (2026-11-22, A4000)
+
+The three Vulkan failure groups left after the sync, none of them tolerance noise:
+- ELEM_CHAIN_FUSION self_mul (ERR 0.158): upstream's UNARY + MUL fusion (#27220) took `MUL(silu(x), silu(x))` and read
+  its second operand from the unary's output, which the fusion never writes. The matcher now rejects a MUL whose two
+  operands are the unary (upstream has the same matcher).
+- GATED_DELTA_NET_REPLAY exact=1 (7/14, 1 ulp): the forward state update and the replay loop wrote the same
+  `g*S + k*delta`, but the compiler contracted it into an FMA differently at the two sites. Both go through a `precise`
+  temporary now; 14/14 over 5 runs, decode GDN speed unchanged (x0.994-1.013).
+- RMS_NORM_HADAMARD_LOOKAHEAD n_tokens 8/33 (~1e-6 > 1e-7): the error came from the test's stand-in f32 matmul (the
+  ssm_alpha/ssm_beta reads), which Vulkan may accumulate in f16, not from the norm + transform. That matmul now asks
+  for F32 accumulation (`ggml_prec_set_acc`); asking for F32 activations instead makes Vulkan decline the whole graph.
+  54/54 on Vulkan and CUDA.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds
