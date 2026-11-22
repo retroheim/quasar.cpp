@@ -751,6 +751,10 @@ static __global__ void iqk_mul_mat_vec_q_id(
     const int t = blockIdx.y / n_ids;
     const int i02 = ids[k + t*ids_stride];
     if (i02 < 0) {
+        // no expert (as on the CPU): its rows are zero; one row per block (ncols_y == 1)
+        if (threadIdx.x == 0 && threadIdx.y == 0 && (int) blockIdx.x < nrows_dst) {
+            dst[k*dst_s1 + t*dst_s2 + blockIdx.x] = 0.0f;
+        }
         return;
     }
     // per-expert pointer table: expert i02 lives at table[i02] (VRAM slot or mapped host memory); NULL = computed

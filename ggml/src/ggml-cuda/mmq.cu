@@ -512,11 +512,6 @@ void ggml_cuda_mul_mat_q(
     // (with a fused scale dst is the MUL, the table of the MUL_MAT_ID comes with the fusion args)
     if (const ggml_tensor * expert_table = fusion ? fusion->x_table : ggml_mul_mat_id_get_expert_table(dst)) {
         fusion_device.expert_table = (const int64_t *) expert_table->data;
-        if (fusion) {
-            // a fused call does not pass ggml_cuda_mul_mat_id, which zeroes the dst of table nodes: negative ids select
-            // no expert and the kernel skips them, so their rows must read as zero here too
-            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
-        }
     }
 
     // linear MoE tiles: one y channel, ntj tiles of J_best columns (ncols_max = ntj*J_best gives the launch ntj column tiles);
@@ -530,6 +525,10 @@ void ggml_cuda_mul_mat_q(
         (int64_t) ntj*J_best, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+
+    // negative ids select no expert (as on the CPU): no tile covers their slots, their rows are zeroed here
+    ggml_cuda_launch_mm_ids_zero_skipped((const int32_t *) ids->data, dst_d, (int) ne12, (int) n_expert_used,
+        (int) (ids->nb[1] / ggml_element_size(ids)), dst->ne[0], s1, s2, stream);
 }
 
 static size_t ggml_cuda_mmq_q8_buffer_size(

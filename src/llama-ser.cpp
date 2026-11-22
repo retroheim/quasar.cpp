@@ -60,7 +60,7 @@ llama_ser_caps llama_ser_backend_caps(ggml_backend_dev_t dev) {
         return { true, true };
     }
     if (reg != nullptr && ggml_backend_reg_get_proc_address(reg, "ggml_backend_mul_mat_id_dup_ids") != nullptr) {
-        return { false, true }; // CUDA/HIP/MUSA since the linear MoE tiles of the MMQ (upstream #31047)
+        return { false, true }; // a backend that takes repeated ids only
     }
     return { false, false };
 }

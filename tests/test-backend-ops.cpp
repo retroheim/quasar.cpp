@@ -1267,6 +1267,11 @@ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) 
     if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0 && strcmp(name, "MUSA") != 0) {
         return false;
     }
+    // quasar: the CUDA backend takes -1 ids when it says so (ggml_backend_mul_mat_id_skip_ids, since 2026-11-21)
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    if (ggml_backend_reg_get_proc_address(reg, "ggml_backend_mul_mat_id_skip_ids") != nullptr) {
+        return false;
+    }
     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
         const ggml_tensor * node = ggml_graph_node(gf, i);
         if (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_ADD_ID) {

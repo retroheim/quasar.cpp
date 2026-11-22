@@ -11190,6 +11190,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_mul_mat_id_dup_ids") == 0) {
         return (void *)ggml_backend_cuda_reg_get_proc_address;
     }
+    // MUL_MAT_ID / ADD_ID: an id of -1 selects no expert, its rows are zero (MUL_MAT_ID) or unchanged (ADD_ID), as on the
+    // CPU, on every path (mat-vec kernels write the zeros, MMQ/MMF zero the rows no tile covers, the sorted fallback
+    // reads a zero row); lets -ser skip dropped experts on CUDA. Marker, never called. (CUDA has no
+    // ggml_backend_alias_pinned_host, so expert residency keeps its pointer tables.)
+    if (strcmp(name, "ggml_backend_mul_mat_id_skip_ids") == 0) {
+        return (void *)ggml_backend_cuda_reg_get_proc_address;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

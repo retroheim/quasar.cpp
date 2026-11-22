@@ -792,6 +792,19 @@ static __global__ void mul_mat_vec_q(
     // dst rows are contiguous; with ids the per-slot row stride is stride_channel_dst, not stride_col_dst
     const uint32_t nrows_dst = ids ? stride_channel_dst : stride_col_dst;
 
+    // a negative id selects no expert (as on the CPU): its rows are zero, through a fused bias, scale or GLU too
+    if (ids && !shared_expert && (int32_t) channel_x < 0) {
+        if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
+                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_dst)) {
+            float * dst_z = dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                dst_z[j*stride_col_dst + threadIdx.x] = 0.0f;
+            }
+        }
+        return;
+    }
+
     constexpr bool use_gate = has_gate;
     bool use_bias = false;
     bool use_gate_bias = false;
@@ -1385,6 +1398,14 @@ static __global__ void mul_mat_vec_q_moe(
     ggml_cuda_pdl_sync();
     const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+
+    // a negative id selects no expert (as on the CPU): its rows are zero, through a fused bias, scale or GLU too
+    if (!shared_expert && (int32_t) channel_x < 0) {
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+            dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
 

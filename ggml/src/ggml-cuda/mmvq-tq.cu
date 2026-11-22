@@ -732,8 +732,12 @@ static __global__ void mul_mat_tq3_1s_moe(
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
     const int channel_y   = expert_slot % nchannels_y;
-    if (USE_TABLE && expert < 0) {
-        return; // negative id: no expert, the dst row stays zero
+    if (expert < 0) {
+        // negative id: no expert (as on the CPU), its row is zero
+        if (threadIdx.x == 0) {
+            dst[sample * stride_sample_dst + (int64_t) expert_slot * stride_channel_dst + row] = 0.0f;
+        }
+        return;
     }
 
     const int lane = threadIdx.x;
@@ -795,8 +799,12 @@ static __global__ void mul_mat_tq4_1s_scalar_moe(
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
     const int channel_y   = expert_slot % nchannels_y;
-    if (USE_TABLE && expert < 0) {
-        return; // negative id: no expert, the dst row stays zero
+    if (expert < 0) {
+        // negative id: no expert (as on the CPU), its row is zero
+        if (threadIdx.x == 0) {
+            dst[sample * stride_sample_dst + (int64_t) expert_slot * stride_channel_dst + row] = 0.0f;
+        }
+        return;
     }
 
     const int lane = threadIdx.x;
@@ -859,8 +867,12 @@ static __global__ void mul_mat_tq4_1s_dp4a_moe(
     const int sample      = blockIdx.z;
     const int expert      = ids[sample * ids_stride + expert_slot];
     const int channel_y   = expert_slot % nchannels_y;
-    if (USE_TABLE && expert < 0) {
-        return; // negative id: no expert, the dst row stays zero
+    if (expert < 0) {
+        // negative id: no expert (as on the CPU), its row is zero
+        if (threadIdx.x == 0) {
+            dst[sample * stride_sample_dst + (int64_t) expert_slot * stride_channel_dst + row] = 0.0f;
+        }
+        return;
     }
 
     const int lane = lane_in_row;

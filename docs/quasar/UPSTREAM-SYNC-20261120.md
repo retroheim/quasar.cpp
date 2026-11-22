@@ -253,6 +253,18 @@ Gates (A4000): Bonsai 2 9B / 27B PQ2_0 / 27B PTQ1_0 KLD 0 against the pre-sync b
 ik_llama.cpp 13b44efd2..3ed960ed3: #2965 (keep `result_norm` alive for qwen35 MTP heads) does not apply: our graph
 marks the MTP hidden state (`t_h_nextn`) as an output already. InferSSD 8fa9ee1..846ceac triaged in INFERSSD-TRIAGE.
 
+### CUDA: -1 expert ids on every path (`feat/cuda-skip-ids`, A4000)
+
+Upstream's convention (#30966, CPU): an id of -1 selects no expert, MUL_MAT_ID writes a zero row, ADD_ID leaves the row.
+CUDA honoured it only for expert-table nodes, and test-backend-ops skipped every -1 case on CUDA. Now every path does:
+the mat-vec kernels (MMVQ, its multi-token variant, MMVF, the iqk and TQ mat-vecs) write the zeros themselves, MMQ and
+MMF zero the rows no tile covers with one small kernel (and start their tile specs and gather maps empty), the sorted
+fallback reads a zero row, ADD_ID copies the row. CUDA advertises `ggml_backend_mul_mat_id_skip_ids`, so the harness runs
+upstream's skip cases: MUL_MAT_ID 1798/1798 (+185), ADD_ID 72/72 (+36), MUL_MAT_ID_FUSION 14/14, MUL_MAT_FUSION 0 numeric
+failures (the 56 new guard-only misses are skip twins of cases that already miss). `-ser` auto picks `skip` on CUDA
+without an offload: KLD 0.012768 at 4,0.2, the same as `dup`; decode speed the same as `dup` (both 0.92x of no SER on
+the 24-layer Qwen3 copy), prefill inconclusive at a load average of 79.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds

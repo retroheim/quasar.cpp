@@ -58,10 +58,9 @@ static __global__ void mul_mat_vec_f(
     // per-expert pointer table (ggml_mul_mat_id_set_expert_table): expert channel_x lives at its own address
     const bool use_expert_table = ids != nullptr && fusion.expert_table != nullptr;
     if (use_expert_table) {
-        if (channel_x < 0) {
-            return; // negative id: no expert, the dst row stays zero (cleared by the host)
+        if (channel_x >= 0) {
+            x = (const T *) ggml_cuda_mmid_expert_x(x, fusion.expert_table, channel_x) + row*stride_row;
         }
-        x = (const T *) ggml_cuda_mmid_expert_x(x, fusion.expert_table, channel_x) + row*stride_row;
     } else {
         x += int64_t(sample_x)*stride_sample_x + channel_x*stride_channel_x + row*stride_row;
     }
@@ -70,6 +69,14 @@ static __global__ void mul_mat_vec_f(
     if constexpr (is_multi_token_id) {
         y   += token_idx*stride_col_y2*2;
         dst += token_idx*stride_col_dst;
+    }
+
+    // a negative id selects no expert (as on the CPU): its row is zero, through a fused bias or GLU too
+    if (ids && channel_x < 0) {
+        if (tid < ncols_dst) {
+            dst[tid*stride_col_dst + row] = 0.0f;
+        }
+        return;
     }
 
     bool use_gate = false;

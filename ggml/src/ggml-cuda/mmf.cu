@@ -85,6 +85,11 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 
         GGML_ASSERT(sis1 > 0);
 
+        // a negative id selects no expert and the helper writes no entry for it: the gather reads row 0 for the
+        // compact rows past the selected ones, the tiles past them stay empty (expert 0, no columns)
+        CUDA_CHECK(cudaMemsetAsync(ids_src_compact_dev.get(), 0, ne_get_rows*sizeof(int32_t), ctx.stream()));
+        CUDA_CHECK(cudaMemsetAsync(tile_spec_dev.get(), 0, max_tiles*sizeof(ggml_cuda_mm_id_tile_spec), ctx.stream()));
+
         ggml_cuda_launch_mm_ids_helper(ids_d, ids_src_compact_dev.get(), ids_dst_compact_dev.get(), tile_spec_dev.get(),
             static_cast<int>(n_experts), static_cast<int>(n_tokens), static_cast<int>(n_expert_used), static_cast<int>(ne11), 16,
             si1, sis1, /*write_inverse =*/ false, ctx.stream());
@@ -130,6 +135,12 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         } break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(src0->type));
+    }
+
+    if (ids) {
+        // negative ids select no expert (as on the CPU): no tile covers their slots, their rows are zeroed here
+        ggml_cuda_launch_mm_ids_zero_skipped(ids_d, dst_d, (int) ne12, (int) ids->ne[0], (int) ids_s1, dst->ne[0], s1, s2,
+            ctx.stream());
     }
 }
 

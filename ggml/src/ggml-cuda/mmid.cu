@@ -302,3 +302,28 @@ void ggml_cuda_launch_mm_ids_helper(
             break;
     }
 }
+
+// one block per (token, slot): nothing to do for a selected expert, zeros for a negative id
+static __global__ void mm_ids_zero_skipped(
+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int n_expert_used, const int si1,
+        const int64_t ne0, const int64_t s_slot, const int64_t s_token) {
+    const int it  = blockIdx.x / n_expert_used;
+    const int iex = blockIdx.x % n_expert_used;
+    if (ids[it*si1 + iex] >= 0) {
+        return;
+    }
+    float * row = dst + it*s_token + iex*s_slot;
+    for (int64_t i = threadIdx.x; i < ne0; i += blockDim.x) {
+        row[i] = 0.0f;
+    }
+}
+
+void ggml_cuda_launch_mm_ids_zero_skipped(
+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int n_tokens, const int n_expert_used,
+        const int si1, const int64_t ne0, const int64_t s_slot, const int64_t s_token, cudaStream_t stream) {
+    const int n_blocks = n_tokens*n_expert_used;
+    if (n_blocks == 0) {
+        return;
+    }
+    mm_ids_zero_skipped<<<n_blocks, 128, 0, stream>>>(ids, dst, n_expert_used, si1, ne0, s_slot, s_token);
+}

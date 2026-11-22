@@ -199,7 +199,7 @@ int main() {
     // the mode follows what the backends of the schedule can do with the ids
     {
         const llama_ser_caps cpu = llama_ser_backend_caps(ggml_backend_get_device(backend));
-        const llama_ser_caps cuda_like = { false, true  }; // CUDA, HIP, MUSA: no -1 on plain nodes, repeated ids since upstream #31047
+        const llama_ser_caps cuda_like = { false, true  }; // a backend that takes repeated ids but not -1
         const llama_ser_caps no_ids    = { false, false }; // a backend that takes neither (Metal, SYCL, ... as far as is known)
         struct { const char * name; std::vector<llama_ser_caps> caps; bool offload; bool can_unique; llama_ser_ids want; } plan_cases[] = {
             { "cpu",                         { cpu },            false, true,  LLAMA_SER_IDS_SKIP   },
@@ -230,15 +230,15 @@ int main() {
             fprintf(stderr, "  FAIL the CPU backend must take -1 and repeated ids\n");
             n_fail++;
         }
-        // the CUDA/HIP/MUSA builds advertise repeated ids
+        // the CUDA/HIP/MUSA builds advertise repeated and -1 ids
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t dev = ggml_backend_dev_get(i);
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
             const char * rn = reg ? ggml_backend_reg_name(reg) : "";
             if (strcmp(rn, "CUDA") == 0 || strcmp(rn, "ROCm") == 0 || strcmp(rn, "MUSA") == 0) {
                 n_run++;
-                if (!llama_ser_backend_caps(dev).dup_ids) {
-                    fprintf(stderr, "  FAIL %s must take repeated ids\n", ggml_backend_dev_name(dev));
+                if (!llama_ser_backend_caps(dev).dup_ids || !llama_ser_backend_caps(dev).skip_ids) {
+                    fprintf(stderr, "  FAIL %s must take repeated and -1 ids\n", ggml_backend_dev_name(dev));
                     n_fail++;
                 }
             }
