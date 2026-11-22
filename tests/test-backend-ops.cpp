@@ -1294,6 +1294,98 @@ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) 
     return false;
 }
 
+// ops that ggml_compute_backward handles; any other op on a path from a param aborts ggml_build_backward_expand
+static bool grad_backward_implemented(const ggml_tensor * t) {
+    switch (t->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_DUP:
+        case GGML_OP_ADD:
+        case GGML_OP_ACC:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_LOG:
+        case GGML_OP_SIN:
+        case GGML_OP_COS:
+        case GGML_OP_SUM:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:
+        case GGML_OP_REPEAT:
+        case GGML_OP_REPEAT_BACK:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_SCALE:
+        case GGML_OP_SET:
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_TRI:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_ROPE:
+        case GGML_OP_IM2COL:
+        case GGML_OP_POOL_2D:
+        case GGML_OP_WIN_PART:
+        case GGML_OP_WIN_UNPART:
+        case GGML_OP_CROSS_ENTROPY_LOSS:
+            return true;
+        case GGML_OP_UNARY:
+            switch (ggml_get_unary_op(t)) {
+                case GGML_UNARY_OP_ABS:
+                case GGML_UNARY_OP_SGN:
+                case GGML_UNARY_OP_NEG:
+                case GGML_UNARY_OP_STEP:
+                case GGML_UNARY_OP_RELU:
+                case GGML_UNARY_OP_SILU:
+                case GGML_UNARY_OP_SIGMOID:
+                case GGML_UNARY_OP_EXP:
+                case GGML_UNARY_OP_EXPM1:
+                case GGML_UNARY_OP_SOFTPLUS:
+                    return true;
+                default:
+                    return false;
+            }
+        case GGML_OP_GLU:
+            return ggml_get_glu_op(t) == GGML_GLU_OP_SWIGLU && t->src[1] != nullptr;
+        default:
+            return false;
+    }
+}
+
+// first node on a path from a param that ggml_build_backward_expand would abort on, or nullptr
+static const ggml_tensor * grad_find_unsupported_node(ggml_cgraph * gf) {
+    std::set<const ggml_tensor *> depends_on_param;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * node = ggml_graph_node(gf, i);
+        bool needs_grad    = false;
+        bool src_type_ok   = true;
+        for (int j = 0; j < GGML_MAX_SRC && node->src[j] != nullptr; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if ((src->flags & GGML_TENSOR_FLAG_PARAM) || depends_on_param.count(src)) {
+                needs_grad = true;
+                src_type_ok = src_type_ok && (src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
+            }
+        }
+        if (!needs_grad) {
+            continue;
+        }
+        depends_on_param.insert(node);
+        // in-place ops are not differentiable (same rule as the assert in ggml_build_backward_expand)
+        const bool inplace = node->view_src && node->op != GGML_OP_CPY && node->op != GGML_OP_SET_ROWS &&
+            node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE && node->op != GGML_OP_PERMUTE &&
+            node->op != GGML_OP_TRANSPOSE;
+        if (inplace || !src_type_ok || !grad_backward_implemented(node)) {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -2040,6 +2132,13 @@ struct test_case {
         ggml_set_loss(out);
 
         ggml_build_forward_expand(gf, out);
+        if (const ggml_tensor * node = grad_find_unsupported_node(gf)) {
+            const std::string reason = std::string("no backward pass for ") + ggml_op_desc(node) +
+                                       (node->view_src ? " (in-place)" : "");
+            output_printer->print_operation(test_operation_info(op_desc(out), vars(), ggml_backend_name(backend),
+                                                                test_status_t::NOT_SUPPORTED, reason));
+            return true;
+        }
         ggml_graph_cpy(gf, gb);
         ggml_build_backward_expand(ctx.get(), gb, nullptr);
         if (expect.size() != 1 || expect[0] != 0.0f) {
@@ -2332,8 +2431,9 @@ struct test_unary : public test_case {
             max =  10.f;
         }
 
-        // saturated sigmoid inputs give zero analytic and numeric gradients, which the grad check cannot compare
-        if (mode == MODE_GRAD && op == GGML_UNARY_OP_SIGMOID) {
+        // saturated sigmoid inputs give zero analytic and numeric gradients, which the grad check cannot compare;
+        // expm1 overflows f32 above ~88, which makes the summed loss and its gradient inf
+        if (mode == MODE_GRAD && (op == GGML_UNARY_OP_SIGMOID || op == GGML_UNARY_OP_EXPM1)) {
             min = -2.f;
             max =  2.f;
         }
@@ -2344,17 +2444,21 @@ struct test_unary : public test_case {
         }
     }
 
+    bool grad_smooth() const {
+        return op == GGML_UNARY_OP_SIGMOID || op == GGML_UNARY_OP_EXPM1;
+    }
+
     float grad_eps() override {
-        return op == GGML_UNARY_OP_SIGMOID ? 0.25f : 15.0f;
+        return grad_smooth() ? 0.25f : 15.0f;
     }
 
     bool grad_precise() override {
-        return op == GGML_UNARY_OP_SIGMOID;
+        return grad_smooth();
     }
 
-    // f32 rounding of a large summed loss exceeds the tolerance, so only the small sigmoid case is grad checked
+    // f32 rounding of a large summed loss exceeds the tolerance, so only the small sigmoid/expm1 case is grad checked
     int64_t grad_nmax() override {
-        return op == GGML_UNARY_OP_SIGMOID ? 64 : test_case::grad_nmax();
+        return grad_smooth() ? 64 : test_case::grad_nmax();
     }
 
     std::vector<float> grad_expect() override {
@@ -3037,6 +3141,10 @@ struct test_turbo_wht : public test_case {
 
     double max_nmse_err() override {
         return 1e-5; // f32 SIMD reduction order varies across GPU backends
+    }
+
+    double max_maa_err() override {
+        return 1e-3; // matmul with a Hadamard matrix: f32 rounding of the summed loss, same bound as test_mul_mat
     }
 
     test_turbo_wht(int64_t head_dim = 128, int64_t n_heads = 4, int64_t group = 128, int mode = 0)
@@ -13224,6 +13332,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 16, 4, 1, 1 }));
+    test_cases.emplace_back(new test_unary(GGML_UNARY_OP_EXPM1,   GGML_TYPE_F32, { 16, 4, 1, 1 }));
 
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
