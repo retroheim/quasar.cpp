@@ -2477,19 +2477,22 @@ void dequantize_row_iq6_k(const block_iq6_k * x, float * y, int64_t k) {
             float dl2 = d * sl[4*ib64 + 1];
             float dl3 = d * sl[4*ib64 + 2];
             float dl4 = d * sl[4*ib64 + 3];
-            float m1 = extra & 1 ? S_IQ6K : 0;
-            float m2 = extra & 2 ? S_IQ6K : 0;
-            float m3 = extra & 4 ? S_IQ6K : 0;
-            float m4 = extra & 8 ? S_IQ6K : 0;
+            // quasar: decode through iq6nl_values, the codebook the quantizer searches and the AVX2 and GPU kernels
+            // use. The cubic it was fitted from (A_IQ6K..D_IQ6K) is off by up to half a step, so CPU GET_ROWS,
+            // requantizing and the scalar vec_dot (which dequantizes through here) disagreed with the AVX2 / GPU values.
+            const int m1 = extra & 1 ? 1 : 0;
+            const int m2 = extra & 2 ? 1 : 0;
+            const int m3 = extra & 4 ? 1 : 0;
+            const int m4 = extra & 8 ? 1 : 0;
             for (int j = 0; j < 16; ++j) {
-                float q1 = ((qs[j+ 0] & 0xf) | (((qh[j+ 0] >> shift) & 0x03) << 4));
-                float q2 = ((qs[j+16] & 0xf) | (((qh[j+16] >> shift) & 0x03) << 4));
-                float q3 = ((qs[j+ 0] >>  4) | (((qh[j+ 0] >> shift) & 0x0c) << 2));
-                float q4 = ((qs[j+16] >>  4) | (((qh[j+16] >> shift) & 0x0c) << 2));
-                y[j+ 0] = dl1 * (A_IQ6K + q1*(B_IQ6K + q1*(-C_IQ6K + q1*D_IQ6K)) + m1);
-                y[j+16] = dl2 * (A_IQ6K + q2*(B_IQ6K + q2*(-C_IQ6K + q2*D_IQ6K)) + m2);
-                y[j+32] = dl3 * (A_IQ6K + q3*(B_IQ6K + q3*(-C_IQ6K + q3*D_IQ6K)) + m3);
-                y[j+48] = dl4 * (A_IQ6K + q4*(B_IQ6K + q4*(-C_IQ6K + q4*D_IQ6K)) + m4);
+                const int q1 = ((qs[j+ 0] & 0xf) | (((qh[j+ 0] >> shift) & 0x03) << 4));
+                const int q2 = ((qs[j+16] & 0xf) | (((qh[j+16] >> shift) & 0x03) << 4));
+                const int q3 = ((qs[j+ 0] >>  4) | (((qh[j+ 0] >> shift) & 0x0c) << 2));
+                const int q4 = ((qs[j+16] >>  4) | (((qh[j+16] >> shift) & 0x0c) << 2));
+                y[j+ 0] = dl1 * (iq6nl_values[q1] + m1);
+                y[j+16] = dl2 * (iq6nl_values[q2] + m2);
+                y[j+32] = dl3 * (iq6nl_values[q3] + m3);
+                y[j+48] = dl4 * (iq6nl_values[q4] + m4);
             }
             y  += 64;
             qs += 32;

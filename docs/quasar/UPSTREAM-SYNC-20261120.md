@@ -285,6 +285,14 @@ Result: `MUL_MAT_FUSION` 2148/2148, `MUL_MAT_FUSION_W4A8` 6/6, `MUL_MAT_RESIDUAL
 through 32781 cases (stopped by memory pressure from other jobs on the box) with only the known GET_ROWS iq6_k (8)
 and SET_ROWS bf16 -> pq2_0m tie (1) failures. No kernel changed; the counters are plain host-side increments.
 
+### GET_ROWS iq6_k (2026-11-22)
+
+The 8 GET_ROWS iq6_k failures listed as tolerance were a real CPU/GPU disagreement: the CPU `dequantize_row_iq6_k`
+(from ik_llama.cpp, unchanged there) evaluated the cubic the iq6_k codebook was fitted from, while the quantizer, the
+AVX2 dot product and every CUDA kernel use the rounded codebook `iq6nl_values` (off by up to half a step). The CPU
+dequantizer now reads the codebook. Besides GET_ROWS this changes requantizing from iq6_k and the scalar (non-AVX2)
+CPU vec_dot, which dequantizes through it. GET_ROWS 392/392, every iq6_k case 50/50, test-quantize-fns passes.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds
