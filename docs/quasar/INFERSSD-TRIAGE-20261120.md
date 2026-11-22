@@ -44,6 +44,16 @@ macOS/Metal-only items (#208, #218), Windows laptop SSD (#155), Gemma PLE margin
   queued for T1, prompt 40 -> 50 and 18 -> 31 tok/s, decode inconclusive (the box was at a load average of 30-70 and
   one cold run decoded at 2.2 tok/s); its T0 hit rate does not change, because the seeded heat decays before the T1
   loads land. #300 (seeds that survive a prompt's passes) is how our heat already behaves within one process.
+- **Fused up/gate through the expert tables** (idea of #154, `feat/mmq-fused-table`): decode (MMVQ/MMVF) already read
+  the up and gate weights through their pointer tables in one fused call; the fused gate/up/GLU MMQ kernel (upstream
+  #31188), which batches of 9-31 tokens take through the tables (parallel sequences, speculative verification), now
+  reads the gate weights through their own table too instead of refusing table nodes. Qwen3-30B-A3B IQ4_XS resident,
+  16 parallel sequences: decode 49.3 vs 45.3 tok/s (median of 3), perplexity with 16-token ubatches 19.8 vs 22.4 s per
+  pass, KLD identical (0.001858). On the way: test-backend-ops treated every -1 id as unsupported on CUDA, so the
+  skipped-id table cases never ran there; run, they crashed (sorted fallback) or wrote wrong rows (MMQ: the linear
+  tiles past the selected rows read uninitialized memory, the quantize scatter wrote slots of -1 ids). Fixed: tile
+  specs and the inverse map start empty, the scatter skips -1, the sorted fallback sends -1 slots to a zero row. No
+  production path sent -1 to CUDA table nodes (missing experts point at a zero matrix), so this was latent.
 - Prefetch cost gate (#201) and prefill lookahead (#183): not ported yet. #201's rule (read a predicted expert while
   p(use) beats the share of its read left at the end of the measured idle window) needs per-rank use statistics,
   measured read times and idle windows in `llama-expert-residency`; our router lookahead already reads ahead in prefill

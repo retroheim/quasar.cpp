@@ -286,9 +286,10 @@ void ggml_cuda_mul_mat_q(
         if (gate_weight) {
             GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
             GGML_ASSERT(gate_weight->type == src0->type && ggml_are_same_shape(gate_weight, src0) && ggml_are_same_stride(gate_weight, src0));
-            // the fused gate weight has no expert table (mul_mat_q_fusion_matches rejects table MUL_MAT_IDs)
-            GGML_ASSERT(!fusion->x_table && !fusion->gate_table);
+            // expert tables (expert residency): both weights have one, or neither
+            GGML_ASSERT(!fusion->x_table == !fusion->gate_table);
             fusion_device.gate       = gate_weight->data;
+            fusion_device.gate_table = fusion->gate_table ? (const int64_t *) fusion->gate_table->data : nullptr;
             fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
             fusion_device.glu_op     = fusion->glu_op;
             fusion_device.glu_limit  = fusion->glu_limit;
@@ -450,6 +451,12 @@ void ggml_cuda_mul_mat_q(
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
+    // a negative id selects no expert, the helper writes no entry for it: the scatter skips the slots left at -1, the
+    // gather reads row 0 for the compact rows past the selected ones, and the linear tiles past the selected rows stay
+    // empty (expert 0, no columns) instead of reading uninitialized pool memory
+    CUDA_CHECK(cudaMemsetAsync(ids_src1.get(), dedup_bcast ? 0xff : 0x00, ne_get_rows*sizeof(int32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+
     {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
         const int si1  = ids->nb[1] / ggml_element_size(ids);
@@ -505,6 +512,11 @@ void ggml_cuda_mul_mat_q(
     // (with a fused scale dst is the MUL, the table of the MUL_MAT_ID comes with the fusion args)
     if (const ggml_tensor * expert_table = fusion ? fusion->x_table : ggml_mul_mat_id_get_expert_table(dst)) {
         fusion_device.expert_table = (const int64_t *) expert_table->data;
+        if (fusion) {
+            // a fused call does not pass ggml_cuda_mul_mat_id, which zeroes the dst of table nodes: negative ids select
+            // no expert and the kernel skips them, so their rows must read as zero here too
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+        }
     }
 
     // linear MoE tiles: one y channel, ntj tiles of J_best columns (ncols_max = ntj*J_best gives the launch ntj column tiles);

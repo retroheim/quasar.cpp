@@ -3610,9 +3610,9 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     }
 
     // quasar: with expert residency the experts are read through per-expert pointer tables
-    // (ggml_mul_mat_id_set_expert_table). The fused MMQ kernel (upstream #31188) applies the table to the up weights only
-    // and reads the gate weights from the tensor itself, so these MUL_MAT_IDs stay unfused, as before the sync.
-    if (ggml_mul_mat_id_get_expert_table(up) != nullptr || ggml_mul_mat_id_get_expert_table(gate) != nullptr) {
+    // (ggml_mul_mat_id_set_expert_table); the fused MMQ kernel reads the up and the gate weights through their tables
+    // (the idea of InferSSD #154: one quantized input, up and gate in one call), so both need one or neither
+    if ((ggml_mul_mat_id_get_expert_table(up) != nullptr) != (ggml_mul_mat_id_get_expert_table(gate) != nullptr)) {
         return false;
     }
 
@@ -4238,7 +4238,9 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     std::vector<int32_t> tokens_per_expert(ne02, 0);
 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
-    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
+    // one zero row after the sorted rows: the slots of negative ids (no expert) read it back
+    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2*n_expert_used + 1)*ne0*ts_dst_sorted);
+    CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne2*n_expert_used*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
 
     // per-expert pointer table: read it to the host together with the routing (both synchronize below)
     std::vector<int64_t> expert_table_host;
@@ -4277,7 +4279,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
                 for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                     const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                    assert(expert_to_use >= 0 && expert_to_use < ne02);
+                    assert(expert_to_use < ne02); // negative: no expert, see below
                     if (expert_to_use == i02) {
                         ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                         ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -4289,7 +4291,18 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
 
-        GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+        // negative ids select no expert: their slots read the zero row after the sorted rows, and the sorted rows past
+        // the selected ones gather row 0, which no GEMM reads
+        for (int64_t i12 = 0; i12 < ne12; ++i12) {
+            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+                if (expert_to_use < 0 || expert_to_use >= ne02) {
+                    ids_from_sorted_host[i12*n_expert_used + iex] = ne_get_rows;
+                }
+            }
+        }
+        GGML_ASSERT(ids_to_sorted_host.size() <= size_t(ne_get_rows));
+        ids_to_sorted_host.resize(ne_get_rows, 0);
 
         ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 

@@ -1272,6 +1272,11 @@ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) 
         if (node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_ADD_ID) {
             continue;
         }
+        // quasar: a MUL_MAT_ID with an expert table (expert residency) takes -1 on CUDA: the kernels skip it and the
+        // rows read as zero (ggml_cuda_mul_mat_id, and the fused gate/up MMQ call)
+        if (node->op == GGML_OP_MUL_MAT_ID && ggml_mul_mat_id_get_expert_table(node) != nullptr) {
+            continue;
+        }
         const ggml_tensor * ids = node->src[2];
         std::vector<int32_t> row(ids->ne[0]);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
@@ -15354,7 +15359,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     // fused gate/up/GLU over two tables (CUDA fuses at small batch), with and without skipped (-1) ids;
-    // n = 64 and 512 reach the MMQ gate/up fusion (upstream #31188), which must not take tables (it read the gate from the tensor)
+    // n = 64 and 512 can reach the MMQ gate/up fusion (upstream #31188), which reads both weights through their tables
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
                          GGML_TYPE_PQ2_0, GGML_TYPE_MXFP4}) {
         for (int n : {1, 2, 8, 64, 512}) {
@@ -15364,9 +15369,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     // Qwen3-30B-A3B expert shapes (128 experts, 8 used, ffn 768, embd 2048) at a prompt batch: big enough that the
-    // fused MMQ gate/up path is the efficient choice, so a table that the fused kernel ignores shows up here
+    // fused MMQ gate/up path is the efficient choice; it reads both weights through their tables (InferSSD #154 idea).
+    // 16 tokens is the batch expert residency serves with tables (speculative verification, parallel sequences); with
+    // skipped ids the fused call has to zero the rows of the -1 slots itself
     for (ggml_type ta : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_id_table_glu(ta, 128, 8, 768, 512, 2048, false));
+    }
+    for (ggml_type ta : {GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (int n : {16, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id_table_glu(ta, 128, 8, 768, n, 2048, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_table_glu(ta, 128, 8, 768, 16, 2048, false));
     }
 
     for (ggml_type type_a : all_types) {

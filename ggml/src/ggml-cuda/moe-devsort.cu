@@ -42,8 +42,12 @@ static __global__ void k_moe_scatter(const char * __restrict__ ids, int n_slots,
     const int iex = slot % n_used;
     const int e = *(const int32_t *)(ids + (size_t)i12 * nb1 + (size_t)iex * nb0);
     // Same OOB guard as the histogram: offsets[e]/fill[e] and the derived write would be
-    // out of bounds for a malformed expert index. Well-formed ids never trip this.
-    if (e < 0 || e >= n_experts) return;
+    // out of bounds for a malformed expert index. A negative id selects no expert: its slot
+    // reads the zero row after the sorted rows (index n_slots), see ggml_cuda_mul_mat_id.
+    if (e < 0 || e >= n_experts) {
+        from_sorted[slot] = n_slots;
+        return;
+    }
     const int pos = offsets[e] + atomicAdd(&fill[e], 1);
     to_sorted[pos]    = i12 * ne11 + (iex % ne11);  // matches host: i12*ne11 + iex%ne11
     from_sorted[slot] = pos;
@@ -63,6 +67,8 @@ void ggml_cuda_moe_build_sorted_ids(
 
     k_moe_zero_i32<<<g_experts, TPB, 0, stream>>>(tokens_per_expert_dev, ne02);
     k_moe_zero_i32<<<g_experts, TPB, 0, stream>>>(scratch_fill, ne02);
+    // the sorted rows past the selected ones (negative ids) gather row 0, which no GEMM reads
+    k_moe_zero_i32<<<g_slots, TPB, 0, stream>>>(ids_to_sorted, n_slots);
 
     k_moe_hist<<<g_slots, TPB, 0, stream>>>(
         (const char *)ids, n_slots, n_expert_used, ne02, ids_nb0, ids_nb1, tokens_per_expert_dev);

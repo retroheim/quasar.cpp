@@ -1491,7 +1491,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
-        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int64_t * __restrict__ expert_table, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int64_t * __restrict__ expert_table, const int64_t * __restrict__ gate_table,
+        float * __restrict__ dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
@@ -1621,9 +1622,9 @@ static __global__ void mul_mat_q(
 
         const char * x_e    = ggml_cuda_mmq_x_in_bytes(type) ? x_e0 + offset_x64 : x_e0;
 
-        // the fused gate weight has the same shape and strides as x (dense MUL_MAT only, no expert table)
-
-        const char * x_gate_e = ggml_cuda_mmq_x_in_bytes(type) && x_gate ? x_gate + offset_x64 : x_gate;
+        // the fused gate weight has the same shape and strides as x; with expert tables it has its own table
+        const char * x_gate_e0 = gate_table && x_gate ? (const char *) gate_table[zt] : x_gate;
+        const char * x_gate_e  = ggml_cuda_mmq_x_in_bytes(type) && x_gate_e0 ? x_gate_e0 + offset_x64 : x_gate_e0;
 
         const int    offset_x = ggml_cuda_mmq_x_in_bytes(type) ? 0 : int(offset_x64);
 
@@ -1733,9 +1734,9 @@ static __global__ void mul_mat_q(
 
         const char * x_e    = ggml_cuda_mmq_x_in_bytes(type) ? x_e0 + offset_x64 : x_e0;
 
-        // the fused gate weight has the same shape and strides as x (dense MUL_MAT only, no expert table)
-
-        const char * x_gate_e = ggml_cuda_mmq_x_in_bytes(type) && x_gate ? x_gate + offset_x64 : x_gate;
+        // the fused gate weight has the same shape and strides as x; with expert tables it has its own table
+        const char * x_gate_e0 = gate_table && x_gate ? (const char *) gate_table[zt] : x_gate;
+        const char * x_gate_e  = ggml_cuda_mmq_x_in_bytes(type) && x_gate_e0 ? x_gate_e0 + offset_x64 : x_gate_e0;
 
         const int    offset_x = ggml_cuda_mmq_x_in_bytes(type) ? 0 : int(offset_x64);
 
@@ -1831,9 +1832,9 @@ static __global__ void mul_mat_q(
 
     const char * x_e    = ggml_cuda_mmq_x_in_bytes(type) ? x_e0 + offset_x64 : x_e0;
 
-    // the fused gate weight has the same shape and strides as x (dense MUL_MAT only, no expert table)
-
-    const char * x_gate_e = ggml_cuda_mmq_x_in_bytes(type) && x_gate ? x_gate + offset_x64 : x_gate;
+    // the fused gate weight has the same shape and strides as x; with expert tables it has its own table
+    const char * x_gate_e0 = gate_table && x_gate ? (const char *) gate_table[zt] : x_gate;
+    const char * x_gate_e  = ggml_cuda_mmq_x_in_bytes(type) && x_gate_e0 ? x_gate_e0 + offset_x64 : x_gate_e0;
 
     const int    offset_x = ggml_cuda_mmq_x_in_bytes(type) ? 0 : int(offset_x64);
 
@@ -2129,7 +2130,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     if (has_fusion || !config.stream_k) {
         GGML_ASSERT((rows_innermost ? ntx : nty) <= 65535); // gridDim.y limit
         mul_mat_q<type, J, fallback, prec_src1, has_fusion, requant><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.fusion.expert_table, args.dst, nullptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
+            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.fusion.expert_table, args.fusion.gate_table, args.dst, nullptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
              (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -2159,7 +2160,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         GGML_ASSERT((rows_innermost ? ntx : nty) <= 65535); // gridDim.y limit
         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, requant, true>), nbytes_shared);
         mul_mat_q<type, J, fallback, prec_src1, has_fusion, requant, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.fusion.expert_table, args.dst, nullptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
+            (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.fusion.expert_table, args.fusion.gate_table, args.dst, nullptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
              (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -2192,7 +2193,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const dim3 block_dims_fixup(block_dims.x, nwarps_fixup, block_dims.z);
 
     mul_mat_q<type, J, fallback, prec_src1, has_fusion, requant><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-        (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.fusion.expert_table, args.dst, tmp_fixup.ptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
+        (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.fusion.expert_table, args.fusion.gate_table, args.dst, tmp_fixup.ptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
          (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
