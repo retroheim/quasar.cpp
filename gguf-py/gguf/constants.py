@@ -7450,6 +7450,7 @@ class GGMLQuantizationType(IntEnum):
     Q8_CR   = 48
     Q5_CR   = 49
     Q6_CR   = 50
+    TQ3_4S  = 53
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7516,6 +7517,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q8_CR         = 152  # except 1d tensors, ConvRot-rotated Q8_0
     MOSTLY_Q5_CR         = 153  # except 1d tensors, ConvRot-rotated Q5_0
     MOSTLY_Q6_CR         = 154  # except 1d tensors, ConvRot-rotated Q6_K
+    MOSTLY_TQ3_4S        = 172  # except 1d tensors (TheTom: 47; ik_llama.cpp uses 135-171)
     # ik_llama.cpp types (ik_llama.cpp values except IQ5_K/IQ6_K/IQ5_KS/IQ3_KS, which collide above)
     MOSTLY_Q6_0          = 135  # except 1d tensors
     MOSTLY_IQ2_K         = 138  # except 1d tensors
@@ -7730,6 +7732,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
     GGMLQuantizationType.TQ3_1S:  (32, 2 + 2 + 12),
     GGMLQuantizationType.TQ4_1S:  (32, 2 + 2 + 16),
+    GGMLQuantizationType.TQ3_4S:  (128, 2 + 6 + 48),
     # same layout as Q8_0, but the rows are rotated in groups of 256 (ConvRot)
     GGMLQuantizationType.Q8_CR:   (256, 8 * (2 + 32)),
     # same layout as Q5_0, but the rows are rotated in groups of 256 (ConvRot)

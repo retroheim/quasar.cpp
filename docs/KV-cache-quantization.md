@@ -7,7 +7,7 @@ quantization:
 
 | Type               | Enum                       | Size            | Compression vs f16 |
 |--------------------|----------------------------|-----------------|--------------------|
-| `turbo2`           | `GGML_TYPE_TURBO2_0` (43)  | 2.125 bits/value | 7.5x              |
+| `turbo2`           | `GGML_TYPE_TURBO2_0` (132) | 2.125 bits/value | 7.5x              |
 | `turbo3`           | `GGML_TYPE_TURBO3_0` (44)  | 3.125 bits/value | 5.1x              |
 | `turbo4`           | `GGML_TYPE_TURBO4_0` (47)  | 4.125 bits/value | 3.9x              |
 | `turbo5`           | `GGML_TYPE_TURBO5_0` (51)  | 5.125 bits/value | 3.1x              |
@@ -109,9 +109,10 @@ disagree, the code wins and both need fixing in the same PR.
 | `TURBO_AUTO_ASYMMETRIC`         | `1`     | Auto-select asymmetric K/V types for large-GQA models (`0` disables) |
 | `TURBO_SPARSE_V`                | `1`     | Metal: sparse-V dequant skip for `turbo3` V (`0` disables)     |
 | `GGML_TQ_NATIVE`                | unset   | CUDA: `1` keeps `TQ4_1S` weights native and uses the fused TQ kernels instead of converting them to `q8_0` at load; decode about 30% faster and weight VRAM about 1.7x smaller, prefill about 2x slower |
-| `GGML_TQ_MMQ`                   | unset   | CUDA: `1` opts into the native int8 MMQ path for TQ3_1S/TQ4_1S prefill instead of the dequant-to-f16 + cuBLAS fallback. AMD only: the TQ MMQ config exists for RDNA4 (TQ3_1S) and for CDNA/RDNA2/RDNA3/RDNA4 (TQ4_1S). Off by default. TQ4_1S also needs `GGML_TQ_NATIVE=1`, because otherwise the weights are converted to q8_0 at load and this path is not reached; TQ3_1S is never converted, so it needs only this knob |
+| `GGML_TQ_MMQ`                   | unset   | CUDA: native int8 MMQ prefill for TQ3_1S/TQ4_1S instead of the dequant-to-f16 + cuBLAS fallback. AMD only: the TQ MMQ config exists for CDNA/RDNA2/RDNA3/RDNA4, for both types. Unset: on for TQ3_1S, off for TQ4_1S. `0` turns it off for both, `1` turns it on for both. TQ4_1S also needs `GGML_TQ_NATIVE=1`, because otherwise the weights are converted to q8_0 at load and this path is not reached; TQ3_1S is never converted, so it needs only this knob |
 | `GGML_CUDA_FUSE_CHAIN`          | unset   | CUDA: `0` disables elementwise chain fusion, so ADD/MUL/DIV/SCALE/CLAMP/SQR and the SILU/SIGMOID/SOFTPLUS/GELU/RELU/NEG unaries run as separate kernels |
 | `GGML_CUDA_Q8CACHE`             | unset   | CUDA: `0` disables the per-graph shared `q8_1` activation cache in `mmvq`, so a repeated activation is quantized again per use |
+| `GGML_TQ_DP4A`                  | unset   | CUDA: TQ decode kernel override for measurements: unset = per architecture (dp4a on NVIDIA, CDNA, RDNA2, RDNA3.0), `1`/`0` force dp4a/scalar. TQ3_1S ignores it on non-HIP builds |
 | `LLAMA_ATTN_ROT_K_OVERRIDE` / `LLAMA_ATTN_ROT_V_OVERRIDE` | off | Enable upstream #21038 attention rotation for K / V; needs a quantized type and a head dim that is a multiple of 64 |
 | `LLAMA_ATTN_ROT_K_NROT`         | `64`    | Rotation tile size for the optional upstream K path (`0` = upstream's largest power-of-two divisor of the head dim) |
 | `LLAMA_ATTN_ROT_DISABLE`        | `0`     | Hard lock-out: force rotation off on both sides (`1` disables) |

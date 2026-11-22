@@ -30,14 +30,16 @@
 #define GGML_TYPE_NVFP4   40u
 #define GGML_TYPE_Q1_0    41u
 #define GGML_TYPE_Q2_0    42u
-// TurboQuant (TheTom); TURBO2_0 moved off 43 (reserved for upstream F8_E4M3)
+// TurboQuant (TheTom); TURBO2_0 is 43 there (upstream F8_E4M3) and 53 is TheTom TQ3_4S, so it sits at 132 here.
+// ggml-vulkan.cpp static_asserts these against ggml.h.
 #define GGML_TYPE_TURBO3_0 44u
 #define GGML_TYPE_TQ3_1S   45u
 #define GGML_TYPE_TQ4_1S   46u
 #define GGML_TYPE_TURBO4_0 47u
 #define GGML_TYPE_TURBO5_0 51u
 #define GGML_TYPE_TURBO6_0 52u
-#define GGML_TYPE_TURBO2_0 53u
+#define GGML_TYPE_TQ3_4S   53u
+#define GGML_TYPE_TURBO2_0 132u
 // Prism min/max KV type (PrismML #428). PrismML uses 145, which is ik_llama.cpp IQ2_KS in this tree; KV-only, so the id never reaches a GGUF
 #define GGML_TYPE_PQ2_0M  159u
 

@@ -269,7 +269,10 @@ extern "C" {
         GGML_TYPE_Q6_CR   = 50, // Q6_K blocks of a ConvRot-rotated tensor
         GGML_TYPE_TURBO5_0 = 51, // TurboQuant 5-bit KV cache: WHT + 5-bit PolarQuant (runtime-only KV type)
         GGML_TYPE_TURBO6_0 = 52, // TurboQuant 6-bit KV cache: WHT + 6-bit PolarQuant (runtime-only KV type)
-        GGML_TYPE_TURBO2_0 = 53, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant (runtime-only KV type; moved off 43)
+        GGML_TYPE_TQ3_4S  = 53, // TQ3_1S indices, 6-bit half-block scales under one fp16 scale, block_size=128
+        // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant (runtime-only KV type). TheTom numbers it 43, which is
+        // upstream F8_E4M3; 53 is TheTom TQ3_4S (a weight type in GGUFs). 132 is free in every parent.
+        GGML_TYPE_TURBO2_0 = 132,
         // ik_llama.cpp types, at ik_llama.cpp's ids so its GGUFs load unchanged
         // (types with a row scale store row_meta_size bytes in front of each row, see ggml_row_meta_size)
         GGML_TYPE_Q6_0    = 133, // 6.5 bpw, 32-block legacy-style
