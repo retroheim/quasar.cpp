@@ -445,6 +445,15 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: host experts are in pinned host buffers, uploads are direct\n", __func__);
             return;
         }
+        if (!host_experts.empty() && host_experts[0]->buffer != nullptr && !devs.empty()) {
+            const ggml_backend_buffer_type_t dev_host = ggml_backend_dev_host_buffer_type(devs[0]);
+            // with -cmoe / -ot exps=CPU the experts stay in pageable CPU memory even when the model loads into pinned
+            // buffers: the GPU cannot compute MUL_MAT_ID from a host buffer, and moving them there anyway stops the
+            // large-batch offload (Qwen3-30B-A3B -ncmoe 99 pp512 225 -> 89 tok/s on an A4000); the staging below is the fast path
+            LLAMA_LOG_INFO("%s: host experts in %s, not in the device's pinned host buffers (%s)\n", __func__,
+                    ggml_backend_buft_name(ggml_backend_buffer_get_type(host_experts[0]->buffer)),
+                    dev_host ? ggml_backend_buft_name(dev_host) : "none");
+        }
         host_pin.pin(host_experts, devs);
 
         // without pinned host experts, stage the uploads of a layer in pinned memory (LLAMA_MOE_CACHE_STAGE_MIB, 0 = off)
