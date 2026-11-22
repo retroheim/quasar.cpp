@@ -334,11 +334,18 @@ The three Vulkan failure groups left after the sync, none of them tolerance nois
   operands are the unary (upstream has the same matcher).
 - GATED_DELTA_NET_REPLAY exact=1 (7/14, 1 ulp): the forward state update and the replay loop wrote the same
   `g*S + k*delta`, but the compiler contracted it into an FMA differently at the two sites. Both go through a `precise`
-  temporary now; 14/14 over 5 runs, decode GDN speed unchanged (x0.994-1.013).
+  temporary now; 14/14 over 5 runs, decode GDN speed unchanged on the A4000 (x0.994-1.013). Not measured on RDNA4
+  (the 9070 XT is not used for tests); the Vulkan path there is the fallback behind ROCm.
 - RMS_NORM_HADAMARD_LOOKAHEAD n_tokens 8/33 (~1e-6 > 1e-7): the error came from the test's stand-in f32 matmul (the
   ssm_alpha/ssm_beta reads), which Vulkan may accumulate in f16, not from the norm + transform. That matmul now asks
   for F32 accumulation (`ggml_prec_set_acc`); asking for F32 activations instead makes Vulkan decline the whole graph.
   54/54 on Vulkan and CUDA.
+
+### State after the 2026-11-22 fixes (A4000)
+
+Vulkan test-backend-ops: 40446/40446. CUDA: 37652 cases passed with no failure before the run was stopped by memory
+pressure from other jobs on the box (it had reached FLASH_ATTN_EXT, near the end); ctest all pass apart from the four
+environment-only tests (no torch / numpy vocab files / python jinja). test-backend-sched 194/194 on CUDA and Vulkan.
 
 ### Vulkan and ROCm
 
