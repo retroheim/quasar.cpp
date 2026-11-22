@@ -8,11 +8,11 @@ extern "C" {
 
 #define RPC_PROTO_MAJOR_VERSION    10
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    4
+#define RPC_PROTO_PATCH_VERSION    5
 
 #ifdef  __cplusplus
-// 101 = upstream 100 + PrismML GATED_DELTA_NET_REPLAY (TheTom TURBO_WHT is expressed with upstream FWHT ops since patch 4)
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+// 102 = upstream 101 + PrismML GATED_DELTA_NET_REPLAY (TheTom TURBO_WHT is expressed with upstream FWHT ops since patch 4)
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16
