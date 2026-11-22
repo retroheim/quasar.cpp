@@ -72,3 +72,7 @@ macOS/Metal-only items (#208, #218), Windows laptop SSD (#155), Gemma PLE margin
 | #354, #357, #351, #363 | cost-line fitting per layer, shared-buffer accounting, refuse an unplaceable graph, mlock model buffers | low / already present (`--mlock`) |
 
 Skipped: Metal (#352, #350, #338), docs/README, PLE loading for Gemma (#296), server message placement (#355), node matching (#358), backend-free queries (#309).
+
+## 846ceac..4cb86d2 (2026-11-22)
+
+Nothing to adopt: 838a56e (#370) lets a long-running server skip the per-layer event log that only InferSSD's benchmarks read (we write no such log), 4cb86d2 (#371) lists the server log lines InferSSD's desktop app reads.

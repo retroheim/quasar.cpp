@@ -265,6 +265,26 @@ failures (the 56 new guard-only misses are skip twins of cases that already miss
 without an offload: KLD 0.012768 at 4,0.2, the same as `dup`; decode speed the same as `dup` (both 0.92x of no SER on
 the 24-layer Qwen3 copy), prefill inconclusive at a load average of 79.
 
+### Fusion guard cleanup (2026-11-22, A4000)
+
+The 730 guard-only `MUL_MAT_FUSION` misses listed above were two things, neither a lost fusion:
+- six dispatch sites upstream added after TheTom's counters (d157c6e05) fused without counting: the MMVF and MMQ
+  branches of the scaled GLU (F8_E4M3 / NVFP4 lane scale, dense and `MUL_MAT_ID`), the MMVF branch of the scaled single
+  matmul with a bias, and the routed + shared expert MMVQ launch. 42 of the "169 F8_E4M3, no fused path" (the
+  one-token lane-scale cases) did fuse; the other 127 are multi-token, below.
+- TheTom's guard was written for one-token cases; upstream's `test_mul_mat_fusion` adds multi-token ones (#27621) where
+  CUDA has no epilogue by design (dense mat-vecs fuse only `ncols_dst == 1`, as upstream) or picks by architecture and
+  type (MMVQ MoE batch tables, e.g. MXFP4 tops out at 7 tokens on Turing+, and the MMQ fusion efficiency check). The
+  guard now requires the counter for one token, and for `MUL_MAT_ID` with quantized weights up to 4 tokens (the
+  smallest MMVQ MoE batch limit of any table); the rest check the numbers only. 1103 of the 2148 cases stay guarded.
+- `MUL_MAT_RESIDUAL_FUSION` tq4_1s n=1: TQ weights take TheTom's TurboQuant mat-vec, which has no epilogue
+  (`ggml_cuda_should_fuse_mul_mat_vec_q` excludes them, in TheTom's tree too); dropped from that guard.
+
+Result: `MUL_MAT_FUSION` 2148/2148, `MUL_MAT_FUSION_W4A8` 6/6, `MUL_MAT_RESIDUAL_FUSION` 24/24, `MUL_MAT_ID_FUSION`
+14/14, `MUL_MAT_SHARED_SRC1` 12/12, `MUL_MAT_ID_REDUCE` 6/6, `ELEM_CHAIN_FUSION` 5/5, `ADD_ID` 72/72. A full run got
+through 32781 cases (stopped by memory pressure from other jobs on the box) with only the known GET_ROWS iq6_k (8)
+and SET_ROWS bf16 -> pq2_0m tie (1) failures. No kernel changed; the counters are plain host-side increments.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds

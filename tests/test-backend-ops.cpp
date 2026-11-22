@@ -10342,9 +10342,11 @@ struct test_mul_mat_residual_fusion : public test_case {
     // Measured on CDNA2: the epilogue folds in only on the single-column vector path, and never
     // when the residual aliases the product, which the dispatch declines rather than read back
     // what it has written. The remaining cases run unfused and stay numeric-only here, so that a
-    // correct build is not reported as a missing fusion.
+    // correct build is not reported as a missing fusion. TQ4_1S/TQ3_1S weights take their own
+    // TurboQuant mat-vec, which has no epilogue (ggml_cuda_should_fuse_mul_mat_vec_q excludes them).
     const char * required_fusion() override {
-        return (n == 1 && !self_add) ? "mul_mat_bias" : nullptr;
+        const bool tq = type == GGML_TYPE_TQ4_1S || type == GGML_TYPE_TQ3_1S;
+        return (n == 1 && !self_add && !tq) ? "mul_mat_bias" : nullptr;
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -10619,8 +10621,15 @@ struct test_mul_mat_fusion : public test_case {
         return ggml_mul(ctx, out, s);
     }
 
-    // Each case builds exactly one epilogue; require the counter for the one it built.
+    // Each case builds exactly one epilogue; require the counter for the one it built, on the shapes where
+    // CUDA always takes a fused path: one token (the mat-vecs), and MUL_MAT_ID with quantized weights up to
+    // 4 tokens (#27621; every get_mmvq_mmid_max_batch table allows at least 4). Past that the path depends on
+    // the architecture and type (MMVQ MoE batch tables, the MMQ fusion efficiency check), and dense multi-token
+    // mat-vecs have no epilogue at all, so those cases check the numbers only.
     const char * required_fusion() override {
+        if (m > 1 && !(use_id && ggml_is_quantized(type) && m <= 4)) {
+            return nullptr;
+        }
         return with_gate ? "mul_mat_glu" : (with_bias ? "mul_mat_bias" : nullptr);
     }
 

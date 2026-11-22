@@ -1759,9 +1759,9 @@ struct ggml_backend_cuda_context {
         int64_t q8_cache_hits = 0;   // mmvq shared-quantize cache hits
         int64_t fused_add     = 0;   // tuned multi-ADD runs (ggml_cuda_op_fused_add)
         int64_t fused_mul     = 0;   // tuned multi-MUL runs (ggml_cuda_op_fused_mul)
-        int64_t mul_mat_bias  = 0;   // ADD epilogues folded into mul_mat_vec (bias or a full
+        int64_t mul_mat_bias  = 0;   // ADD epilogues folded into a mat-vec (bias or a full
                                      // same-shape residual: both arrive as fusion x_bias)
-        int64_t mul_mat_glu   = 0;   // GLU epilogues folded into mul_mat_vec
+        int64_t mul_mat_glu   = 0;   // GLU epilogues folded into a mat-vec or MMQ launch
     } fusion_stats;
 #ifdef USE_CUDA_GRAPH
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
