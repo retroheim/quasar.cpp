@@ -302,6 +302,10 @@ contracted into an FMA, against the CPU's correctly rounded `roundf((x - min) * 
 `__frcp_rn`, `__fmul_rn` and `roundf`. SET_ROWS `type_dst=pq2_0m`, 40 runs each: 12 of 548 cases failed before, 0 of
 560 after.
 
+Vulkan had the same disagreement, worse (A4000, NVIDIA driver, 20 runs: 31 of 483 cases failed): GLSL divisions are only
+2.5 ulp and `floor(x + 0.5)` rounds 0.49999997 up. `copy_to_quant.comp` now corrects each division with one FMA step,
+rounds as `roundf` does, and marks the arithmetic `precise`. 0 of 500 after; SET_ROWS 371/371, CPY 303/303.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds

@@ -352,10 +352,24 @@ uint tq4_choose_index(float val) {
 // packing as PQ2_0 (4 codes per byte); the only differences are the range-based
 // d, the stored m, and the (w - min) normalization.
 #if defined(DATA_A_PQ2_0M)
+// The CPU reference (quantize_row_pq2_0m_ref) rounds with correctly rounded divisions and roundf. With 4 levels many
+// inputs (bf16 K/V above all) sit exactly on a .5 boundary, where an ulp picks the other level, so follow it exactly:
+// Vulkan only promises 2.5 ulp for a division, hence one FMA correction step after each, and `precise` keeps the
+// compiler from fusing the product into the rounding.
 uint quantize_pq2_0m(float x)
 {
-    const int q = int(x >= 0.0f ? floor(x + 0.5f) : ceil(x - 0.5f));
+    // roundf for x >= 0 (x is (v - min) * id): floor(x + 0.5) would round 0.49999997 up
+    precise const float fl = floor(x);
+    const int q = int(fl) + (x - fl >= 0.5f ? 1 : 0);
     return uint(clamp(q, 0, 3));
+}
+
+float pq2_0m_div_rn(float a, float b)
+{
+    precise const float r   = 1.0f / b;
+    precise const float q   = a * r;
+    precise const float rem = fma(-b, q, a);
+    return fma(rem, r, q);
 }
 
 void quantize(uint dst_idx, uint src_idx)
@@ -369,17 +383,21 @@ void quantize(uint dst_idx, uint src_idx)
         if (v > vmax) vmax = v;
     }
 
-    const float d = (vmax - vmin) / 3.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    precise const float d = pq2_0m_div_rn(vmax - vmin, 3.0f);
+    precise const float id = d != 0.0f ? pq2_0m_div_rn(1.0f, d) : 0.0f;
 
     data_q[dst_idx].d = float16_t(d);
     data_q[dst_idx].m = float16_t(vmin);
 
     [[unroll]] for (int j = 0; j < QUANT_K_PQ2_0M / 4; ++j) {
-        const uint q0 = quantize_pq2_0m((float(data_s[src_idx + 4*j    ]) - vmin) * id);
-        const uint q1 = quantize_pq2_0m((float(data_s[src_idx + 4*j + 1]) - vmin) * id);
-        const uint q2 = quantize_pq2_0m((float(data_s[src_idx + 4*j + 2]) - vmin) * id);
-        const uint q3 = quantize_pq2_0m((float(data_s[src_idx + 4*j + 3]) - vmin) * id);
+        precise const float x0 = (float(data_s[src_idx + 4*j    ]) - vmin) * id;
+        precise const float x1 = (float(data_s[src_idx + 4*j + 1]) - vmin) * id;
+        precise const float x2 = (float(data_s[src_idx + 4*j + 2]) - vmin) * id;
+        precise const float x3 = (float(data_s[src_idx + 4*j + 3]) - vmin) * id;
+        const uint q0 = quantize_pq2_0m(x0);
+        const uint q1 = quantize_pq2_0m(x1);
+        const uint q2 = quantize_pq2_0m(x2);
+        const uint q3 = quantize_pq2_0m(x3);
         data_q[dst_idx].qs[j] = uint8_t(q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u));
     }
 }
