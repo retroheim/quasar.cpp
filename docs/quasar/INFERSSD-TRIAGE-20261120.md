@@ -58,3 +58,17 @@ macOS/Metal-only items (#208, #218), Windows laptop SSD (#155), Gemma PLE margin
   p(use) beats the share of its read left at the end of the measured idle window) needs per-rank use statistics,
   measured read times and idle windows in `llama-expert-residency`; our router lookahead already reads ahead in prefill
   graphs (`prefetch_depth`).
+
+## 8fa9ee1..846ceac (2026-11-21)
+
+| InferSSD | idea | for quasar |
+|---|---|---|
+| #349 | estimate the demand reads' contention before a decode prefetch read | extends the #201 value rule (open item above) |
+| #365 | run an op on the GPU whose cache holds its weights | our stream-mode pinning of the device / CPU branches already does this for residency |
+| #353, #356, #345 | place dense layers by free GPU memory, stream the rest from the drive | medium: a dense-layer stream mode would serve dense models larger than RAM + VRAM; none of ours today |
+| #359 | grow KV and indexer caches as they are used | medium, with #215/#214 above |
+| #325, #364 | reserve cuBLAS / sort workspaces and a prompt pass's memory up front | medium: same family as #212 (reclaim on cuBLAS allocation failure) |
+| #322 | queue a split's device-to-host reads and synchronize once | upstream's scheduler input prefetch (merged with #30966) covers the CPU-split case |
+| #354, #357, #351, #363 | cost-line fitting per layer, shared-buffer accounting, refuse an unplaceable graph, mlock model buffers | low / already present (`--mlock`) |
+
+Skipped: Metal (#352, #350, #338), docs/README, PLE loading for Gemma (#296), server message placement (#355), node matching (#358), backend-free queries (#309).

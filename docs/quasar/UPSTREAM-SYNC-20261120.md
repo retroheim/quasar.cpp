@@ -234,6 +234,25 @@ prefill pp512 +11% (noisy), though either is slower than no SER on CUDA (tg 0.91
 (`-cmoe --moe-cache-mib 6000`, 4-token ubatches) and with expert residency, which it refused on CUDA before: KLD 0.0131
 and 0.0128, the cache uploads 11% less (215 vs 243 GB) at a slightly higher hit rate (88.6% vs 87.8%). `test-ser` 34/34.
 
+### Follow-up merge: ggml master 1fdda89a4..cbb1c1c50 (18 commits, 2026-11-21)
+
+Conflicts and how they went:
+- #32669 (`.scale` tensors applied automatically, `model.get_w_scale(w)`): `build_lora_mm_id` and `build_moe_ffn` lost
+  their `*_s` arguments upstream; ours follow (the offload layer stays the last argument of `build_lora_mm_id`). The
+  router F32 and GLM4 accumulation rules moved into `llama_prec_policy` (upstream's), and `prec_policy.apply` now runs
+  after the NVFP4 accumulation default.
+- #31804 (Vulkan RDNA4 MMVQ rows table): upstream's table plus our PQ2_0 entry; PTQ1_0 keeps its own pipeline line
+  (4 rows and the column-group constant do not fit the table).
+- SYCL: #31753's fused ADD + RMS_NORM + MUL goes after PrismML's ARC-LAB fusions; PrismML's `gated_delta_net.cpp`
+  (fused state gather) kept over #32456's column-blocked kernel (not built here, PrismML owns SYCL).
+- test-backend-ops: `g_min` of the GDN cases (#32456) comes right after `permuted_k`, as upstream's calls pass it;
+  our rows-mode / raw-gate arguments follow it.
+Gates (A4000): Bonsai 2 9B / 27B PQ2_0 / 27B PTQ1_0 KLD 0 against the pre-sync bases; Qwen3-30B-A3B 0.002217 in
+`-cmoe`, resident, `--moe-cache-mib`, `-ncmoe 14`; test-backend-ops MUL_MAT_ID 1613/1613, `table=1` 215/215, GDN
+115/115, replay 14/14, MUL_MAT/SET_ROWS only the known flaky pq2_0 cases; ctest the same 4 environment-only failures.
+ik_llama.cpp 13b44efd2..3ed960ed3: #2965 (keep `result_norm` alive for qwen35 MTP heads) does not apply: our graph
+marks the MTP hidden state (`t_h_nextn`) as an output already. InferSSD 8fa9ee1..846ceac triaged in INFERSSD-TRIAGE.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds
