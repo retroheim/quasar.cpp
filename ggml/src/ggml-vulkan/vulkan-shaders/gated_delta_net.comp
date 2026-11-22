@@ -157,7 +157,10 @@ void main() {
             const FLOAT_TYPE d_col = data_rec[r_off + head_id * S_V + col];
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 const uint i = row_index(r, lane);
-                s_shard[r] = g_j * s_shard[r] + data_rec[r_off + H * S_V + head_id * S_V + i] * d_col;
+                // precise, as in the forward update below: the replayed state must match the snapshot bit for bit,
+                // and the compiler would otherwise contract either product into an FMA, differently at each site
+                precise const FLOAT_TYPE s_new = g_j * s_shard[r] + data_rec[r_off + H * S_V + head_id * S_V + i] * d_col;
+                s_shard[r] = s_new;
             }
         }
     }
@@ -218,7 +221,8 @@ void main() {
 
         FLOAT_TYPE attn_partial = 0.0;
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+            precise const FLOAT_TYPE s_new = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+            s_shard[r] = s_new;
             attn_partial += s_shard[r] * q_reg[r];
         }
         FLOAT_TYPE attn_col = reduce_partial(attn_partial);
