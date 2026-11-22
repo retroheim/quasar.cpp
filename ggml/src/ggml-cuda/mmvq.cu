@@ -793,13 +793,12 @@ static __global__ void mul_mat_vec_q(
     const uint32_t nrows_dst = ids ? stride_channel_dst : stride_col_dst;
 
     // a negative id selects no expert (as on the CPU): its rows are zero, through a fused bias, scale or GLU too
-    if (ids && !shared_expert && (int32_t) channel_x < 0) {
+    if (__builtin_expect(ids != nullptr && (int32_t) channel_x < 0 && !shared_expert, 0)) {
         if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
                 (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_dst)) {
-            float * dst_z = dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
-#pragma unroll
+            float * dst_z = dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x;
             for (int j = 0; j < ncols_dst; ++j) {
-                dst_z[j*stride_col_dst + threadIdx.x] = 0.0f;
+                dst_z[j*stride_col_dst] = 0.0f;
             }
         }
         return;
@@ -1400,7 +1399,7 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     // a negative id selects no expert (as on the CPU): its rows are zero, through a fused bias, scale or GLU too
-    if (!shared_expert && (int32_t) channel_x < 0) {
+    if (__builtin_expect((int32_t) channel_x < 0 && !shared_expert, 0)) {
         if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
             dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
         }
