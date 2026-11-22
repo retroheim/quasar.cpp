@@ -306,6 +306,14 @@ Vulkan had the same disagreement, worse (A4000, NVIDIA driver, 20 runs: 31 of 48
 2.5 ulp and `floor(x + 0.5)` rounds 0.49999997 up. `copy_to_quant.comp` now corrects each division with one FMA step,
 rounds as `roundf` does, and marks the arithmetic `precise`. 0 of 500 after; SET_ROWS 371/371, CPY 303/303.
 
+### MUL_MAT pq2_0 m=1 (2026-11-22)
+
+PrismML's #417 cases `MUL_MAT(pq2_0, m=1, n=1|2, k=1024)` failed 18 / 2 times in 100 runs: one or two outputs, whose
+sum of squares (the NMSE denominator) is a dot product that can cancel to near zero, while CUDA quantizes the activations
+to q8_1 and the CPU reference to q8_K. `test_mul_mat::err` now floors that denominator for 16 outputs or fewer at
+0.05 * k per output, about half of what a k-term dot product of the uniform [-1, 1] test data squares to; a wrong
+result still scores ~1. 0 failures in 100 runs after, MUL_MAT 4055/4055.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds

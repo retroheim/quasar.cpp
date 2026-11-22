@@ -6631,6 +6631,23 @@ struct test_mul_mat : public test_case {
         return 5e-4;
     }
 
+    // NMSE divides by the outputs' own sum of squares. With a handful of outputs that sum is a few dot products,
+    // which can cancel to near zero, and then the activation rounding alone fails a correct backend (PQ2_0 m=1 n=1
+    // k=1024: CUDA's q8_1 against the CPU's q8_K failed 18 of 100 runs). Floor the denominator at a fraction
+    // (about half) of what a k-term dot product of the uniform [-1, 1] test data squares to on average.
+    double err(const float * a, const float * b, size_t n_values) override {
+        if (n_values > 16) {
+            return test_case::err(a, b, n_values);
+        }
+        double mse_a_b = 0.0;
+        double mse_a_0 = 0.0;
+        for (size_t i = 0; i < n_values; ++i) {
+            mse_a_b += (double(a[i]) - double(b[i])) * (double(a[i]) - double(b[i]));
+            mse_a_0 += double(a[i]) * double(a[i]);
+        }
+        return mse_a_b / std::max(mse_a_0, 0.05 * double(k) * double(n_values));
+    }
+
     double max_nmse_err(ggml_backend_t backend) override {
         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
         if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
