@@ -15673,6 +15673,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
 
+    // transposed b with k == 1 (the MUL_MAT backward for a one-row src0): nb0 == nb1, so b is not detected as
+    // transposed and its stride along the size-1 dimension is smaller than cuBLAS accepts as ldb
+    for (int64_t n : {1, 7, 16}) {
+        for (std::array<int64_t, 2> nr : {std::array<int64_t, 2>{1, 1}, std::array<int64_t, 2>{2, 1}}) {
+            for (int64_t bs2 : {1, 3}) {
+                test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, n, 1, {bs2, 1}, nr, true));
+            }
+        }
+    }
+
     // add_id
     for (ggml_type type_a : {GGML_TYPE_F32}) {
         for (ggml_type type_b : {GGML_TYPE_F32}) {

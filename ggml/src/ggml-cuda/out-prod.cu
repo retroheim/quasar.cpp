@@ -54,13 +54,25 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const float alpha = 1.0f;
     const float beta = 0.0f;
 
-    const int64_t lda = nb01 / sizeof(float);
+    // The stride of a dimension of size 1 is arbitrary (the transpose of a one-row tensor has nb0 == nb1 and is not
+    // detected as transposed), but cuBLAS still requires the leading dimension to be >= the rows of the stored
+    // matrix. With a single column the leading dimension is never used, so raise it to that minimum.
+    int64_t       lda = nb01 / sizeof(float);
     const int64_t ldc = nb1  / sizeof(float);
+    if (ne01 == 1 && lda < ne0) {
+        lda = ne0;
+    }
 
     const bool src1_T = ggml_is_transposed(src1);
     const cublasOperation_t src1_cublas_op =  src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
-    const int64_t           ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
+    int64_t                 ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
     GGML_ASSERT(                             (src1_T ?        nb11 :        nb10) == sizeof(float));
+    // stored B: op T -> ne10 rows x ne11 columns, op N -> ne11 rows x ne10 columns
+    const int64_t ldb_rows = src1_T ? ne11 : ne10;
+    const int64_t ldb_cols = src1_T ? ne10 : ne11;
+    if (ldb_cols == 1 && ldb < ldb_rows) {
+        ldb = ldb_rows;
+    }
 
     // data strides in dimensions 2/3
     const size_t s02 = nb02 / sizeof(float);
