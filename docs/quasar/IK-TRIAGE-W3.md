@@ -45,3 +45,12 @@ None of these port: each patches ik-only code that quasar does not carry.
 | #2955, #2950, #2952, b1e78c235 | scheduler input copies, merged layers, gemma4 per-layer inputs | N/A: ik's scheduler and model code |
 | 2ecf12ddc | Raon-1 nano load / MTP fixes | N/A: ik-only arch |
 | 876846478 | dup byte count, K-shift with -khad, quantized V without FA | N/A: ik's dup path and -khad option (our K rotation is upstream's) |
+
+## Addendum 2026-11-22 (3ed960ed3..11f5e7cf6, 1 commit)
+
+| ik | change | for quasar |
+|---|---|---|
+| #2967 | scheduler: a host expert tensor that feeds MUL_MAT_ID nodes in several splits is an input of each of them | **ported**: our scheduler (upstream's) made the device copy once, in the first split, and the copy callback (`llama_context::sched_copy_experts`, upstream #29943) fills it with that split's experts only, so a later split with other ids read experts never uploaded. Hit by looped MoE layers (`inkling2_loop`, which we have from upstream) with the experts in host memory. `test-backend-sched` `test_host_experts_two_splits` reproduces it (out 32 instead of 224, one callback call) and passes now. The callback also uploads all experts when another node of the same split reads them with other ids (computed inside the split, so unknown when the split starts) |
+| #2967 | Inkling 2 Mini (`inkling2_loop`) model, converter, chat format | N/A: upstream's `inkling2` / `inkling2_loop` are in the tree already |
+| #2967 | flash attention with a relative-position bias table (CPU, iqk, CUDA) | medium: upstream's Inkling 2 gathers the bias into a full `kq_b` tensor ([n_kv, n_tokens, n_head], GET_ROWS from the per-layer table) for `build_attn`; reading the table inside FA saves materializing it. Only worth it if Inkling serving matters |
+| #2967 | `llama_get_logits_ith` row offset in size_t, `tojson(sort_keys)`, softcap in place, no BOS piece in /props without BOS | already fine here (int64 row index, upstream jinja has sort_keys) or N/A (ik's allocator / server) |

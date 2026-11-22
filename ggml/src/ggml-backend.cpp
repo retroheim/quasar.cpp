@@ -1844,6 +1844,22 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             ggml_backend_sched_split_inputs_grow(split);
                         }
                         split->inputs[n_inputs] = src;
+                    } else if (node->op == GGML_OP_MUL_MAT_ID && j == 0 && sched->callback_copy != NULL &&
+                               ggml_backend_sched_is_host_weight(src)) {
+                        // the copy callback fills the shared copy with the experts that one split's ids select (e.g.
+                        // llama_context::sched_copy_experts), so a later split that reads the same experts (a looped MoE
+                        // layer) uploads its own; idea from ik_llama.cpp #2967 (MIT)
+                        bool listed = false;
+                        for (int k = 0; k < split->n_inputs && !listed; k++) {
+                            listed = split->inputs[k] == src;
+                        }
+                        if (!listed) {
+                            int n_inputs = split->n_inputs++;
+                            if (n_inputs >= split->inputs_capacity) {
+                                ggml_backend_sched_split_inputs_grow(split);
+                            }
+                            split->inputs[n_inputs] = src;
+                        }
                     }
                     // inputs of nodes that are not computed (e.g. the unselected branches of ggml_build_forward_select)
                     // stay in the split so that the allocation does not change, but they do not need to be copied

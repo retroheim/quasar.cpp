@@ -4632,6 +4632,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     const ggml_tensor * ids = node->src[2];
+
+    // another node of the split that reads these experts with other ids (a looped MoE layer) needs experts that the
+    // ids of the first node do not select, and its ids are computed inside the split: upload all of them
+    for (int i = 1; i < ggml_graph_n_nodes(graph); i++) {
+        const ggml_tensor * other = ggml_graph_node(graph, i);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (other->src[j] == dst && !(other->op == GGML_OP_MUL_MAT_ID && j == 0 && other->src[2] == ids)) {
+                return false;
+            }
+        }
+    }
+
     if (ggml_nelements(ids) == 0) {
         return true;
     }

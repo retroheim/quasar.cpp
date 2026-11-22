@@ -889,6 +889,142 @@ static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backe
     return ok;
 }
 
+// Uploads only the experts that the ids of the split's first node select, as llama_context::sched_copy_experts does.
+struct expert_copy_state {
+    int n_calls = 0;
+};
+
+static bool copy_selected_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph,
+        void * user_data) {
+    if (ggml_graph_n_nodes(graph) == 0) {
+        return false;
+    }
+    const ggml_tensor * node = ggml_graph_node(graph, 0);
+    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+        return false;
+    }
+
+    const ggml_tensor * ids = node->src[2];
+    std::vector<int32_t> id_data(ggml_nelements(ids));
+    ggml_backend_tensor_get_async(backend, ids, id_data.data(), 0, ggml_nbytes(ids));
+    ggml_backend_synchronize(backend);
+
+    for (const int32_t id : id_data) {
+        const size_t offs = (size_t) id*src->nb[2];
+        ggml_backend_tensor_set_async(backend, dst, (const char *) src->data + offs, offs, src->nb[2]);
+    }
+
+    static_cast<expert_copy_state *>(user_data)->n_calls++;
+    return true;
+}
+
+// One expert tensor in host memory feeds MUL_MAT_ID nodes in two splits on the device (a looped MoE layer, e.g.
+// inkling2_loop, with its experts left in host memory). The device copy is shared, and the copy callback fills it with
+// the experts of one split's ids only, so the second split has to upload its own experts again.
+static test_result test_host_experts_two_splits(ggml_backend_t gpu, ggml_backend_t cpu, bool use_device_host_buft) {
+    const int64_t k = 32, m = 16, n_expert = 8, n_used = 2, n_tokens = 4;
+    const size_t  graph_size = 16;
+
+    std::vector<ggml_backend_t> backends = { gpu, cpu };
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    expert_copy_state st;
+    ggml_backend_sched_set_copy_callback(sched.get(), copy_selected_experts, &st);
+
+    ggml_init_params params_w = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_w(ggml_init(params_w));
+    ggml_tensor * w = ggml_new_tensor_3d(ctx_w.get(), GGML_TYPE_F32, k, m, n_expert);
+    ggml_set_name(w, "experts");
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors(ctx_w.get(), cpu));
+    if (!buf_w) {
+        return fail("failed to allocate the experts");
+    }
+    ggml_backend_buffer_set_usage(buf_w.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    {
+        std::vector<float> data(ggml_nelements(w));
+        for (int64_t e = 0; e < n_expert; e++) {
+            std::fill(data.begin() + e*k*m, data.begin() + (e + 1)*k*m, float(e + 1));
+        }
+        ggml_backend_tensor_set(w, data.data(), 0, ggml_nbytes(w));
+    }
+
+    ggml_init_params params_compute = {
+        /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_compute(ggml_init(params_compute));
+    ggml_context * ctx = ctx_compute.get();
+
+    ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n_tokens);
+    ggml_tensor * ids1 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+    ggml_tensor * ids2 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+    for (ggml_tensor * t : { x, ids1, ids2 }) {
+        ggml_set_input(t);
+    }
+
+    helper_graph g(ctx, graph_size);
+    ggml_tensor * y1  = g.add(ggml_mul_mat_id(ctx, w, x, ids1), 0);
+    ggml_tensor * s1  = g.add(ggml_scale(ctx, y1, 1.0f), 1);
+    ggml_tensor * y2  = g.add(ggml_mul_mat_id(ctx, w, x, ids2), 0);
+    ggml_tensor * out = g.add(ggml_add(ctx, s1, y2), 1);
+    ggml_set_output(out);
+
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        if (!backend_supports_op(backends[g.backend_id[i]], g.nodes[i])) {
+            return skip("%s does not support %s", ggml_backend_name(backends[g.backend_id[i]]), ggml_op_name(g.nodes[i]->op));
+        }
+    }
+
+    ggml_backend_sched_reset(sched.get());
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), g.nodes[i], backends[g.backend_id[i]]);
+    }
+    if (!ggml_backend_sched_alloc_graph(sched.get(), g.gf)) {
+        return fail("failed to allocate the graph");
+    }
+
+    // the two splits on the device select disjoint experts
+    const int32_t e1[n_used] = { 0, 1 };
+    const int32_t e2[n_used] = { 5, 6 };
+    std::vector<int32_t> d1, d2;
+    for (int64_t t = 0; t < n_tokens; t++) {
+        d1.insert(d1.end(), e1, e1 + n_used);
+        d2.insert(d2.end(), e2, e2 + n_used);
+    }
+    std::vector<float> ones(ggml_nelements(x), 1.0f);
+    ggml_backend_tensor_set(x,    ones.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(ids1, d1.data(),   0, ggml_nbytes(ids1));
+    ggml_backend_tensor_set(ids2, d2.data(),   0, ggml_nbytes(ids2));
+
+    if (ggml_backend_sched_graph_compute(sched.get(), g.gf) != GGML_STATUS_SUCCESS) {
+        return fail("failed to compute the graph");
+    }
+
+    std::vector<float> res(ggml_nelements(out));
+    ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    for (int64_t t = 0; t < n_tokens; t++) {
+        for (int64_t s = 0; s < n_used; s++) {
+            const float expected = float(k*(e1[s] + 1) + k*(e2[s] + 1));
+            for (int64_t r = 0; r < m; r++) {
+                const float v = res[(t*n_used + s)*m + r];
+                if (v != expected) {
+                    return fail("out[token %" PRId64 ", slot %" PRId64 ", row %" PRId64 "] = %f, expected %f (copy callback calls: %d)",
+                            t, s, r, v, expected, st.n_calls);
+                }
+            }
+        }
+    }
+    if (st.n_calls != 2) {
+        return fail("copy callback ran %d times, expected once per split", st.n_calls);
+    }
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -996,6 +1132,9 @@ int main(int argc, char ** argv) {
                     case_end(test_inputless_splits_scheduling(backend, cpu, tensor_len, sleep_us, use_device_host_buft));
                 }
             }
+
+            case_begin("test_host_experts_two_splits          %-8s", name_backend);
+            case_end(test_host_experts_two_splits(backend, cpu, use_device_host_buft));
 
             log_maybe("\n");
         }
