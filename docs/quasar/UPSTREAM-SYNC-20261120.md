@@ -259,6 +259,36 @@ No conflicts. #32735 lets Vulkan SCALE take non-contiguous sources (SCALE Vulkan
 case); #32686 (OpenCL Adreno coopmat GEMM), #32779 / #32782 (WebGPU) touch backends not built here. No CUDA, CPU or
 model code changed, so no KLD rerun. InferSSD #366 triaged in INFERSSD-TRIAGE.
 
+### Follow-up merges: ggml master e300919cc..8d60873df (5 commits, 2026-11-22)
+
+- e300919cc..42f6a58fd (3 commits): no conflicts. #32727 (Vulkan/WebGPU nonzero clear on non-UMA devices):
+  test-backend-tensor passes on Vulkan0. #32790 (HIP NVFP4 scales on CDNA3) is a gfx942-only branch, not built here.
+  #32497 (chat lazy grammar on bare JSON tool calls): test-chat passes. CUDA MUL_MAT 4055/4055, MUL_MAT_ID 1798/1798,
+  FLASH_ATTN_EXT 20950/20950.
+- 42f6a58fd..8d60873df (2 commits): conflicts in ggml-rpc.h, ggml.c, gguf.cpp. #32126 adds `GGML_OP_SIGMOID_BACK`;
+  it goes after the fork's `GATED_DELTA_NET_REPLAY`, so existing op numbers stay put (op count 102,
+  `RPC_PROTO_PATCH_VERSION` 5). #32641 (gguf enum hardening): our tensor-type read already goes through an int32 and
+  `gguf_type_is_implemented`, kept; the KV-type part merged as is. test-gguf 149/149, test-opt, SIGMOID_BACK on CPU,
+  CUDA EXPM1/SIGMOID/GLU/SILU_BACK 236/236.
+- First full `test-backend-ops grad` run here: it aborted, upstream too. Tests mark params on ops that have no backward
+  pass (CEIL/FLOOR/ROUND/TRUNC, GLU other than split SWIGLU, POOL_1D, CUMSUM, SOLVE_TRI, ...) or on in-place ops, and
+  `ggml_build_backward_expand` aborts on those. `eval_grad` now reports them as "not supported [no backward pass for
+  OP]" (`grad_backward_implemented` mirrors the case list of `ggml_compute_backward`; extend it when upstream adds a
+  backward). EXPM1 got a nonfinite gradient (inputs up to 150 overflow exp) and now uses the small-range 4-point check
+  that #32126 gave SIGMOID; TURBO_WHT gets MAA 1e-3 like test_mul_mat.
+- That run found a CUDA bug shared with upstream: the MUL_MAT backward for a one-row src0 (m=1) calls OUT_PROD with
+  the transpose of a [1, n] gradient, which has nb0 == nb1, is not detected as transposed and gets ldb = 1 < n, so
+  cuBLAS rejects the call ("parameter number 10 had an illegal value") and the process aborts. out-prod.cu now raises
+  a leading dimension to cuBLAS's minimum when the dimension it steps over has size 1. New OUT_PROD cases (transposed
+  b, k = 1, all three GEMM paths): abort with the old lib, CUDA 83/83 and Vulkan 83/83 with the fix.
+- Grad mode now runs to the end on CPU, CUDA and Vulkan. What still fails is in upstream test cases and not a backend
+  problem: CPY / MUL_MAT MAA of 1.2e-4..2e-3 against 1e-4 (f32 rounding of the summed loss; 50-100 cases per run
+  depending on the random init, ggml/master's CPU build the same); MUL_MAT_PREC_* (inputs of +-1e6 by design, the
+  numeric gradient is meaningless); MUL_MAT_HADAMARD (the hint lets a backend ignore the src0 values, so the numeric
+  gradient for src0 is 0); SOFT_MAX with sinks (MAA 0.015-0.05: the 2-point estimate's error; the no-sinks cases pass
+  only because their summed loss is constant, so the gradient is 0); RMS_NORM with ne0 = 1 (x/|x|, ill-conditioned).
+  ggml/master's own grad run aborts on the first in-place case.
+
 ### CUDA: -1 expert ids on every path (`feat/cuda-skip-ids`, A4000)
 
 Upstream's convention (#30966, CPU): an id of -1 selects no expert, MUL_MAT_ID writes a zero row, ADD_ID leaves the row.
