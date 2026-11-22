@@ -15240,7 +15240,8 @@ static bool ggml_vk_can_fuse_unary_mul(const struct ggml_cgraph * cgraph, int un
         return false;
     }
     const ggml_tensor * other = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
-    if (other == nullptr || other->type != unary->type) {
+    // MUL(unary, unary): the fused kernel would read the other operand from the unary's output, which it never writes
+    if (other == nullptr || other == unary || other->type != unary->type) {
         return false;
     }
     if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0])) {
