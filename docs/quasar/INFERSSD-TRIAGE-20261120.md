@@ -76,3 +76,9 @@ Skipped: Metal (#352, #350, #338), docs/README, PLE loading for Gemma (#296), se
 ## 846ceac..4cb86d2 (2026-11-22)
 
 Nothing to adopt: 838a56e (#370) lets a long-running server skip the per-layer event log that only InferSSD's benchmarks read (we write no such log), 4cb86d2 (#371) lists the server log lines InferSSD's desktop app reads.
+
+## 4cb86d2..910afae (2026-11-22)
+
+| InferSSD | idea | for quasar |
+|---|---|---|
+| #366 | let the attention KV cache outgrow memory: past its resident cells it moves to a private file mapping in `kv.spill_directory`, the scheduler stages the spilled views on the layers' own devices, trimming back restores the device buffers; context fitting budgets resident cells + staging | medium, with #359 / #215 above: our spill directory only holds server prompt-cache checkpoints, a long-context mode that pages the live KV from the drive would be new. Needs a quiet box to judge the decode cost |

@@ -253,6 +253,12 @@ Gates (A4000): Bonsai 2 9B / 27B PQ2_0 / 27B PTQ1_0 KLD 0 against the pre-sync b
 ik_llama.cpp 13b44efd2..3ed960ed3: #2965 (keep `result_norm` alive for qwen35 MTP heads) does not apply: our graph
 marks the MTP hidden state (`t_h_nextn`) as an output already. InferSSD 8fa9ee1..846ceac triaged in INFERSSD-TRIAGE.
 
+### Follow-up merge: ggml master 225a5345b..e300919cc (4 commits, 2026-11-22)
+
+No conflicts. #32735 lets Vulkan SCALE take non-contiguous sources (SCALE Vulkan 15/15, CUDA 11/11 with the new view
+case); #32686 (OpenCL Adreno coopmat GEMM), #32779 / #32782 (WebGPU) touch backends not built here. No CUDA, CPU or
+model code changed, so no KLD rerun. InferSSD #366 triaged in INFERSSD-TRIAGE.
+
 ### CUDA: -1 expert ids on every path (`feat/cuda-skip-ids`, A4000)
 
 Upstream's convention (#30966, CPU): an id of -1 selects no expert, MUL_MAT_ID writes a zero row, ADD_ID leaves the row.
