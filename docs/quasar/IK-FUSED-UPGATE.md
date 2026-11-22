@@ -5,8 +5,9 @@ Covers Q6_0, IQ2_K..IQ6_K, IQ4_KS, IQ2_KS, IQ4_KSS, IQ5_KS, IQ3_KS and IQ2_KL (t
 fused up/gate op (`-fmoe`, PR 229; `ggml_cuda_up_gate_unary`, MIT, Iwan Kawrakow); the MMQ part extends the fork's own
 fused gate/up MMQ (upstream #29948).
 
-**Status: compile-verified only. The GPU correctness, speed and KLD gate is PENDING** (GPU use is suspended; run it on the
-A4000, sm_86, with the run-book below).
+**Status: gated on the A4000 (sm_86), see `IK-GPU-GATE-A4000.md` G1a/G4: 84/84 fused cases, KLD bit-identical,
+pp512 +4.5..+12.5%; `GGML_CUDA_IQK_MMQ_FUSION` is on by default since that gate.** (This line said "compile-verified
+only, gate PENDING" until 2026-11-22; the run-book below is what the gate ran.)
 
 ## Why the iqk types were rejected (root cause)
 

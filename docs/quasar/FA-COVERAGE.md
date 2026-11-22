@@ -12,30 +12,37 @@ How each cell was established:
 
 Head dimension 128 unless stated. Query is always F32 and the mask F16.
 
+CUDA cells were re-established on 2026-11-22 on an RTX A4000 (sm_86): `test-backend-ops -o FLASH_ATTN_EXT` 20950/20950
+on `main` at `6b50aa37e`, so the CUDA column below says **tested** where it said "code". Observed limits on CUDA:
+mixed pairs are not supported with hsk != hsv (128/96) and f16 K + q8_0 V not at head size 80; q1_0 / q2_0 KV and
+iq4_nl are not supported; turbo4 K + turbo5 V, turbo5 K + turbo6 V and turbo6 K + turbo2 V (head size 256) are not.
+Pairs not in the tables that run on CUDA: PrismML's `pq2_0m` with itself (1489 cases), `pq2_0m` K + f16 V and q4_0 K +
+`pq2_0m` V (head sizes 128, 256); `f8_e4m3` with itself and with f16 either way.
+
 ## Symmetric K = V
 
 | K = V | CPU | CUDA | Vulkan | Metal | SYCL |
 |---|---|---|---|---|---|
-| f32, f16 | tested | code | tested | code | code |
-| bf16 | tested | code | tested | code, needs bfloat | code |
-| q8_0 | tested | code | tested | code | code |
-| q4_0 | tested | code | tested | code | code |
-| q4_1, q5_0, q5_1 | tested | code | tested | code | code, `GGML_SYCL_FA_ALL_QUANTS` builds only |
+| f32, f16 | tested | tested | tested | code | code |
+| bf16 | tested | tested | tested | code, needs bfloat | code |
+| q8_0 | tested | tested | tested | code | code |
+| q4_0 | tested | tested | tested | code | code |
+| q4_1, q5_0, q5_1 | tested | tested | tested | code | code, `GGML_SYCL_FA_ALL_QUANTS` builds only |
 | iq4_nl | tested | **no** | tested | **no** | **no** |
-| turbo2, turbo3, turbo4 | tested | code, head dim multiple of 64 | tested | code | code, `GGML_SYCL_TURBO_QUANT` builds only |
-| turbo5, turbo6 | tested | code, head dim 128 or 256 | **no** | **no** | **no** |
+| turbo2, turbo3, turbo4 | tested | tested, head dim multiple of 64 | tested | code | code, `GGML_SYCL_TURBO_QUANT` builds only |
+| turbo5, turbo6 | tested | tested, head dim 128 or 256 | **no** | **no** | **no** |
 
 ## Mixed K != V
 
 | Pair | CPU | CUDA | Vulkan | Metal | SYCL |
 |---|---|---|---|---|---|
-| q8_0 K + turbo2/3/4 V (the auto-asymmetric default for GQA >= 6) | tested | code | tested | code | code, turbo builds only |
-| turbo2/3/4 K + q8_0 V | tested | code | tested | code | code, turbo builds only |
-| turbo x turbo within 2-4 | tested | code | tested | code | code, turbo builds only |
-| f16 + turbo3 either way | tested | code | tested | **no** | code, turbo builds only |
-| q8_0 + f16 either way | tested | code | tested | **no** | code only with `GGML_SYCL_FA_ALL_QUANTS` |
-| non-turbo mixed pairs among f16/bf16/q4/q5/q8 | code | code, all vec instances are built | code, any pair except one bf16 side | **no** | code only with `GGML_SYCL_FA_ALL_QUANTS` |
-| any pair with a turbo5/turbo6 side | tested | code, limited (below) | **no** | **no** | **no** |
+| q8_0 K + turbo2/3/4 V (the auto-asymmetric default for GQA >= 6) | tested | tested | tested | code | code, turbo builds only |
+| turbo2/3/4 K + q8_0 V | tested | tested | tested | code | code, turbo builds only |
+| turbo x turbo within 2-4 | tested | tested | tested | code | code, turbo builds only |
+| f16 + turbo3 either way | tested | tested | tested | **no** | code, turbo builds only |
+| q8_0 + f16 either way | tested | tested for f16 K + q8_0 V (head 64/128/256); q8_0 K + f16 V only appears at 128/96 in the suite (not supported there), else code | tested | **no** | code only with `GGML_SYCL_FA_ALL_QUANTS` |
+| non-turbo mixed pairs among f16/bf16/q4/q5/q8 | code | partly tested (f16+q4_0, q4_0+f16, q4_0+q8_0, q8_0+q4_0 run), the rest code: all vec instances are built | code, any pair except one bf16 side | **no** | code only with `GGML_SYCL_FA_ALL_QUANTS` |
+| any pair with a turbo5/turbo6 side | tested | tested, limited (below) | **no** | **no** | **no** |
 
 CUDA turbo5/6 pairs in a default build: the other side must be the same type, turbo3, turbo4, q8_0
 or f16, plus turbo6 K with turbo5 V. `GGML_CUDA_FA_ALL_QUANTS` widens it to any pair of

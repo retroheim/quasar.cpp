@@ -22,7 +22,7 @@ bugs (#2827, #2772, #2867, #2824) exist only because of ik-side machinery we do 
 | 5 | 8a9bf106e #2867 | do not disable FA with LoRA | **NOT-APPLICABLE** (we never had the restriction) | `grep -rin "flash.*lora\|lora.*flash"` over src, common, tools: nothing; `llama_set_adapters_lora` is called from `common_set_adapter_lora` (common/common.cpp:1712) with no flash_attn check |
 | 6 | d4c9bc8fd #2838 | reset draft offload defaults | **ALREADY-FIXED for the server/MTP path; PORTED the residual in `llama-speculative`** `bfc897ded` | see 6 |
 | 7 | ae7e9b5e0 #2841 | llama-bench: common options, loader for `-ncmoe` | **SKIP** | see 7 |
-| 8 | 2af2f5500 #2824 | CUDA graphs with Hadamard rotations | **NOT-APPLICABLE**, no CUDA change; GPU check PENDING | see 8 |
+| 8 | 2af2f5500 #2824 | CUDA graphs with Hadamard rotations | **NOT-APPLICABLE**, no CUDA change; GPU check done 2026-11-22 (graphs captured, output identical) | see 8 |
 
 ## 1. #2827, duplicate tokens after a checkpoint restore
 
@@ -159,9 +159,9 @@ rejects (a) kv-stream nodes that are not mirrorable and (b) a `MUL_MAT_ID` that 
 (`ggml_cuda_mul_mat_id_needs_sync`, `:4462`, the `[TAG_MUL_MAT_ID_CUDA_GRAPHS]` rule). There is no per-op whitelist, so
 a rotation `MUL_MAT` is not rejected. The rotation kernel (`ggml_cuda_op_fwht`, call at `:3308`, `fwht.cu`) has no
 `cudaMemcpy`, `cudaMalloc` or stream synchronisation. No code change; nothing to compile.
-GPU validation PENDING: `GGML_CUDA_GRAPH_DEBUG=1` with `-ctk q8_0 -ctv turbo3` on a decode, check that graphs
-are captured (no "disabling CUDA graphs" line) and that the output is unchanged against `GGML_CUDA_DISABLE_GRAPHS=1`;
-I could not run it.
+GPU validation done 2026-11-22 (A4000): Ternary Bonsai 2 9B PQ2_0 (`prism.hadamard` rotations, block 4096),
+`llama-completion -fa 1 -ctk q8_0 -ctv turbo3 --temp 0 -n 48` with `GGML_CUDA_GRAPH_DEBUG=1`: no "disabling CUDA graphs"
+line, 46 graphs reused, and the text is byte-identical to the run with `GGML_CUDA_DISABLE_GRAPHS=1`.
 
 ## What was not verified
 
