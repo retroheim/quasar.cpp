@@ -3,7 +3,7 @@
 # or with `scripts/sync-upstreams.sh ack <name>` (watch-only sources).
 # format: name sha date
 prismml    d12ca13bb9f2136c8e03bfceccf20b06d115fc52 2026-11-21
-turboquant 4185b90a0926e77ac72ed6248b0ac3e1812c55b8 2026-11-20
+turboquant 50b4aa28b30069d8750f7d1856b1fed56fc7bd5a 2026-11-21
 ggml       cbb1c1c50bba81929387dea473873d1df87a6212 2026-11-21
 ik_llama   3ed960ed3b9debf22e4e833f492a275b593072b0 2026-11-21
 inferssd   846ceacd021aef790cdd363727b8c7673007e7b4 2026-11-21
