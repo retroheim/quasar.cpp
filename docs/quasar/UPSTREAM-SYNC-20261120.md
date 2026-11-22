@@ -271,6 +271,12 @@ failures (the 56 new guard-only misses are skip twins of cases that already miss
 without an offload: KLD 0.012768 at 4,0.2, the same as `dup`; decode speed the same as `dup` (both 0.92x of no SER on
 the 24-layer Qwen3 copy), prefill inconclusive at a load average of 79.
 
+Cost of the -1 check when no id is negative (2026-11-22, `test-backend-ops perf`, MUL_MAT_ID 128 experts top-8,
+m=768 k=2048, interleaved, 10-20 rounds, three runs): n=1 x0.983-0.990 for q4_0, q4_K and iq4_xs, x1.00 for q8_0 and
+q6_K, parity at n=4 and 8. A branch-free variant (compute expert 0, write zeros) measured no better (x0.971-0.990), so
+the cost is the extra prologue work in a short kernel, not the branch. Kept: about 1% of the routed expert mat-vecs at
+batch 1, against correct results for every -1 producer (SER skip, upstream's CPU-share MoE cache).
+
 ### Fusion guard cleanup (2026-11-22, A4000)
 
 The 730 guard-only `MUL_MAT_FUSION` misses listed above were two things, neither a lost fusion:
