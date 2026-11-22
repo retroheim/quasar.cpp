@@ -71,7 +71,7 @@ pre-sync main 0 (CUDA) / 7.8e-4 (Vulkan), ctest 100/104 (environment only); `-p 
 
 | area | upstream | why ours | follow-up |
 |---|---|---|---|
-| DFlash / DSpark | #32016 refactor (variant files `dflash2.cpp`, `lilicorr.cpp`, `dspark.cpp`, DSV4 / Mistral-Large-4 drafters, `--spec-type draft-dflash2/lilicorr`) | PrismML's DFly/TreeFlash, beam selection and Hadamard-latent tables live in its own `dflash.cpp` / `dspark.cpp` / `common/speculative.cpp` | arrives through PrismML's next upstream merge |
+| DFlash / DSpark | #32016 refactor (variant files `dflash2.cpp`, `lilicorr.cpp`, `dspark.cpp`, DSV4 / Mistral-Large-4 drafters, `--spec-type draft-dflash2/lilicorr`), and #31904 (DFLASH2 for Ripple-65B) on top | PrismML's DFly/TreeFlash, beam selection and Hadamard-latent tables live in its own `dflash.cpp` / `dspark.cpp` / `common/speculative.cpp` | arrives through PrismML's next upstream merge. Re-checked 2026-11-21: PrismML's files differ from upstream's pre-refactor base by 886 (`dflash.cpp`), 575 (`dspark.cpp`) and 1907 (`speculative.cpp`) lines, no PrismML branch carries the refactor yet, and there is no DFlash drafter here to test a port with (serving uses MTP + ngram); the arch KV / tensor names of LiliCorr are in, the graph builders and spec types are not |
 | fused GDN probes | removed upstream | PrismML's GDN raw-gate/replay paths read `cparams.fused_gdn_*` | none |
 
 ## Merge losses found afterwards
