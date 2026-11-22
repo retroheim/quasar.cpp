@@ -293,6 +293,15 @@ AVX2 dot product and every CUDA kernel use the rounded codebook `iq6nl_values` (
 dequantizer now reads the codebook. Besides GET_ROWS this changes requantizing from iq6_k and the scalar (non-AVX2)
 CPU vec_dot, which dequantizes through it. GET_ROWS 392/392, every iq6_k case 50/50, test-quantize-fns passes.
 
+### SET_ROWS -> PQ2_0M on CUDA (2026-11-22)
+
+The "flaky SET_ROWS bf16 -> pq2_0m tie" was CUDA's PQ2_0M block quantizer rounding differently from
+`quantize_row_pq2_0m_ref`: under `-use_fast_math` its two divisions were approximate, and `(int)(x*id + 0.5f)` was
+contracted into an FMA, against the CPU's correctly rounded `roundf((x - min) * (1/d))`. With only 4 levels, many inputs
+(bf16 K/V above all) sit exactly on a .5 boundary, so an ulp picked the other level. The quantizer now uses `__fdiv_rn`,
+`__frcp_rn`, `__fmul_rn` and `roundf`. SET_ROWS `type_dst=pq2_0m`, 40 runs each: 12 of 548 cases failed before, 0 of
+560 after.
+
 ### Vulkan and ROCm
 
 Built here: Vulkan (glslc from shaderc 2026.1) and `ggml-hip` for gfx1201 (ROCm 7.2.3), both clean. CPU + CUDA builds

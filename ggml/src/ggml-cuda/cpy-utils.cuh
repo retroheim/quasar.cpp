@@ -196,15 +196,18 @@ static __device__ void quantize_f32_pq2_0m_block(const float * __restrict__ x, b
         if (v < vmin) vmin = v;
         if (v > vmax) vmax = v;
     }
-    const float d  = (vmax - vmin) / 3.0f;
-    const float id = d ? 1.0f/d : 0.0f;
+    // Same arithmetic as quantize_row_pq2_0m_ref, rounding included: -use_fast_math would turn the divisions into
+    // approximate ones and contract the product into an FMA, and the 4-level grid puts many inputs (bf16 K/V above
+    // all) exactly on a .5 boundary, where an ulp decides the level the CPU picks differently.
+    const float d  = __fdiv_rn(vmax - vmin, 3.0f);
+    const float id = d ? __frcp_rn(d) : 0.0f;
     y->d = d;
     y->m = vmin;
     for (int j = 0; j < QK_PQ2_0/4; ++j) {
         uint8_t byte = 0;
         for (int k = 0; k < 4; ++k) {
-            const float xv = (x[j*4 + k] - vmin)*id;
-            int q = (int)(xv + 0.5f);
+            const float xv = __fmul_rn(x[j*4 + k] - vmin, id);
+            int q = (int)roundf(xv);
             if (q < 0) q = 0;
             if (q > 3) q = 3;
             byte |= (uint8_t)q << (k*2);
