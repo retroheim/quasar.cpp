@@ -182,7 +182,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+        const std::function<void(const server_prompt &)> & make_room) {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
@@ -231,50 +232,45 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         const int64_t t_start = ggml_time_us();
 
-        {
-            auto & data = it_best->data.main;
+        // quasar [TAG_QUASAR_UNIFIED_RESTORE]: take the entry out of the list first, so the states
+        // that make_room saves cannot evict it, and put it back whole if a restore fails
+        server_prompt_cache_state best = std::move(*it_best);
+        states.erase(it_best);
 
-            const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
-            if (n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
-
-                return false;
-            }
-
-            data.clear();
-            data.shrink_to_fit();
+        if (make_room) {
+            make_room(best.prompt);
         }
 
-        {
-            auto & data = it_best->data.drft;
-
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
-                if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    return false;
-                }
-
-                data.clear();
-                data.shrink_to_fit();
+        const auto restore = [&](llama_context * ctx, const common_state_data & data) {
+            const size_t size = data.size();
+            const size_t n = llama_state_seq_set_data_ext(ctx, data.data(), size, id_slot, 0);
+            if (n != size) {
+                SRV_WRN("failed to restore state with size %zu\n", size);
+                return false;
             }
+            return true;
+        };
+
+        bool ok = restore(ctx_tgt, best.data.main);
+        if (ok && !best.data.drft.empty()) {
+            GGML_ASSERT(ctx_dft);
+            ok = restore(ctx_dft, best.data.drft);
+        }
+
+        if (!ok) {
+            states.push_back(std::move(best));
+
+            return false;
         }
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
 
         // the whole cached prompt is a prefix of the new one
-        if (lcp_best == (int) it_best->prompt.tokens.size()) {
+        if (lcp_best == (int) best.prompt.tokens.size()) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = std::move(it_best->prompt);
-
-        states.erase(it_best);
+        prompt = std::move(best.prompt);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }

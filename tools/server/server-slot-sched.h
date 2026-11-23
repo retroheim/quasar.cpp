@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <vector>
@@ -112,7 +113,11 @@ struct server_prompt_cache {
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // make_room: called with the entry to restore once it is out of the list, so whatever the caller
+    //            saves to the cache to free memory cannot evict it [TAG_QUASAR_UNIFIED_RESTORE]
+    // returns false if a restore failed, the entry is then back in the cache
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+              const std::function<void(const server_prompt &)> & make_room = {});
 
     void update();
 };

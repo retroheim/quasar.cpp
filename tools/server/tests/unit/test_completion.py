@@ -470,6 +470,50 @@ def test_completion_unified(n_ctx, n_slots, n_predict_vals, expected_success):
                 assert res.body["timings"]["predicted_n"] == n_predict
 
 
+# quasar [TAG_QUASAR_UNIFIED_RESTORE]: an agent harness alternates an agent prompt and a compaction
+# prompt over two slots. with a unified KV cache the two prompts do not fit together, so the agent
+# prompt goes to the RAM cache while the other one runs, and it must restore while the other slot
+# still holds its cells, with or without --cache-idle-slots
+@pytest.mark.parametrize("cache_idle_slots", [True, False])
+def test_completion_unified_restore_beside_idle_slot(cache_idle_slots):
+    global server
+    server.n_slots = 2
+    server.kv_unified = True
+    server.n_ctx = 512
+    server.cache_ram = 64
+    server.no_cache_idle_slots = not cache_idle_slots
+    server.temperature = 0.0
+    server.start()
+
+    def tokenize(content):
+        res = server.make_request("POST", "/tokenize", data={"content": content})
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    def complete(prompt):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 4,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]
+
+    n = 300
+    agent = tokenize("The quick brown fox jumps over the lazy dog. " * 60)[:n]
+    other = tokenize("Seven tiny robots repaired the broken lighthouse lens. " * 60)[:n]
+    more  = tokenize(" Then the farmer counted his sheep.")
+    assert len(agent) == n and len(other) == n
+
+    complete(agent)
+    complete(other)
+
+    # a hybrid model restores the checkpoint a few tokens before the end of the cached prompt;
+    # without the restore, the whole prompt is processed again (cache_n = 0)
+    timings = complete(agent + more)
+    assert timings["cache_n"] > n // 2
+
+
 @pytest.mark.parametrize(
     "prompt,n_predict,response_fields",
     [

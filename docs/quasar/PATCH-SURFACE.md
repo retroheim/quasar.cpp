@@ -98,6 +98,14 @@ Every line we change in a file owned by a source fork is a potential conflict on
   `server-context.cpp` the `ckpt_spill` member, `spill_checkpoint()` calls in `create_checkpoint()`
   and the disk lookup in the checkpoint search of `update_slots()` (the `it` -> `ckpt` pointer
   rewrite). Default off; with the flag unset every hook is a no-op.
+- **Prompt cache restore beside idle slots** (own, `[TAG_QUASAR_UNIFIED_RESTORE]`): with `--kv-unified`
+  a restore from the RAM cache needs cells the idle slots hold. `server_prompt_cache::load()` in
+  `tools/server/server-slot-sched.{h,cpp}` takes the entry out of `states` before restoring, calls the
+  caller's `make_room` callback (which saves and clears the idle slots when the cells would not fit), and
+  puts the entry back whole when a restore fails. In `server-context.cpp`: the callback and one retry in
+  `update_prompt_cache()`, `clear_idle_slots_for_restore()`, the clear of the slot after any failed
+  restore, and the save before the purge in `try_clear_idle_slots()`. Test
+  `test_completion_unified_restore_beside_idle_slot`. Keep the hooks on a sync.
 - **EOG text stays out of the response** (ik_llama.cpp #2828): `process_token()` in
   `tools/server/server-context.cpp` clears `text_to_send` of an end-of-generation token unless it is in
   the request's `preserved_tokens`. Upstream renders the piece with `--special`. Keep the hook on a sync.

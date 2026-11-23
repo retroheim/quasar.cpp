@@ -384,8 +384,9 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new,
+            const std::function<void(const server_prompt &)> & make_room = {}) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, make_room);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1916,16 +1917,51 @@ private:
 
         const bool saved = slot.prompt_save(*prompt_cache);
 
-        // try to restore a better-matching entry (also covers the case where the
-        // save failed transiently but an older entry still matches the new prompt)
-        const bool loaded = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task));
+        // quasar [TAG_QUASAR_UNIFIED_RESTORE]: with a unified KV cache a restore needs free
+        // cells that the idle slots may hold. two agent prompts of more than n_ctx/2 tokens
+        // (an agent turn, then a compaction request on the other slot) made every restore fail
+        // and every turn re-process its whole prompt. the cache calls this once it has taken
+        // the entry to restore out of its list, so saving the idle slots cannot evict it.
+        bool clear_always = false;
+        const auto make_room = [&](const server_prompt & cached) {
+            if (!params_base.kv_unified) {
+                return;
+            }
 
-        // quasar: clear only when the save actually put the state into the cache and
-        // nothing better matched. when the save failed (cannot serialize, budget
-        // alloc failure) and nothing restored, the in-slot state is the only copy
-        // - keep it and let the prefix-reuse path handle the new prompt; clearing
-        // would trade a still-valid state for a full re-prefill.
-        if (saved && !loaded) {
+            // the restore first removes this slot's own cells
+            int32_t n_used = 0;
+            for (const auto & other : slots) {
+                if (other.id != slot.id) {
+                    n_used += other.prompt.n_tokens();
+                }
+            }
+
+            if (clear_always || cached.n_tokens() + n_used > (int32_t) llama_n_ctx(ctx_tgt)) {
+                clear_idle_slots_for_restore(slot);
+            }
+        };
+
+        // try to restore a better-matching entry (also covers the case where the
+        // save failed transiently but an older entry still matches the new prompt).
+        // false means a restore was attempted and failed; true means it succeeded or
+        // nothing in the cache matched better than the slot's own state
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), make_room);
+
+        // the cell estimate missed (e.g. a slot holds more cells than prompt tokens): clear
+        // every idle slot and retry once, the entry went back to the cache on failure
+        const bool has_idle_other = std::any_of(slots.begin(), slots.end(), [&](const server_slot & other) {
+            return other.id != slot.id && !other.is_processing() && other.prompt.n_tokens() > 0;
+        });
+        if (!loaded && params_base.kv_unified && has_idle_other) {
+            clear_always = true;
+            loaded = slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task), make_room);
+        }
+
+        // a failed restore can leave part of a cached state in the sequence (the attention cells
+        // are replaced before the recurrent state is read, the draft after the target), so the
+        // slot is cleared even when its own state could not be saved. when nothing was
+        // restored and nothing failed, the slot keeps its state for the prefix-reuse path.
+        if (!loaded) {
             slot.prompt_clear();
         }
 
@@ -1934,6 +1970,32 @@ private:
         }
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+    }
+
+    // quasar [TAG_QUASAR_UNIFIED_RESTORE]: save the idle slots other than slot_keep to the prompt
+    // cache and clear them, so a restore into a unified KV cache finds its cells free.
+    // returns true if at least one slot was cleared
+    bool clear_idle_slots_for_restore(const server_slot & slot_keep) {
+        bool res = false;
+
+        for (auto & slot : slots) {
+            if (slot.id == slot_keep.id || slot.is_processing() || slot.prompt.n_tokens() == 0) {
+                continue;
+            }
+
+            // the save is skipped when the cache already holds this prompt
+            if (slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+
+            SLT_TRC(slot, "clearing idle slot with %d tokens to make room for a prompt cache restore\n", slot.prompt.n_tokens());
+
+            slot.prompt_clear();
+
+            res = true;
+        }
+
+        return res;
     }
 
     // return true if at least one slot has been cleared
@@ -1955,6 +2017,12 @@ private:
 
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
+
+                // quasar [TAG_QUASAR_UNIFIED_RESTORE]: keep a RAM copy, so the next request with
+                // this prompt restores it instead of processing it again
+                if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
 
                 slot.prompt_clear();
 
