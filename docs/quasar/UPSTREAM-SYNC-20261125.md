@@ -51,10 +51,10 @@ is smaller after PrismML absorbs it; otherwise do it in a GPU window.
 - CPU build and ctest: see the commit message of the sync's last commit. Known environment-only failures:
   test-tokenizers-ggml-vocabs (vocab files), test-jinja-py (jinja2), test-conversion-fp8 (numpy),
   test-kv-cache-scales (torch).
-- **test-llama-context: qwen35-dense `replay` fails under `fill 0xff` on main too** (multi-seq split replay
-  logits inf; 0x00 and 0x3e fills match exactly, so unwritten memory is multiplied by a zero mask somewhere in
-  the rollback/replay of the GDN state). Pre-existing, Bonsai's architecture. Upstream #31669 (GDN replay
-  instead of rollback, in the deferred ggml range) rewrote this path and this test: check it with that merge.
+- **test-llama-context: qwen35-dense `replay` failed under `fill 0xff`, on main too; fixed** (aa1491ef6). The
+  GDN rows mode (`build_rs_cache_view`) zeroed the `rs_z` state row with a scale by 0, which keeps NaN; it now
+  uses `ggml_fill_inplace` like `build_rs`. Upstream at 8d60873df and at master pass the same case (no rows mode
+  there). The whole test passes.
 - Server unit tests of the quasar patches (stream headers, unified admission, effort mapping, short slot match,
   unified restore, sleep cache): pass on the merged tree.
 - CUDA sm_86 (ggml-cuda, llama-server, test-backend-ops), Vulkan (same targets) and HIP gfx1201 (ggml-hip):
