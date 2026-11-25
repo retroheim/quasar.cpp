@@ -35,7 +35,8 @@ admission stays removed (quasar residency owns expert placement).
 
 **Found and fixed while building:** two union resolutions had dropped a closing token. `mmq.cu` lost the
 `break` after the TQ3_1S case (TQ3_1S would have fallen into the PQ1_0 kernel); test-backend-ops lost a
-closing brace. Merge-loss audit (lines only quasar had, gone after the merge): every hit is a deliberate
+closing brace. TheTom's TQ3_4S MMQ tile loader was written against the old loader signature; it now takes
+quasar's `x_gate` argument and `GGML_PREC_Q8` config getters, as the TQ3_1S loader does. Merge-loss audit (lines only quasar had, gone after the merge): every hit is a deliberate
 resolution or a line its upstream removed.
 
 ## ggml master: deferred
@@ -56,7 +57,8 @@ is smaller after PrismML absorbs it; otherwise do it in a GPU window.
   instead of rollback, in the deferred ggml range) rewrote this path and this test: check it with that merge.
 - Server unit tests of the quasar patches (stream headers, unified admission, effort mapping, short slot match,
   unified restore, sleep cache): pass on the merged tree.
-- CUDA sm_86, Vulkan and HIP gfx1201: compile checks. Nothing was run on a GPU; GPU validation
+- CUDA sm_86 (ggml-cuda, llama-server, test-backend-ops), Vulkan (same targets) and HIP gfx1201 (ggml-hip):
+  compile clean. Nothing was run on a GPU; GPU validation
   (test-backend-ops CUDA and Vulkan on the A4000, TQ3_4S, PQ1_0 kernels, Bonsai KLD) is pending.
 
 ## ik_llama.cpp triage (162147322)
