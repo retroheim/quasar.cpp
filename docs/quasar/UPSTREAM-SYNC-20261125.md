@@ -51,8 +51,9 @@ is smaller after PrismML absorbs it; otherwise do it in a GPU window.
   test-tokenizers-ggml-vocabs (vocab files), test-jinja-py (jinja2), test-conversion-fp8 (numpy),
   test-kv-cache-scales (torch).
 - **test-llama-context: qwen35-dense `replay` fails under `fill 0xff` on main too** (multi-seq split replay
-  logits inf): the multi-sequence split replay reads a buffer it never wrote. Pre-existing, Bonsai's
-  architecture; to investigate.
+  logits inf; 0x00 and 0x3e fills match exactly, so unwritten memory is multiplied by a zero mask somewhere in
+  the rollback/replay of the GDN state). Pre-existing, Bonsai's architecture. Upstream #31669 (GDN replay
+  instead of rollback, in the deferred ggml range) rewrote this path and this test: check it with that merge.
 - Server unit tests of the quasar patches (stream headers, unified admission, effort mapping, short slot match,
   unified restore, sleep cache): pass on the merged tree.
 - CUDA sm_86, Vulkan and HIP gfx1201: compile checks. Nothing was run on a GPU; GPU validation
