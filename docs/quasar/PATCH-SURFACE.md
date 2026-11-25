@@ -134,6 +134,13 @@ Every line we change in a file owned by a source fork is a potential conflict on
   tokens: 7 minutes on a 9070 XT, half an hour on an A4000). `handle_sleeping_state()` now saves the slots
   to the prompt cache before `destroy()`, and `load_model()` keeps an existing cache (same model, same
   params, host memory only). Test `test_server_sleep_keeps_prompt_cache`.
+- **A failed wake stays asleep** (own, `[TAG_QUASAR_SLEEP_WAKE_FAIL]`): upstream aborts with "failed to
+  reload model after sleeping" when the wake cannot load the model (a game holding the 9070 XT's VRAM).
+  `handle_sleeping_state()` frees the partial load and returns false; sleep callbacks return bool, and
+  `server_queue::start_loop()` then stays asleep and counts the failure, so `wait_until_no_sleep()` returns
+  false and `server_res_generator` throws `server_unavailable_error` (`server-common.h`), which `ex_wrapper`
+  in `server.cpp` answers with 503 (the realtime socket gets an error event). The next request tries again.
+  Test `test_server_sleep_wake_failure_stays_asleep`.
 - **Prompt divergence log** (own, `[TAG_QUASAR_PROMPT_DIVERGENCE]`): `log_prompt_divergence()` in
   `server-context.cpp`, called once per launched task: a prompt of 8K+ tokens that keeps less than half of
   the best match among the slots and the prompt cache logs the position and the text on both sides, so a

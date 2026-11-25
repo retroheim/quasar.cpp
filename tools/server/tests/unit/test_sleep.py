@@ -191,3 +191,40 @@ def test_server_sleep_token_counting_wake():
     assert res.status_code == 200
     assert res.body["input_tokens"] > 0
     assert is_sleeping(server) == False
+
+
+# quasar [TAG_QUASAR_SLEEP_WAKE_FAIL]: a wake that cannot reload the model (another process took the VRAM)
+# answers 503 and stays asleep instead of aborting; the next request tries again
+def test_server_sleep_wake_failure_stays_asleep():
+    import shutil
+    import tempfile
+    global server
+    server.start()
+    src = server.make_request("GET", "/props").body["model_path"]
+    server.stop()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        model = os.path.join(tmp, "model.gguf")
+        hidden = os.path.join(tmp, "hidden.gguf")
+        shutil.copyfile(src, model)
+        server.model_hf_repo = None
+        server.model_hf_file = None
+        server.model_file = model
+        server.sleep_idle_seconds = 1
+        server.start()
+
+        wait_for_sleep(server)
+        os.rename(model, hidden)
+
+        for _ in range(2):
+            res = server.make_request("POST", "/completion", data={"n_predict": 1, "prompt": "Hello"})
+            assert res.status_code == 503, res.body
+            assert res.body["error"]["type"] == "unavailable_error"
+            assert is_sleeping(server)
+            assert server.make_request("GET", "/health").status_code == 200
+
+        os.rename(hidden, model)
+        res = server.make_request("POST", "/completion", data={"n_predict": 1, "prompt": "Hello"})
+        assert res.status_code == 200
+        assert is_sleeping(server) == False
+        server.stop()

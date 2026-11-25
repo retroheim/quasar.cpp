@@ -69,6 +69,11 @@ enum error_type {
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
 };
 
+// thrown by a handler that cannot run now, answered with ERROR_TYPE_UNAVAILABLE (503)
+struct server_unavailable_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // thin wrapper around common_grammar_trigger with (de)serialization functions
 struct server_grammar_trigger {
     common_grammar_trigger value;
