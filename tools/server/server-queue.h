@@ -20,6 +20,7 @@ private:
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
+    int64_t n_wake_failed = 0; // quasar [TAG_QUASAR_SLEEP_WAKE_FAIL]
 
     // queues
     std::deque<server_task> queue_tasks;
@@ -45,7 +46,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
-    std::vector<std::function<void(bool)>>    callback_sleeping_state;
+    std::vector<std::function<bool(bool)>>    callback_sleeping_state;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -69,7 +70,8 @@ public:
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
     // the server then stays awake until the caller calls release_inflight()
-    void wait_until_no_sleep();
+    // returns false if the wake failed: the server stays asleep and the caller must not call release_inflight()
+    bool wait_until_no_sleep();
 
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
@@ -95,7 +97,7 @@ public:
      * - Call callback_sleeping_state(true)
      * - Wait until req_stop_sleeping is set to true
      * - Call callback_sleeping_state(false)
-     * - Exit sleeping state
+     * - Exit sleeping state; if a callback returns false, stay asleep and wait again
      */
     void start_loop(int64_t idle_sleep_ms = -1);
 
@@ -136,8 +138,9 @@ public:
     // for example: register order cb0, cb1, cb2
     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
     // leaving sleep: cb2(false) --> cb1(false) --> cb0(false) --> queue.sleeping = false
+    // a callback returns false if it cannot leave sleep; the callbacks that already left are put back to sleep
     // note: caller will hold mutex_tasks while calling the callbacks
-    void on_sleeping_state(std::function<void(bool)> callback) {
+    void on_sleeping_state(std::function<bool(bool)> callback) {
         callback_sleeping_state.push_back(std::move(callback));
     }
 

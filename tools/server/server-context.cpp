@@ -1188,7 +1188,8 @@ private:
         mctx = nullptr;
     }
 
-    void handle_sleeping_state(bool new_state) {
+    // returns false if the model could not be reloaded, the server then stays asleep
+    bool handle_sleeping_state(bool new_state) {
         GGML_ASSERT(sleeping != new_state);
         if (new_state) {
             if (callback_state) {
@@ -1211,10 +1212,18 @@ private:
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
-                GGML_ABORT("failed to reload model after sleeping");
+                // quasar [TAG_QUASAR_SLEEP_WAKE_FAIL]: e.g. another process holds the VRAM; free the partial load,
+                // stay asleep and let the next request try again
+                SRV_ERR("%s", "failed to reload model after sleeping, staying asleep\n");
+                destroy();
+                if (callback_state) {
+                    callback_state(SERVER_STATE_SLEEPING, {});
+                }
+                return false;
             }
         }
         sleeping = new_state;
+        return true;
     }
 
     struct load_progress_data {
@@ -1778,7 +1787,7 @@ private:
             update_slots();
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
-            handle_sleeping_state(sleeping);
+            return handle_sleeping_state(sleeping);
         });
 
         metrics.init();
@@ -5643,7 +5652,10 @@ struct server_res_generator : server_res_spipe {
         // fast path in case sleeping is disabled
         bypass_sleep |= sleep_idle_seconds < 0;
         if (!bypass_sleep) {
-            queue_tasks.wait_until_no_sleep();
+            if (!queue_tasks.wait_until_no_sleep()) {
+                // quasar [TAG_QUASAR_SLEEP_WAKE_FAIL]: the handler must not reach the freed model
+                throw server_unavailable_error("the model could not be reloaded after sleeping, try again later");
+            }
             queue_awake = &queue_tasks;
         }
     }
@@ -5993,6 +6005,7 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
     //       so that on sleep phase, the callback is called before ctx is destroyed
     queue_tasks.on_sleeping_state([this](bool is_sleeping) {
         update_cached_responses(is_sleeping);
+        return true;
     });
 }
 
@@ -6538,7 +6551,14 @@ void server_routes::init_routes() {
     // input_audio_buffer.commit with "final": true ends the input, closing the socket also ends it
     this->ws_realtime = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
         // make sure sleep state is handled by create_response()
-        auto res = create_response();
+        std::unique_ptr<server_res_generator> res;
+        try {
+            res = create_response();
+        } catch (const server_unavailable_error & e) {
+            conn.send(safe_json_to_str({{"type", "error"}, {"error", {{"type", "unavailable_error"}, {"message", e.what()}}}}));
+            conn.close();
+            return;
+        }
 
         auto send_event = [&conn](json ev) {
             ev["event_id"] = "event_" + random_string();

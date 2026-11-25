@@ -321,6 +321,8 @@ Call stack on waking up:
     - nothing to do, the cache is only read during sleep
 - `sleeping = false` --> `notify_all` unblocks the HTTP thread, the request is handled as usual
 
+If `load_model()` fails on wake (e.g. another process holds the VRAM), `handle_sleeping_state` frees the partial load and returns false: the queue stays asleep, `wait_until_no_sleep` returns false, and the `server_res_generator` constructor throws `server_unavailable_error`, which `ex_wrapper` answers with 503. The next request tries to wake the server again.
+
 Endpoints created with `create_response(true)` (`/health`, `/props`, `/models`, `/metrics`) skip `wait_until_no_sleep`, so they answer from the cached responses instead of waking the server.
 
 IMPORTANT: any handler that touches the model or contexts (`ctx_server.mctx`, `ctx_server.vocab`, etc.) must call `create_response()` before that access, and keep the returned object alive until it is done with them. While sleeping, these pointers are freed, so using them before waking up leads to a crash. The returned object also holds an inflight count (released in its destructor) that prevents the server from going back to sleep. This applies to every route type, not only HTTP routes: for example, the `/v1/realtime` websocket handler calls `create_response()` first and holds it for the whole session.
