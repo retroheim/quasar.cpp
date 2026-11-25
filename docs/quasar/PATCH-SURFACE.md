@@ -150,6 +150,11 @@ Every line we change in a file owned by a source fork is a potential conflict on
 - **EOG text stays out of the response** (ik_llama.cpp #2828): `process_token()` in
   `tools/server/server-context.cpp` clears `text_to_send` of an end-of-generation token unless it is in
   the request's `preserved_tokens`. Upstream renders the piece with `--special`. Keep the hook on a sync.
+- **Stop inside an accepted draft** (upstream #32771, open, ported as is on 2026-11-25): accepted draft
+  tokens were cached before `process_token()` ran, so a stop at one of them left the stop token and the
+  tokens after it in the slot, and the next turn diverged there. The speculative accept step in
+  `server-context.cpp` now trims them and calls `seq_rm` once, at the final position. When upstream merges
+  #32771, take its version.
 - **Draft offload reset** (ik_llama.cpp #2838): `common_speculative_reset_draft_offload_defaults()` in
   `common/speculative.{h,cpp}`, called by `common_base_params_to_speculative()` and by
   `examples/speculative/speculative.cpp`; test `tests/test-speculative-draft-params.cpp`.
