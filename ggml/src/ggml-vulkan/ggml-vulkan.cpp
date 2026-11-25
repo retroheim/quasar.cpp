@@ -1419,10 +1419,14 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     if (path == FA_COOPMAT2 && k_type == GGML_TYPE_BF16 && !device->coopmat2_bf16_support) {
         path = FA_COOPMAT1;
     }
-    // the coopmat2 shader has no TurboQuant or PQ2_0M decode; the scalar/coopmat1 shaders do (dequantize4).
+    // the coopmat2 shader has no PQ2_0M decode; the scalar/coopmat1 shaders do (dequantize4).
     // PQ2_0M (PrismML #428) gave inf on every coopmat2 case on an RTX A4000 and passes on the other two paths.
+    // quasar [TAG_QUASAR_VK_TURBO_CM2]: turbo2/3/4 have cm2 decoders (dequantFuncTURBO*_0 in
+    // dequant_funcs_cm2.glsl, d22423847 + 6fd68818b); this gate came from a branch without them, where turbo
+    // K/V read as zero. Without cm2 an NVIDIA card runs turbo K/V through coopmat1 (Br=16), and prefill fell
+    // from 205 to 38 t/s by 140K on an A4000 (RX 9070 XT: 486 -> 234).
     auto no_cm2_decode = [](ggml_type t) {
-        return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 || t == GGML_TYPE_PQ2_0M;
+        return t == GGML_TYPE_PQ2_0M;
     };
     if (path == FA_COOPMAT2 && (no_cm2_decode(k_type) || no_cm2_decode(v_type))) {
         path = device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
@@ -1697,8 +1701,15 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
 }
 
 // CM2 uses narrow tiles for 5 <= N <= 32; CM1 uses them for 9 <= N <= 32.
-static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
-    return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
+// quasar [TAG_QUASAR_VK_PRISM_MATVEC]: on coopmat2 a matmul of 5+ rows leaves mat-vec for the cm2 matmul,
+// but the prism types (PTQ1_0, PQ2_0) have no cm2 decoder: that path dequantizes the whole weight to f16
+// first. Two slots verifying MTP drafts are 6 rows, so every such step re-expanded every weight, and the
+// LM head of Bonsai 2 27B alone is 2425 MiB (5120 x 248320 x f16), which ran out of VRAM at 160K context.
+// Keep up to mul_mat_vec_max_cols rows on mat-vec for those types (GGML_VK_DISABLE_NARROW_MUL_MAT=1 did
+// this for every type).
+static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device, ggml_type type_a) {
+    const bool cm2_decodes_a = type_a != GGML_TYPE_PTQ1_0 && type_a != GGML_TYPE_PQ2_0;
+    return device->coopmat2 && !device->disable_narrow_mul_mat && cm2_decodes_a ? 4u : mul_mat_vec_max_cols;
 }
 
 static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2) {
@@ -8666,7 +8677,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
-    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1)) &&
+    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device, src0->type) && src1->ne[2] * src1->ne[3] == 1)) &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
@@ -18764,7 +18775,7 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
         const uint64_t k     = node->src[1]->ne[0];
         const uint64_t batch = node->ne[2] * node->ne[3];
         std::string    name  = ggml_op_name(node->op);
-        if ((node->op == GGML_OP_MUL_MAT && n <= ggml_vk_mul_mat_vec_max_cols(device)) ||
+        if ((node->op == GGML_OP_MUL_MAT && n <= ggml_vk_mul_mat_vec_max_cols(device, node->src[0]->type)) ||
             (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] == 1)) {
             name += "_VEC";
         }
