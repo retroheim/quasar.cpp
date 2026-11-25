@@ -41,6 +41,6 @@
 #define GGML_TYPE_TQ3_4S   53u
 #define GGML_TYPE_TURBO2_0 132u
 // Prism min/max KV type (PrismML #428). PrismML uses 145, which is ik_llama.cpp IQ2_KS in this tree; KV-only, so the id never reaches a GGUF
-#define GGML_TYPE_PQ2_0M  159u
+#define GGML_TYPE_PQ2_0M  96u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

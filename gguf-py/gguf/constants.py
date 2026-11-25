@@ -7451,7 +7451,7 @@ class GGMLQuantizationType(IntEnum):
     Q5_CR   = 49
     Q6_CR   = 50
     TQ3_4S  = 53
-    PQ1_0   = 160  # PrismML: 144, which is IQ4_KS here
+    PQ1_0   = 95   # PrismML: 144, which is IQ4_KS here
 
 
 class ExpertGatingFuncType(IntEnum):

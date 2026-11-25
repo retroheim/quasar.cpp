@@ -15828,6 +15828,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int n_used : {2, 4}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, n_used, false, 67, 1, 2*ggml_blck_size(type_a)));
         }
+    }
+
     // TQ3_4S at Qwen3.8-Flash-Next's expert shapes: 512 experts, gate/up [2560 x 640] and down
     // [640 x 2560]. A 640-value row is five 128-value super-blocks, so the MMQ prefill tile, which
     // covers two super-blocks, runs one past the end of every row; n spans the decode matvec,

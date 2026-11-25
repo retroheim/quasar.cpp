@@ -2,8 +2,8 @@
 # Updated by scripts/sync-upstreams.sh after a successful merge (merge sources)
 # or with `scripts/sync-upstreams.sh ack <name>` (watch-only sources).
 # format: name sha date
-prismml    d12ca13bb9f2136c8e03bfceccf20b06d115fc52 2026-11-21
-turboquant 50b4aa28b30069d8750f7d1856b1fed56fc7bd5a 2026-11-21
+prismml    856b1529e6a7c6263f16833a3ccea3c5ce7be8ee 2026-11-25
+turboquant f7c3638e83ff6ee2c8c1ccd7db642dbe2360eccf 2026-11-25
 ggml       8d60873dfb8619f2b5ed31adfbab07cccb40db5c 2026-11-22
-ik_llama   11f5e7cf62dbf5132681a6178eceb6e759295f78 2026-11-22
-inferssd   910afae91c3c2578f890df7ffd9a1e55b6237680 2026-11-22
+ik_llama   16214732274e07ae9e7c1cda30d52c5b7f5f8718 2026-11-25
+inferssd   897592f4684483337ca31bb7e733a4d293731013 2026-11-25

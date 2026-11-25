@@ -6,7 +6,7 @@
 // vulkan-shaders/ggml_type_ids.glsl repeats the ids of the fork's types for the shaders; keep them in step with ggml.h
 static_assert(GGML_TYPE_TURBO3_0 == 44 && GGML_TYPE_TQ3_1S == 45 && GGML_TYPE_TQ4_1S == 46 && GGML_TYPE_TURBO4_0 == 47 &&
               GGML_TYPE_TURBO5_0 == 51 && GGML_TYPE_TURBO6_0 == 52 && GGML_TYPE_TQ3_4S == 53 &&
-              GGML_TYPE_TURBO2_0 == 132 && GGML_TYPE_PQ2_0M == 159,
+              GGML_TYPE_TURBO2_0 == 132 && GGML_TYPE_PQ2_0M == 96,
               "a ggml_type id changed: update vulkan-shaders/ggml_type_ids.glsl");
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {

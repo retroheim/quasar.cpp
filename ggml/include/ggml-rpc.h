@@ -8,7 +8,7 @@ extern "C" {
 
 #define RPC_PROTO_MAJOR_VERSION    10
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    6 // 6: ggml_type 53 is TQ3_4S, TURBO2_0 moved to 132
+#define RPC_PROTO_PATCH_VERSION    7 // 6: ggml_type 53 is TQ3_4S, TURBO2_0 moved to 132; 7: PQ2_0M 159 -> 96, PQ1_0 = 95
 
 #ifdef  __cplusplus
 // 102 = upstream 101 + PrismML GATED_DELTA_NET_REPLAY (TheTom TURBO_WHT is expressed with upstream FWHT ops since patch 4)

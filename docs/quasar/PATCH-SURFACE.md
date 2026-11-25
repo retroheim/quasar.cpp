@@ -139,13 +139,14 @@ Every line we change in a file owned by a source fork is a potential conflict on
   the best match among the slots and the prompt cache logs the position and the text on both sides, so a
   client rewriting an early part of its prompt shows up in the log (one opencode turn kept 3725 of 161609
   cached tokens).
-- **Cache consulted on a short slot match** (own, `[TAG_QUASAR_CACHE_SHORT_MATCH]`): `select()` in
-  `server-slot-sched.cpp` went to the prompt cache only when the chosen slot would lose most of its own
-  tokens (`f_keep < 0.5`). An agent's subagents share its long system prompt and add little, so a slot one
-  of them ran matched the agent's next prompt on that prefix only (12K of 102K tokens, above the 0.1
-  similarity threshold) while keeping nearly all its tokens: the cache was skipped and the agent
-  re-processed 90K tokens three times. The cache is now also consulted when the slot covers less than half
-  of the new prompt (`f_sim < 0.5`). Test `test_completion_cache_beats_short_slot_match`.
+- **Cache consulted when it holds a better entry** (upstream #28992 via PrismML 83b7043be; replaced
+  `[TAG_QUASAR_CACHE_SHORT_MATCH]` in the 2026-11-25 sync): `select()` in `server-slot-sched.cpp` reads the prompt
+  cache only when the chosen slot would lose most of its own tokens, so after a subagent (whose prompt is mostly
+  the agent's shared system prompt) the agent re-processed 90K tokens. `server_prompt_cache::find_better()` /
+  `has_better()` (quasar's selection loop with the lora filter and reasoning-aware matching, factored out of
+  `load()`) let the task launch in `server-context.cpp` run the cache update whenever the cache holds a better
+  match. Test `test_completion_cache_beats_short_slot_match`. On a ggml sync, upstream's version lands in its own
+  `server-slot-sched.cpp`: keep quasar's.
 - **EOG text stays out of the response** (ik_llama.cpp #2828): `process_token()` in
   `tools/server/server-context.cpp` clears `text_to_send` of an end-of-generation token unless it is in
   the request's `preserved_tokens`. Upstream renders the piece with `--special`. Keep the hook on a sync.
@@ -222,6 +223,8 @@ from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
 | 48–50 | Q8_CR, Q5_CR, Q6_CR | TheTom ConvRot | yes |
 | 51, 52 | TURBO5_0, TURBO6_0 | TheTom | runtime KV only |
 | 53 | TQ3_4S (TQ3_1S indices, 6-bit sub-scales, block 128) | TheTom | yes |
+| 95 | PQ1_0 (Prism Q1_0 binary codec, group 64) | PrismML (144 there, which is IQ4_KS here; `gguf.cpp` maps type 144 in a file with `general.file_type` 144 to 95) | yes |
+| 96 | PQ2_0M (Prism min/max Q2_0, group 128) | PrismML (145 there, which is IQ2_KS here); 159 until 2026-11-25, which is ik Q1_0_G128_R8 | runtime KV only |
 | 132 | TURBO2_0 | TheTom (43 there, which is upstream F8_E4M3); 53 until 2026-11-22, when TheTom gave 53 to TQ3_4S | runtime KV only |
 | 133 | Q6_0 | ik_llama (planned, `feat/ik-ports`) | yes |
 | 137–141 | IQ2_K, IQ3_K, IQ4_K, IQ5_K, IQ6_K | ik_llama (planned) | yes |
@@ -237,7 +240,7 @@ from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
 | 158 | IQ1_KT (trellis) | ik_llama | yes |
 | 159-161 | *refused at load*: ik Q1_0_G128_R8, PQ2_0_R8, PTQ1_0_R8 (row-interleaved repacks) | ik_llama | no |
 | 162-168 | *reserved, refused at load*: ik TQK6, TQK7, TQ2_T, TQP5-7 (runtime ids of the Agention trellis types) and **168 NVFP4_KS** (NVFP4 blocks behind a float row scale; `docs/quasar/IK-TRIAGE-W2-QUANT.md`). `static_assert(GGML_TYPE_COUNT <= 162)` in `gguf.cpp` keeps a new type from taking one | ik_llama | no |
-| | COUNT 144 today → 159 with the ik types | | |
+| | COUNT 159 | | |
 
 ik_llama runtime-only types (97–99, 136, 147–151) and repacked `_R*` types are never written to or
 read from GGUF. Known-but-unsupported ik IDs must fail with a clear error at load.
@@ -245,7 +248,8 @@ read from GGUF. Known-but-unsupported ik IDs must fail with a clear error at loa
 Other enums:
 
 - `ggml_ftype`: PrismML PQ2_0 = 128, PTQ1_0 = 129; ConvRot Q8_CR/Q5_CR/Q6_CR = 130–132
-  (29 reserved for upstream F8_E4M3).
+  (29 reserved for upstream F8_E4M3); PQ1_0 = 133 (PrismML 130).
+- `llama_ftype`: PQ1_0 = 144, as in PrismML's `llama.h` (its gguf-py says 130; ours follows the C value).
 - `llama_ftype` for the ik trellis types: IQ1_KT = 156 (ik's value), IQ2_KT/IQ3_KT/IQ4_KT = 164-166 (ik's 151-153 are
   taken by TQ3_1S/TQ4_1S/Q8_CR here; `general.file_type` is display-only).
 - `llama_ftype`: PrismML PQ2_0 = 141, PQ2_0_LEGACY = 142, PTQ1_0 = 143; TheTom TQ3_1S = 150,

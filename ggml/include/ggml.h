@@ -296,13 +296,18 @@ extern "C" {
         GGML_TYPE_IQ3_KS  = 156, // 3.1875 bpw, row scale (f16)
         GGML_TYPE_IQ2_KL  = 157, // 2.6875 bpw, row scale (f16)
         GGML_TYPE_IQ1_KT  = 158, // trellis 1-bit, 1.75 bpw, row scale (f32)
-        // Prism min/max (range-scale) Q2_0, group 128, KV-only (PrismML #428). PrismML numbers it 145, which is
-        // ik_llama.cpp IQ2_KS here (a weight type in GGUFs); as a KV-only type its id is never stored in a model file.
-        GGML_TYPE_PQ2_0M  = 159,
-        // Prism Q1_0 binary codec, group 64 (a weight type). PrismML numbers it 144, which is ik_llama.cpp IQ4_KS
-        // here (published GGUFs): PrismML-made PQ1_0 GGUFs need their tensor type remapped 144 -> 160 to load.
-        GGML_TYPE_PQ1_0   = 160,
-        GGML_TYPE_COUNT   = 161,
+        // 159-161: ik_llama.cpp row-interleaved repacks (Q1_0_G128_R8, PQ2_0_R8, PTQ1_0_R8), refused at load
+
+        // PrismML numbers its newer types 144-145, which are ik_llama.cpp weight types here (IQ4_KS, IQ2_KS).
+        // They take 95-96: below ik_llama.cpp's 97-99, well above upstream's ids (43) and TheTom's (44-53).
+        // Prism Q1_0 binary codec, group 64, a weight type: gguf.cpp maps type 144 in a file whose
+        // general.file_type is PQ1_0 (144 on both sides) to this id.
+        GGML_TYPE_PQ1_0   = 95,
+        // Prism min/max (range-scale) Q2_0, group 128, KV-only (PrismML #428); 159 until 2026-11-25, which is
+        // ik_llama.cpp Q1_0_G128_R8.
+        GGML_TYPE_PQ2_0M  = 96,
+
+        GGML_TYPE_COUNT   = 159,
     };
 
     // [TAG_GGML_PREC]
