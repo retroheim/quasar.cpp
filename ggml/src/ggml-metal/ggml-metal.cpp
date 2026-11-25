@@ -300,6 +300,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
                          tensor->src[0]->type == GGML_TYPE_Q6_CR)) {
                     res += ggml_nbytes(tensor->src[1]);
                 }
+                res += ggml_metal_op_mul_mat_extra_pq2_coef(tensor);
             } break;
         case GGML_OP_MUL_MAT_ID:
             {

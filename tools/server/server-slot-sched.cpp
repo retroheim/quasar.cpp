@@ -182,8 +182,14 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-        const std::function<void(const server_prompt &)> & make_room) {
+// the cached prompt that would replace the slot's: more of the new prompt and more of itself kept
+// (upstream #28992 via PrismML 83b7043be; quasar adds the lora filter and reasoning-aware matching)
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new,
+        const std::vector<common_adapter_lora_info> & lora_new, int * lcp_out) const {
+    if (tokens_new.empty()) {
+        return states.cend();
+    }
+
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
@@ -196,10 +202,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
-    auto it_best = states.end();
+    auto it_best = states.cend();
 
     // find the most similar cached prompt, that would also preserve the most context
-    for (auto it = states.begin(); it != states.end(); ++it) {
+    for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
             continue;
@@ -227,9 +233,27 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
-    if (it_best != states.end()) {
+    if (it_best != states.cend()) {
         SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+    }
+    if (lcp_out) {
+        *lcp_out = lcp_best;
+    }
 
+    return it_best;
+}
+
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+    return find_better(prompt, tokens_new, lora_new, nullptr) != states.cend();
+}
+
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+        const std::function<void(const server_prompt &)> & make_room) {
+    int lcp_best = 0;
+    const auto found = find_better(prompt, tokens_new, lora_new, &lcp_best);
+    auto it_best = states.erase(found, found); // const_iterator -> iterator
+
+    if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
         // quasar [TAG_QUASAR_UNIFIED_RESTORE]: take the entry out of the list first, so the states
@@ -429,12 +453,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            // quasar [TAG_QUASAR_CACHE_SHORT_MATCH]: also when the slot covers less than half of the new
-            // prompt, so the prompt cache gets to offer a better entry. an agent's subagents share its long
-            // system prompt and add little to it: a slot one of them ran matches the agent's next prompt only
-            // on that prefix (12K of 102K tokens) while it keeps nearly all of its own tokens, and the agent
-            // re-processed 90K tokens instead of restoring its cached prompt
-            if (f_keep < 0.5f || f_sim_best < 0.5f) {
+            if (f_keep < 0.5f) {
                 update_cache = true;
             }
         }

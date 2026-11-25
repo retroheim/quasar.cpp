@@ -188,6 +188,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_IQ2_KT   = 164, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ3_KT   = 165, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ4_KT   = 166, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PQ1_0     = 144, // except 1d tensors (Prism group-64 binary, 1.25 bpw; same value as PrismML)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

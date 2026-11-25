@@ -48,6 +48,7 @@ TYPES_MMQ_IQK = [
 
 TYPES_MMQ = [
     "GGML_TYPE_Q1_0",
+    "GGML_TYPE_PQ1_0",
     "GGML_TYPE_Q2_0",
     "GGML_TYPE_PQ2_0",
     "GGML_TYPE_PTQ1_0",

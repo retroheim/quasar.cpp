@@ -7451,6 +7451,7 @@ class GGMLQuantizationType(IntEnum):
     Q5_CR   = 49
     Q6_CR   = 50
     TQ3_4S  = 53
+    PQ1_0   = 160  # PrismML: 144, which is IQ4_KS here
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7535,6 +7536,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_IQ2_KT        = 164  # except 1d tensors (ik_llama.cpp: 151)
     MOSTLY_IQ3_KT        = 165  # except 1d tensors (ik_llama.cpp: 152)
     MOSTLY_IQ4_KT        = 166  # except 1d tensors (ik_llama.cpp: 153)
+    MOSTLY_PQ1_0         = 144  # except 1d tensors (llama.h value; PrismML python says 130)
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -7756,6 +7758,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.IQ2_KT:  (256, 68),
     GGMLQuantizationType.IQ3_KT:  (256, 100),
     GGMLQuantizationType.IQ4_KT:  (256, 128),
+    GGMLQuantizationType.PQ1_0:   (64, 2 + 8),
 }
 
 # row_meta_size from the ggml.c type traits; ggml_row_size() adds it once per row

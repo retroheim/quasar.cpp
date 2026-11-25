@@ -112,6 +112,14 @@ struct server_prompt_cache {
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
+    // the entry load() would restore instead of the slot's own state, or end; lcp_out gets its LCP with tokens_new
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new,
+            const std::vector<common_adapter_lora_info> & lora_new, int * lcp_out) const;
+
+    // the cache holds a better match for tokens_new than prompt (upstream #28992): the slot scheduler then
+    // runs the cache update even when the slot itself would keep most of its tokens
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
+
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
     // make_room: called with the entry to restore once it is out of the list, so whatever the caller
     //            saves to the cache to free memory cannot evict it [TAG_QUASAR_UNIFIED_RESTORE]

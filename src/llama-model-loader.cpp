@@ -117,6 +117,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
         case LLAMA_FTYPE_MOSTLY_PQ2_0: name = LLAMA_FTYPE_PREFIX "PQ2_0 - 2.13 bpw (group 128)"; break;
         case LLAMA_FTYPE_MOSTLY_PTQ1_0: name = LLAMA_FTYPE_PREFIX "PTQ1_0 - 1.75 bpw ternary (group 128)"; break;
+        case LLAMA_FTYPE_MOSTLY_PQ1_0:  name = LLAMA_FTYPE_PREFIX "PQ1_0 - 1.25 bpw binary (group 64)"; break;
         // ggufs packed before the Q2_0_G128 -> PQ2_0 rename carry the old ftype value.
         // They load and compute correctly; name it so it does not report as unknown.
         case LLAMA_FTYPE_MOSTLY_PQ2_0_LEGACY: name = LLAMA_FTYPE_PREFIX "PQ2_0 - 2.13 bpw (group 128, legacy ftype)"; break;
@@ -995,6 +996,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_IQ2_KT: ftype = LLAMA_FTYPE_MOSTLY_IQ2_KT; break;
             case GGML_TYPE_IQ3_KT: ftype = LLAMA_FTYPE_MOSTLY_IQ3_KT; break;
             case GGML_TYPE_IQ4_KT: ftype = LLAMA_FTYPE_MOSTLY_IQ4_KT; break;
+            case GGML_TYPE_PQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PQ1_0;  break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -1458,6 +1460,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
             size_data -= nbytes;
             n_created++;
+            if (flags & TENSOR_SKIP) {
+                skipped_tensors.insert(tn.str());
+            }
 
             return nullptr;
         }

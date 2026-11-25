@@ -299,7 +299,10 @@ extern "C" {
         // Prism min/max (range-scale) Q2_0, group 128, KV-only (PrismML #428). PrismML numbers it 145, which is
         // ik_llama.cpp IQ2_KS here (a weight type in GGUFs); as a KV-only type its id is never stored in a model file.
         GGML_TYPE_PQ2_0M  = 159,
-        GGML_TYPE_COUNT   = 160,
+        // Prism Q1_0 binary codec, group 64 (a weight type). PrismML numbers it 144, which is ik_llama.cpp IQ4_KS
+        // here (published GGUFs): PrismML-made PQ1_0 GGUFs need their tensor type remapped 144 -> 160 to load.
+        GGML_TYPE_PQ1_0   = 160,
+        GGML_TYPE_COUNT   = 161,
     };
 
     // [TAG_GGML_PREC]
@@ -361,6 +364,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q8_CR   = 130, // except 1d tensors (29 reserved for upstream F8_E4M3)
         GGML_FTYPE_MOSTLY_Q5_CR   = 131, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q6_CR   = 132, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PQ1_0   = 133, // except 1d tensors (Prism group-64 binary; PrismML: 130 = Q8_CR here)
     };
 
     // available tensor operations:
