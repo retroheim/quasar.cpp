@@ -1485,6 +1485,35 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
 }
 
+std::string server_nearest_reasoning_effort(const std::string & effort, const std::vector<std::string> & levels) {
+    static const std::vector<std::string> scale = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    const auto rank = [](const std::string & level) {
+        const auto it = std::find(scale.begin(), scale.end(), level);
+        return it == scale.end() ? -1 : (int) (it - scale.begin());
+    };
+    const int want = rank(effort);
+    if (want < 0) {
+        return "";
+    }
+    std::string best;
+    int best_dist = 0;
+    int best_rank = 0;
+    for (const auto & level : levels) {
+        const int r = rank(level);
+        if (r < 0) {
+            continue;
+        }
+        const int dist = std::abs(r - want);
+        // a tie goes to the higher level: the client asked for at least that much
+        if (best.empty() || dist < best_dist || (dist == best_dist && r > best_rank)) {
+            best      = level;
+            best_dist = dist;
+            best_rank = r;
+        }
+    }
+    return best;
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
@@ -1653,8 +1682,19 @@ json oaicompat_chat_params_parse(
             }
         } else if (!reasoning_effort.empty()) {
             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
-            if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
-                throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+            if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end() &&
+                opt.reasoning_effort_allow.empty()) {
+                // [TAG_QUASAR_EFFORT_NEAREST] a level the template raises on becomes the nearest level it
+                // accepts (a tie goes to the higher one), instead of a 400. Agent harnesses send a fixed word per
+                // model variant (opencode sends "high", Bonsai 2 takes low, medium and xhigh) and retry the same
+                // request on every failure.
+                // With --reasoning-effort-allow set, that list and its fallback decide instead (below).
+                const auto nearest = server_nearest_reasoning_effort(reasoning_effort, levels);
+                if (nearest.empty()) {
+                    throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+                }
+                SRV_INF("reasoning_effort \"%s\" is not supported by the chat template: using \"%s\"\n", reasoning_effort.c_str(), nearest.c_str());
+                reasoning_effort = nearest;
             }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }

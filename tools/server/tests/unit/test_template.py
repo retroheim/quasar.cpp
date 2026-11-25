@@ -30,6 +30,7 @@ def test_reasoning_effort_rejected_by_template():
     server.chat_template_file = '../../../models/templates/IFM-K2-Horizon.jinja'
     server.start()
 
+    # [TAG_QUASAR_EFFORT_NEAREST] a rejected level becomes the nearest supported one, not a 400
     messages = [{"role": "user", "content": "Hello"}]
     for path, data in [
         ("/chat/completions/input_tokens", {"messages": messages, "reasoning_effort": "max"}),
@@ -37,10 +38,17 @@ def test_reasoning_effort_rejected_by_template():
         ("/v1/messages/count_tokens",      {"model": "test", "messages": messages, "output_config": {"effort": "max"}}),
     ]:
         res = server.make_request("POST", path, data=data)
-        assert res.status_code == 400, f"{path}: {res.body}"
+        assert res.status_code == 200, f"{path}: {res.body}"
 
-    res = server.make_request("POST", "/chat/completions/input_tokens", data={"messages": messages, "reasoning_effort": "high"})
-    assert res.status_code == 200, res.body
+    def render(effort):
+        res = server.make_request("POST", "/apply-template", data={"messages": messages, "reasoning_effort": effort})
+        assert res.status_code == 200, res.body
+        return res.body["prompt"]
+
+    # levels are high, medium, low: max is closest to high, minimal to low
+    assert render("max") == render("high")
+    assert render("minimal") == render("low")
+    assert render("high") != render("low")
 
 
 @pytest.mark.parametrize("tools", [None, [], [TEST_TOOL]])

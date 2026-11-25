@@ -106,6 +106,46 @@ Every line we change in a file owned by a source fork is a potential conflict on
   `update_prompt_cache()`, `clear_idle_slots_for_restore()`, the clear of the slot after any failed
   restore, and the save before the purge in `try_clear_idle_slots()`. Test
   `test_completion_unified_restore_beside_idle_slot`. Keep the hooks on a sync.
+- **Unified KV admission** (own, `[TAG_QUASAR_UNIFIED_ADMIT]`): with `--kv-unified` every slot reports
+  the full context while the slots share its cells. Two agent sessions of ~160K and ~150K tokens on a 256K
+  cache overflowed it mid-prefill: both requests failed ("Context size has been exceeded") and both slots
+  were cleared. In `server-context.cpp`, `unified_kv_admits()` defers a task while the running slots'
+  prompts plus their remaining `max_tokens` would not leave room for its prompt plus its own budget (a task
+  always starts when no other slot runs). After `update_prompt_cache()` (whose restore must go first: a save
+  could evict the entry it restores), `unified_kv_make_room()` saves and clears the idle slots that would
+  still overflow. Test `test_completion_unified_waits_for_room`.
+- **Stream headers while queued** (own, `[TAG_QUASAR_STREAM_EARLY_HEADERS]`): upstream holds a streamed
+  response's headers until the first result, so a request queued behind busy slots or prefilling a long
+  prompt sends nothing for minutes; opencode drops it after 5 minutes ("Timed out waiting for response
+  headers") and retries. `handle_completions_impl()` waits for the first result for one `sse_ping_interval`
+  at most, then starts the stream with an SSE ping; the ping loop carries it, a later error is an SSE error
+  event, and a result with null JSON sends nothing. Test `test_completion_stream_headers_while_queued`.
+- **Nearest reasoning effort** (own, `[TAG_QUASAR_EFFORT_NEAREST]`): upstream #32332 answers an effort
+  level the template raises on with 400, which pre-empted `--reasoning-effort-allow`/`-fallback`.
+  Without that flag the level becomes the nearest one the template accepts on none < minimal < low <
+  medium < high < xhigh < max (a tie goes to the higher: the client asked for at least that much), via
+  `server_nearest_reasoning_effort()` in `server-common.{h,cpp}`; with it, the allow list and fallback
+  decide. Bonsai 2 accepts low, medium, xhigh (its default), and opencode sends "high", which becomes
+  xhigh. `test_reasoning_effort_rejected_by_template` asserts the mapping.
+- **Sleep keeps the prompt cache** (own, `[TAG_QUASAR_SLEEP_KEEPS_CACHE]`): `--sleep-idle-seconds` frees
+  the model and contexts (VRAM) while `/health`, `/props`, `/models` and `/metrics` answer without waking
+  it, so a poller cannot keep a GPU busy. Upstream `load_model()` built a new prompt cache on every wake and
+  the slots' states died with their contexts, so each wake re-processed the whole agent prompt (160K
+  tokens: 7 minutes on a 9070 XT, half an hour on an A4000). `handle_sleeping_state()` now saves the slots
+  to the prompt cache before `destroy()`, and `load_model()` keeps an existing cache (same model, same
+  params, host memory only). Test `test_server_sleep_keeps_prompt_cache`.
+- **Prompt divergence log** (own, `[TAG_QUASAR_PROMPT_DIVERGENCE]`): `log_prompt_divergence()` in
+  `server-context.cpp`, called once per launched task: a prompt of 8K+ tokens that keeps less than half of
+  the best match among the slots and the prompt cache logs the position and the text on both sides, so a
+  client rewriting an early part of its prompt shows up in the log (one opencode turn kept 3725 of 161609
+  cached tokens).
+- **Cache consulted on a short slot match** (own, `[TAG_QUASAR_CACHE_SHORT_MATCH]`): `select()` in
+  `server-slot-sched.cpp` went to the prompt cache only when the chosen slot would lose most of its own
+  tokens (`f_keep < 0.5`). An agent's subagents share its long system prompt and add little, so a slot one
+  of them ran matched the agent's next prompt on that prefix only (12K of 102K tokens, above the 0.1
+  similarity threshold) while keeping nearly all its tokens: the cache was skipped and the agent
+  re-processed 90K tokens three times. The cache is now also consulted when the slot covers less than half
+  of the new prompt (`f_sim < 0.5`). Test `test_completion_cache_beats_short_slot_match`.
 - **EOG text stays out of the response** (ik_llama.cpp #2828): `process_token()` in
   `tools/server/server-context.cpp` clears `text_to_send` of an end-of-generation token unless it is in
   the request's `preserved_tokens`. Upstream renders the piece with `--special`. Keep the hook on a sync.

@@ -71,6 +71,33 @@ def test_server_sleep():
     assert res.body["is_sleeping"] == False
 
 
+# quasar [TAG_QUASAR_SLEEP_KEEPS_CACHE]: sleep unloads the model, the RAM prompt cache stays, so a long
+# prompt sent after the wake restores instead of being processed again
+def test_server_sleep_keeps_prompt_cache():
+    global server
+    server.sleep_idle_seconds = 2
+    server.cache_ram = 64
+    server.n_ctx = 1024
+    server.temperature = 0.0
+    server.start()
+
+    res = server.make_request("POST", "/tokenize", data={"content": "The quick brown fox jumps over the lazy dog. " * 40})
+    assert res.status_code == 200
+    prompt = res.body["tokens"][:300]
+    assert len(prompt) == 300
+
+    res = server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 4, "cache_prompt": True})
+    assert res.status_code == 200
+
+    wait_for_sleep(server)
+
+    res = server.make_request("POST", "/completion", data={"prompt": prompt + prompt[:20], "n_predict": 4, "cache_prompt": True})
+    assert res.status_code == 200
+    assert is_sleeping(server) == False
+    # a hybrid model restores the checkpoint a few tokens before the end of the cached prompt
+    assert res.body["timings"]["cache_n"] > len(prompt) // 2, res.body["timings"]
+
+
 def test_server_sleep_read_only_endpoints():
     global server
     server.sleep_idle_seconds = 1

@@ -1196,6 +1196,17 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+
+            // quasar [TAG_QUASAR_SLEEP_KEEPS_CACHE]: the slots' states live in the contexts that destroy()
+            // frees; put them in the prompt cache, which outlives the reload
+            if (prompt_cache) {
+                for (auto & slot : slots) {
+                    if (slot.prompt.n_tokens() > 0 && slot.prompt_save(*prompt_cache)) {
+                        prompt_cache->update();
+                    }
+                }
+            }
+
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1678,7 +1689,16 @@ private:
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            // quasar [TAG_QUASAR_SLEEP_KEEPS_CACHE]: waking from --sleep-idle-seconds reloads the same model with
+            // the same params, so the saved states (host memory: tokens, state blobs, checkpoints) still fit.
+            // a new cache here made every wake re-process the whole agent prompt: 160K tokens is 7 minutes on
+            // a 9070 XT and half an hour on an A4000, so idle unloading cost more than keeping the GPU busy.
+            if (prompt_cache) {
+                SRV_INF("keeping the prompt cache across the reload: %zu prompts, %.3f MiB\n",
+                        prompt_cache->states.size(), prompt_cache->size() / (1024.0 * 1024.0));
+            } else {
+                prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            }
             prompt_cache->reasoning_strip = &reasoning_strip; // quasar
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -1996,6 +2016,141 @@ private:
         }
 
         return res;
+    }
+
+    // quasar [TAG_QUASAR_UNIFIED_ADMIT]: with a unified KV cache every slot reports the full context, but
+    // the slots share its cells. two agent sessions of ~160K and ~150K tokens on a 256K cache overflowed
+    // it mid-prefill, so both requests failed and both slots were cleared, and each retry re-prefilled its
+    // whole prompt. the task waits instead, while the slots already running it would overflow with
+    // need the whole prompt plus the remaining max_tokens budget. with no other slot running, the task
+    // always starts. idle slots do not hold a task back: unified_kv_make_room clears them.
+    struct unified_kv_use {
+        int64_t n_need    = 0; // the task's prompt plus its max_tokens budget
+        int64_t n_running = 0; // the running slots' prompts plus their remaining budgets
+        int64_t n_idle    = 0; // cells the idle slots hold
+        bool    running   = false;
+    };
+
+    unified_kv_use unified_kv_count(const server_slot & slot, const server_task & task) const {
+        const auto budget = [](int32_t n_predict, int32_t n_done) {
+            return n_predict > 0 ? std::max(0, n_predict - n_done) : 0;
+        };
+
+        unified_kv_use use;
+        use.n_need = (int64_t) task.tokens.size() + budget(task.params.n_predict, 0);
+        for (const auto & other : slots) {
+            if (other.id == slot.id) {
+                continue;
+            }
+            if (!other.is_processing() || !other.task) {
+                use.n_idle += other.prompt.n_tokens();
+                continue;
+            }
+            use.running = true;
+            const int64_t n_prompt = std::max<int64_t>(other.prompt.n_tokens(), other.task->tokens.size());
+            use.n_running += n_prompt + budget(other.n_predict_max, other.stats.n_gen);
+        }
+        return use;
+    }
+
+    bool unified_kv_admits(const server_slot & slot, const server_task & task) const {
+        if (!params_base.kv_unified) {
+            return true;
+        }
+
+        const auto    use   = unified_kv_count(slot, task);
+        const int64_t n_ctx = llama_n_ctx(ctx_tgt);
+        if (!use.running || use.n_need + use.n_running <= n_ctx) {
+            return true;
+        }
+
+        SRV_INF("unified KV: task %d needs %" PRId64 " cells beside %" PRId64 " for the running slots (n_ctx = %" PRId64 "), waiting for a slot to finish\n",
+                task.id, use.n_need, use.n_running, n_ctx);
+        return false;
+    }
+
+    // quasar [TAG_QUASAR_PROMPT_DIVERGENCE]: a long prompt that keeps less than half of the best match among
+    // the slots and the prompt cache is re-processed from the point where it differs. a client that rewrites
+    // an early part of its prompt (a tool list, its system prompt) costs minutes per turn on agent prompts of
+    // 100K+ tokens: one opencode turn kept 3725 of 161609 cached tokens and re-processed 160K. say where the
+    // prompts part and what each side reads there.
+    void log_prompt_divergence(const server_task & task) const {
+        constexpr size_t n_min = 8192;
+
+        const auto & input = task.tokens;
+        if (input.size() < n_min || input.has_mtmd) {
+            return;
+        }
+
+        const server_tokens * best     = nullptr;
+        size_t                best_lcp = 0;
+        const char *          where    = "";
+        const auto consider = [&](const server_tokens & toks, const char * src) {
+            if (toks.size() < n_min || toks.has_mtmd) {
+                return;
+            }
+            const size_t lcp = toks.get_common_prefix(input);
+            if (best == nullptr || lcp > best_lcp) {
+                best     = &toks;
+                best_lcp = lcp;
+                where    = src;
+            }
+        };
+        for (const auto & slot : slots) {
+            consider(slot.prompt.tokens, "a slot");
+        }
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                consider(state.prompt.tokens, "the prompt cache");
+            }
+        }
+        if (best == nullptr || 2 * best_lcp >= best->size()) {
+            return;
+        }
+
+        const auto text = [&](const server_tokens & toks) {
+            std::string s;
+            const size_t from = best_lcp > 12 ? best_lcp - 12 : 0;
+            const size_t to   = std::min(toks.size(), best_lcp + 24);
+            for (size_t i = from; i < to; ++i) {
+                if (i == best_lcp) {
+                    s += "[>]";
+                }
+                s += common_token_to_piece(ctx_tgt, toks[i]);
+            }
+            string_replace_all(s, "\n", "\\n");
+            return s;
+        };
+
+        SRV_INF("task %d (%zu tokens) keeps %zu of the %zu tokens in %s, the rest is re-processed: cached \"%s\" | new \"%s\"\n",
+                task.id, input.size(), best_lcp, best->size(), where, text(*best).c_str(), text(input).c_str());
+    }
+
+    // after the prompt cache had its turn (its restore clears what it needs, and must run first: a save
+    // here could evict the entry it restores), the idle slots that would still overflow the shared cells
+    // are saved to the prompt cache and cleared. upstream clears idle slots only after a launch and only
+    // with --cache-idle-slots, and an overflow in the middle of a prefill fails every slot in the batch.
+    void unified_kv_make_room(const server_slot & slot, const server_task & task) {
+        if (!params_base.kv_unified) {
+            return;
+        }
+
+        const auto    use   = unified_kv_count(slot, task);
+        const int64_t n_ctx = llama_n_ctx(ctx_tgt);
+        if (use.n_idle == 0 || use.n_need + use.n_running + use.n_idle <= n_ctx) {
+            return;
+        }
+
+        for (auto & other : slots) {
+            if (other.id == slot.id || other.is_processing() || other.prompt.n_tokens() == 0) {
+                continue;
+            }
+            if (prompt_cache && other.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+            SLT_INF(other, "unified KV: clearing idle slot with %d tokens to make room for task %d\n", other.prompt.n_tokens(), task.id);
+            other.prompt_clear();
+        }
     }
 
     // return true if at least one slot has been cleared
@@ -3185,6 +3340,12 @@ private:
                         break;
                     }
 
+                    if (!task.is_parent() && !unified_kv_admits(*slot, task)) {
+                        // [TAG_QUASAR_UNIFIED_ADMIT] the running slots would overflow the shared cells
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
                     std::vector<server_slot *> child_slots;
                     if (task.is_parent()) {
                         // try getting free slots for all child tasks
@@ -3198,8 +3359,14 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    log_prompt_divergence(task); // [TAG_QUASAR_PROMPT_DIVERGENCE]
+
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
+                    }
+
+                    if (!task.is_parent()) {
+                        unified_kv_make_room(*slot, task); // [TAG_QUASAR_UNIFIED_ADMIT]
                     }
 
                     if (task.is_parent()) {
@@ -5639,26 +5806,47 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior
         // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
-        auto first_result = rd.next(req.should_stop);
-        if (first_result == nullptr) {
+        //
+        // [TAG_QUASAR_STREAM_EARLY_HEADERS] wait for that first result for one SSE ping interval at most.
+        // A request queued behind busy slots, or prefilling a long prompt, can take many minutes to its first
+        // token; clients give up on the headers well before that (opencode after 5 min, then it retries the
+        // same request). Past the interval the stream starts with a ping, the ping loop below keeps it alive,
+        // and a later error arrives as an SSE error event, as it does for errors after the first token.
+        bool first_timeout = false;
+        const int64_t t_first = ggml_time_ms();
+        auto first_result = rd.next([&]() {
+            if (req.should_stop()) {
+                return true;
+            }
+            if (sse_ping_interval > 0 && ggml_time_ms() - t_first > (int64_t) sse_ping_interval * 1000) {
+                first_timeout = true;
+                return true;
+            }
+            return false;
+        });
+        if (first_result == nullptr && !first_timeout) {
             GGML_ASSERT(req.should_stop());
             return res; // connection is closed
         }
 
-        if (first_result->is_error()) {
+        if (first_result != nullptr && first_result->is_error()) {
             res->error(first_result->to_json());
             return res;
         }
 
         GGML_ASSERT(
+            first_result == nullptr ||
             dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
             dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
         );
 
         // next responses are streamed
         // to be sent immediately
-        json first_result_json = first_result->to_json();
-        if (first_result_json == nullptr) {
+        json first_result_json = first_result == nullptr ? json() : first_result->to_json();
+        if (first_result == nullptr) {
+            SRV_DBG("%s", "no result within the SSE ping interval, starting the stream with a ping\n");
+            res->data = ":\n\n";
+        } else if (first_result_json == nullptr) {
             res->data = ""; // simply send HTTP headers and status code
         } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
             res->data = format_anthropic_sse(first_result_json);
@@ -5755,7 +5943,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
                     json res_json = result->to_json();
-                    if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
+                    if (res_json == nullptr) {
+                        // [TAG_QUASAR_STREAM_EARLY_HEADERS] a result with nothing to send (the first
+                        // one used to be handled above, it can now reach this loop)
+                        output = "";
+                    } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);
                     } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
                         output = format_oai_resp_sse(res_json);

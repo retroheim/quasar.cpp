@@ -429,7 +429,12 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // quasar [TAG_QUASAR_CACHE_SHORT_MATCH]: also when the slot covers less than half of the new
+            // prompt, so the prompt cache gets to offer a better entry. an agent's subagents share its long
+            // system prompt and add little to it: a slot one of them ran matches the agent's next prompt only
+            // on that prefix (12K of 102K tokens) while it keeps nearly all of its own tokens, and the agent
+            // re-processed 90K tokens instead of restoring its cached prompt
+            if (f_keep < 0.5f || f_sim_best < 0.5f) {
                 update_cache = true;
             }
         }

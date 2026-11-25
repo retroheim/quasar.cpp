@@ -401,6 +401,11 @@ struct server_chat_params {
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
 
+// [TAG_QUASAR_EFFORT_NEAREST] the level in `levels` closest to `effort` on the scale
+// none < minimal < low < medium < high < xhigh < max; a tie goes to the higher level.
+// Empty when `effort` is not on the scale or `levels` has nothing on it.
+std::string server_nearest_reasoning_effort(const std::string & effort, const std::vector<std::string> & levels);
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,

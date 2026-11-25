@@ -514,6 +514,143 @@ def test_completion_unified_restore_beside_idle_slot(cache_idle_slots):
     assert timings["cache_n"] > n // 2
 
 
+# quasar [TAG_QUASAR_CACHE_SHORT_MATCH]: an agent's subagents share its long system prompt and add little
+# to it. after one runs, its slot matches the agent's next prompt only on that prefix (12K of 102K tokens
+# in the log), which is above the similarity threshold, while the slot keeps nearly all of its own
+# tokens, so the RAM cache was never consulted and the agent re-processed its whole prompt.
+def test_completion_cache_beats_short_slot_match():
+    global server
+    server.n_slots = 2
+    server.kv_unified = True
+    server.n_ctx = 4096
+    server.cache_ram = 256
+    server.temperature = 0.0
+    server.start()
+
+    def tokenize(content):
+        res = server.make_request("POST", "/tokenize", data={"content": content})
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    def complete(prompt, n_predict=4):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": n_predict,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]
+
+    system = tokenize("You are a careful coding agent. Follow the rules. " * 40)[:300]
+    agent  = system + tokenize("The repository has a scheduler, a cache and a router. " * 80)[:700]
+    sub    = system + tokenize(" Subagent: rank the ideas.")
+    assert len(agent) == 1000
+
+    complete(agent)
+    complete(sub, n_predict=16)
+
+    # the slot holding the subagent matches 300 of ~1010 tokens; the cache holds all 1000
+    timings = complete(agent + tokenize(" Next, the user asks about the router."))
+    assert timings["cache_n"] > len(agent) // 2, timings
+
+
+# quasar [TAG_QUASAR_UNIFIED_ADMIT]: two slots share a unified KV cache. a second request that does not
+# fit beside the running one used to start anyway and overflow the cells mid-prefill, failing both
+# requests ("Context size has been exceeded"). it now waits for the running slot to finish.
+def test_completion_unified_waits_for_room():
+    import threading
+    global server
+    server.n_slots = 2
+    server.kv_unified = True
+    server.n_ctx = 512
+    server.cache_ram = 64
+    server.temperature = 0.0
+    server.start()
+
+    def tokenize(content):
+        res = server.make_request("POST", "/tokenize", data={"content": content})
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    n = 260
+    first  = tokenize("The quick brown fox jumps over the lazy dog. " * 60)[:n]
+    second = tokenize("Seven tiny robots repaired the broken lighthouse lens. " * 60)[:n]
+    assert len(first) == n and len(second) == n
+
+    results = {}
+
+    def run(name, prompt, n_predict):
+        results[name] = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": n_predict,
+            "ignore_eos": True,
+            "cache_prompt": True,
+        })
+
+    # 260 + 200 cells for the first request, 260 more for the second: 720 > 512
+    t1 = threading.Thread(target=run, args=("first", first, 200))
+    t1.start()
+    time.sleep(1.0)
+    t2 = threading.Thread(target=run, args=("second", second, 16))
+    t2.start()
+    t1.join()
+    t2.join()
+
+    for name in ("first", "second"):
+        res = results[name]
+        assert res.status_code == 200, f"{name}: {res.body}"
+        assert res.body["tokens_predicted"] > 0, f"{name}: {res.body}"
+
+
+# quasar [TAG_QUASAR_STREAM_EARLY_HEADERS]: a streamed request queued behind a busy slot gets its HTTP
+# headers and an SSE ping after one ping interval, not only once its first token is out. clients give up
+# on headers long before a queued or long prefill produces a token (opencode after 5 minutes).
+def test_completion_stream_headers_while_queued():
+    import threading
+    global server
+    server.n_slots = 1
+    server.temperature = 0.0
+    server.start()
+
+    done = {}
+
+    def run_busy():
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "I believe the meaning of life is",
+            "n_predict": 400,
+            "ignore_eos": True,
+        })
+        done["busy"] = time.time()
+        assert res.status_code == 200
+
+    t = threading.Thread(target=run_busy)
+    t.start()
+    time.sleep(0.5)
+
+    url = f"http://{server.server_host}:{server.server_port}/completion"
+    t0 = time.time()
+    with requests.post(url, json={
+        "prompt": "Write a list of fruits:",
+        "n_predict": 8,
+        "stream": True,
+        "sse_ping_interval": 1,
+    }, stream=True, timeout=120) as res:
+        t_headers = time.time()
+        assert res.status_code == 200
+        assert res.headers["Content-Type"].startswith("text/event-stream")
+        busy_running = "busy" not in done
+        lines = [line for line in res.iter_lines(decode_unicode=True) if line]
+    t.join()
+
+    # the headers came while the busy request still held the only slot
+    assert busy_running, "the busy request finished before the queued stream got its headers"
+    assert t_headers - t0 < 10
+    assert lines[0].startswith(":"), lines[:3]
+    data = [json.loads(line[len("data: "):]) for line in lines if line.startswith("data: ")]
+    assert any(d.get("content") for d in data), lines[-3:]
+    assert data[-1].get("stop") is True, lines[-3:]
+
+
 @pytest.mark.parametrize(
     "prompt,n_predict,response_fields",
     [
