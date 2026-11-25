@@ -168,6 +168,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q8_CR     = 152, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q5_CR     = 153, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q6_CR     = 154, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_TQ3_4S    = 172, // except 1d tensors (TheTom: 47; ik_llama.cpp uses 135-171)
         // ik_llama.cpp types: ik_llama.cpp's ftype values where they do not collide with the ones above
         // (ik uses 141/142/150/154 for IQ5_K/IQ6_K/IQ5_KS/IQ3_KS, which are taken here: those moved to 160-163)
         LLAMA_FTYPE_MOSTLY_Q6_0     = 135, // except 1d tensors

@@ -221,7 +221,8 @@ from a reserved range. `GGML_TYPE_COUNT` grows only at the end.
 | 47 | TURBO4_0 | TheTom | runtime KV only |
 | 48–50 | Q8_CR, Q5_CR, Q6_CR | TheTom ConvRot | yes |
 | 51, 52 | TURBO5_0, TURBO6_0 | TheTom | runtime KV only |
-| 53 | TURBO2_0 | TheTom, moved off 43 | runtime KV only |
+| 53 | TQ3_4S (TQ3_1S indices, 6-bit sub-scales, block 128) | TheTom | yes |
+| 132 | TURBO2_0 | TheTom (43 there, which is upstream F8_E4M3); 53 until 2026-11-22, when TheTom gave 53 to TQ3_4S | runtime KV only |
 | 133 | Q6_0 | ik_llama (planned, `feat/ik-ports`) | yes |
 | 137–141 | IQ2_K, IQ3_K, IQ4_K, IQ5_K, IQ6_K | ik_llama (planned) | yes |
 | 142 | PQ2_0 (Prism group 128) | PrismML | yes |
@@ -248,7 +249,8 @@ Other enums:
 - `llama_ftype` for the ik trellis types: IQ1_KT = 156 (ik's value), IQ2_KT/IQ3_KT/IQ4_KT = 164-166 (ik's 151-153 are
   taken by TQ3_1S/TQ4_1S/Q8_CR here; `general.file_type` is display-only).
 - `llama_ftype`: PrismML PQ2_0 = 141, PQ2_0_LEGACY = 142, PTQ1_0 = 143; TheTom TQ3_1S = 150,
-  TQ4_1S = 151, Q8_CR = 152, Q5_CR = 153, Q6_CR = 154 (42 reserved for upstream F8_E4M3).
+  TQ4_1S = 151, Q8_CR = 152, Q5_CR = 153, Q6_CR = 154 (42 reserved for upstream F8_E4M3); TQ3_4S = 172
+  (TheTom: 47; ik_llama.cpp uses 135-171).
 - `ggml_op`: TheTom `GGML_OP_TURBO_WHT` is the last op, after PrismML's
   `GGML_OP_GATED_DELTA_NET_REPLAY`.
 
