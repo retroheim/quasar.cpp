@@ -1451,6 +1451,72 @@ static void print_usage() {
     printf("  if no seed is unspecified then a random seed is used\n");
 }
 
+// quasar: PrismML numbers PQ1_0 144 (IQ4_KS here). A file with general.file_type 144 (LLAMA_FTYPE_MOSTLY_PQ1_0)
+// loads its type-144 tensors as GGML_TYPE_PQ1_0; without that file type, 144 stays IQ4_KS.
+static std::pair<int, int> test_prism_pq1_0_remap() {
+    int npass = 0;
+    int ntest = 0;
+
+    const auto load_type = [](bool pq1_0_file, int64_t ne0, size_t nbytes) -> int {
+        FILE * f = tmpfile();
+        if (!f) {
+            return -2;
+        }
+        const auto w32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, f); };
+        const auto w64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, f); };
+        const auto wstr = [&](const char * str) { w64(strlen(str)); fwrite(str, 1, strlen(str), f); };
+
+        fwrite("GGUF", 1, 4, f);
+        w32(3);           // version
+        w64(1);           // n_tensors
+        w64(1);           // n_kv
+        wstr("general.file_type");
+        w32(GGUF_TYPE_UINT32);
+        w32(pq1_0_file ? 144 : 145);
+        wstr("w");
+        w32(1);           // n_dims
+        w64(ne0);
+        w32(144);         // on-disk tensor type
+        w64(0);           // offset
+        while (ftell(f) % GGUF_DEFAULT_ALIGNMENT != 0) {
+            fputc(0, f);
+        }
+        for (size_t i = 0; i < nbytes; ++i) {
+            fputc(0, f);
+        }
+        rewind(f);
+
+        struct gguf_init_params params = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+        struct gguf_context * ctx = gguf_init_from_file_ptr(f, params);
+        fclose(f);
+        if (!ctx) {
+            return -1;
+        }
+        const int type = gguf_get_tensor_type(ctx, 0);
+        gguf_free(ctx);
+        return type;
+    };
+
+    // one PQ1_0 block: 64 weights in 10 bytes
+    ntest++;
+    if (load_type(true, 64, 10) == GGML_TYPE_PQ1_0) {
+        npass++;
+    } else {
+        printf("%s: a PQ1_0 file (general.file_type 144) did not load type 144 as PQ1_0\n", __func__);
+    }
+
+    // one IQ4_KS row of 256 weights stays IQ4_KS when the file type is not PQ1_0
+    ntest++;
+    const int t_ks = load_type(false, 256, ggml_row_size(GGML_TYPE_IQ4_KS, 256));
+    if (t_ks == GGML_TYPE_IQ4_KS) {
+        npass++;
+    } else {
+        printf("%s: type 144 in a non-PQ1_0 file loaded as %d, not IQ4_KS\n", __func__, t_ks);
+    }
+
+    return std::make_pair(npass, ntest);
+}
+
 int main(int argc, char ** argv) {
     if (argc > 2) {
         print_usage();
@@ -1501,6 +1567,12 @@ int main(int argc, char ** argv) {
             npass += result.first;
             ntest += result.second;
         }
+    }
+
+    {
+        std::pair<int, int> result = test_prism_pq1_0_remap();
+        npass += result.first;
+        ntest += result.second;
     }
 
     printf("%d/%d tests passed\n", npass, ntest);

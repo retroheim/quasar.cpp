@@ -726,6 +726,17 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     // silently decoding them as the wrong type.
     const bool agention_trellis = gguf_find_key(ctx, "agention.trellis.state_bits") != -1;
 
+    // PrismML numbers its PQ1_0 weight type 144, which is ik_llama.cpp IQ4_KS here (GGML_TYPE_PQ1_0 = 160).
+    // Both sides write general.file_type = 144 (LLAMA_FTYPE_MOSTLY_PQ1_0) for a PQ1_0 model, an IQ4_KS model
+    // says 145, so in such a file tensor type 144 is PQ1_0.
+    bool prism_pq1_0 = false;
+    {
+        const int64_t ftype_idx = gguf_find_key(ctx, "general.file_type");
+        if (ftype_idx != -1 && gguf_get_kv_type(ctx, ftype_idx) == GGUF_TYPE_UINT32) {
+            prism_pq1_0 = gguf_get_val_u32(ctx, ftype_idx) == 144;
+        }
+    }
+
     // read the tensor info
     std::unordered_set<std::string> seen_tensor_names;
 
@@ -827,6 +838,9 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 break;
             }
             type_id = gguf_remap_type(quant_dialect, type_id);
+            if (prism_pq1_0 && type_id == 144) {
+                type_id = GGML_TYPE_PQ1_0;
+            }
 
             // check that tensor type is defined and implemented by this build
             if (!gguf_type_is_implemented(type_id)) {
