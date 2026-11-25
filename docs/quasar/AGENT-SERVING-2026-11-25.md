@@ -30,7 +30,8 @@ Checked clean: socket proxies, LiteLLM logs, kernel (no amdgpu/NVRM faults since
    alternating-build A/B. Also run `.context/kv-27b-256k/run27b.sh`: turbo3 KLD on the 27B was never measured
    (9B: turbo3/turbo3 mean KLD 0.0149 vs q8_0/q4_0 0.0016).
 2. **MTP drafts past EOG stay in the KV** (upstream #32771, open; #28049): accepted draft tokens after the stop
-   token are written to the slot, so the next turn diverges there and falls back to a checkpoint. Port.
+   token are written to the slot, so the next turn diverges there and falls back to a checkpoint. **Done**
+   (11824619e, port of #32771; Bonsai 4B MTP: 4 of 12 stop points kept 1-2 stale tokens before, none after).
 3. **Disk prompt cache** (upstream #32303, open, `--cache-disk`): survives restarts, deploys and the proxy idle
    stop. For quasar: add turbo types, `--kv-auto-asym`, `LLAMA_ATTN_ROT_*` and draft KV types to its
    compatibility id; write from host copies off the main thread (temp + rename + checksum, as the spill code
@@ -47,7 +48,8 @@ Checked clean: socket proxies, LiteLLM logs, kernel (no amdgpu/NVRM faults since
    per ubatch (needs a turbo-specific reuse threshold <= 3072, or `-ub 1024`). Decode on NVIDIA: GQA
    `split_k = 2*SMs/(tokens*4)` gives 24 splits on the A4000; try ~8x SMs for large KV.
 7. **Sleep robustness**: a wake that cannot reload (VRAM taken by a game on the 9070 XT) hits
-   `GGML_ABORT("failed to reload model after sleeping")`; answer 503 and stay asleep instead.
+   `GGML_ABORT("failed to reload model after sleeping")`; answer 503 and stay asleep instead. **Done**
+   (d3c9eb0b7, `TAG_QUASAR_SLEEP_WAKE_FAIL`).
 8. **Reasoning in history**: the template keeps reasoning in assistant turns, opencode does not send it back,
    so each turn diverges at the previous answer (small re-process). Compare `interleaved` reasoning against
    `preserve_thinking=false`; see #30357 (reasoning whitespace round trip).
