@@ -141,6 +141,16 @@ Every line we change in a file owned by a source fork is a potential conflict on
   false and `server_res_generator` throws `server_unavailable_error` (`server-common.h`), which `ex_wrapper`
   in `server.cpp` answers with 503 (the realtime socket gets an error event). The next request tries again.
   Test `test_server_sleep_wake_failure_stays_asleep`.
+- **Disk prompt cache** (upstream #32303, open, ported on 2026-11-25 from its 11-15 head; `--cache-disk`,
+  `--cache-disk-max-size`): states dropped from the RAM cache, and all of them on sleep and shutdown, go to
+  `{compat}-{hash}.cache` files and come back after a restart. The PR predates #32434 and #28992, so on top of it:
+  `server_prompt` keeps both `lora` (#32434) and the PR's sticky `lora_changed`; `server_prompt_cache::load()`
+  takes `n_ctx_slot` and asks the disk before `find_better()`, with the startup lora config in
+  `server_prompt_cache::lora_init` (set on every load: a reload makes new adapter pointers);
+  `flush_prompt_cache()` runs before `destroy()` on sleep and shutdown, not inside it, since after a failed wake
+  the slots point to freed contexts; the compat id adds the KV policy (CLI and env aliases), the draft KV types
+  and the speculative types. Tests: `test_cache_disk.py` (the PR's, plus `test_cache_disk_sleep`). When upstream
+  merges #32303, take its version and keep these three points.
 - **Prompt divergence log** (own, `[TAG_QUASAR_PROMPT_DIVERGENCE]`): `log_prompt_divergence()` in
   `server-context.cpp`, called once per launched task: a prompt of 8K+ tokens that keeps less than half of
   the best match among the slots and the prompt cache logs the position and the text on both sides, so a
