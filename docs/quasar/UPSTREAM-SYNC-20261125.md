@@ -59,8 +59,9 @@ check (ik_llama.cpp #2967) stays beside it; #32651 (RPC request helpers) keeps p
 blocks in few-row MMQ quantization) is a two-line CUDA guard. Merge-loss audit: 8 quasar lines gone, all of them
 rewritten in the resolutions above.
 
-Stage 2 (branch `sync/ggml-stage2-20261125`, on stage 1, not compiled yet): 2a `1d3aad2fd..30ec35ae2` and 2b
-`..c212d25ad`, 8 commits.
+Stage 2 (branch `sync/ggml-stage2-20261125`, on stage 1): 2a `1d3aad2fd..30ec35ae2` and 2b `..c212d25ad`, 8
+commits. CPU build and ctest 101/101 (with upstream's new test-quantize-target and quasar's test-quant-estimate);
+CUDA/Vulkan not compiled, nothing run on a GPU.
 
 - Metal (#32677, #32824, #32825): every ggml-metal file stays quasar's (PrismML's kernels); upstream's Metal work
   arrives through PrismML, which owns that code. Kept from it: the #32740 refusal of FLASH_ATTN_EXT with an
