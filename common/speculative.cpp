@@ -4001,10 +4001,22 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
             sinfo.cache_size = 0;
         }
 
+        // the tree holds about max_depth nodes per token (a 160K-token agent prompt at depth 64: ~10M nodes, ~1 GB
+        // per slot), so it indexes the last max_history tokens; past twice that it is rebuilt from the window
+        const size_t max_history = params.max_history > 0 ? (size_t) params.max_history : 0;
+        if (max_history > 0 && (size_t) sinfo.tree->token_count() > 2*max_history) {
+            sinfo.tree->clear();
+            sinfo.cache_size = 0;
+        }
+
         if (sinfo.cache_size < prompt_tgt.size() + 1) {
+            size_t from = sinfo.cache_size;
+            if (from == 0 && max_history > 0 && prompt_tgt.size() + 1 > max_history) {
+                from = prompt_tgt.size() + 1 - max_history;
+            }
             llama_tokens tokens_new;
-            tokens_new.reserve(prompt_tgt.size() + 1 - sinfo.cache_size);
-            for (size_t j = sinfo.cache_size; j < prompt_tgt.size(); ++j) {
+            tokens_new.reserve(prompt_tgt.size() + 1 - from);
+            for (size_t j = from; j < prompt_tgt.size(); ++j) {
                 tokens_new.push_back(prompt_tgt[j]);
             }
             tokens_new.push_back(dp.id_last);
