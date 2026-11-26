@@ -462,6 +462,8 @@ static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & p
 }
 
 static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+    // the host reads staging and pinned memory after the wait below
+    ggml_vk_sync_host(subctx);
     ggml_vk_ctx_end(subctx);
 
     for (auto & cpy : subctx->in_memcpys) {
