@@ -3956,13 +3956,15 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
 
         if (!this->params.corpus_path.empty()) {
             std::function<std::vector<llama_token>(const std::string &)> tokenize_fn;
+            int32_t n_vocab = 0;
             if (model) {
                 const llama_vocab * vocab = llama_model_get_vocab(model);
                 tokenize_fn = [vocab](const std::string & text) -> std::vector<llama_token> {
                     return common_tokenize(vocab, text, false, true);
                 };
+                n_vocab = llama_vocab_n_tokens(vocab);
             }
-            has_corpus = corpus_tree.load_corpus(this->params.corpus_path, tokenize_fn);
+            has_corpus = corpus_tree.load_corpus(this->params.corpus_path, tokenize_fn, n_vocab);
         }
 
         sinfos.reserve(n_seq);
