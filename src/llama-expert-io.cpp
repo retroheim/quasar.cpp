@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
@@ -103,7 +104,8 @@ static int io_pread_full(const llama_expert_io_read & rd) {
         }
         done += (size_t) n;
     }
-    return 0;
+    // the end of the file came before the data the caller needs: a truncated file, not the aligned tail
+    return done < rd.nbytes_min ? -EIO : 0;
 #endif
 }
 
@@ -292,11 +294,14 @@ private:
                     err = res;
                 } else if (res > 0 && (size_t) res < op->rd.nbytes) {
                     // short read: continue with the rest, a later 0-byte read means end of file
-                    op->rd.offset += (uint64_t) res;
-                    op->rd.dst     = (char *) op->rd.dst + res;
-                    op->rd.nbytes -= (size_t) res;
+                    op->rd.offset     += (uint64_t) res;
+                    op->rd.dst         = (char *) op->rd.dst + res;
+                    op->rd.nbytes     -= (size_t) res;
+                    op->rd.nbytes_min -= std::min(op->rd.nbytes_min, (size_t) res);
                     pending.push_front(op);
                     op = nullptr;
+                } else if (res == 0 && op->rd.nbytes_min > 0) {
+                    err = -EIO; // end of file before the data the caller needs
                 }
                 if (op != nullptr) {
                     finished = op->batch;

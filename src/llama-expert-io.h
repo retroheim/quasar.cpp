@@ -11,7 +11,8 @@
 //
 // Reads opened with O_DIRECT need the file offset, the length and the destination address aligned to
 // LLAMA_EXPERT_IO_ALIGN; callers align their ranges (see llama_expert_io_align_range). A read that reaches the end of
-// the file completes with fewer bytes, which is not an error.
+// the file completes with fewer bytes, which is not an error as long as nbytes_min bytes arrived (the aligned tail
+// past the data may lie beyond the end of the file; a file cut short in the data fails the read with -EIO).
 
 #define LLAMA_EXPERT_IO_ALIGN 4096
 
@@ -26,6 +27,7 @@ struct llama_expert_io_read {
     uint64_t offset = 0;
     size_t   nbytes = 0;
     void *   dst    = nullptr;
+    size_t   nbytes_min = 0; // bytes that must be read (the data inside the aligned range), 0 = any
 };
 
 // called once when every read of a batch has finished, from an I/O thread; err is 0 or a negative errno
