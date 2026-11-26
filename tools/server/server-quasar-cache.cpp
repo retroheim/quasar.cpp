@@ -474,7 +474,9 @@ bool server_ckpt_spill::load(const entry & e, const llama_tokens & tokens, commo
     } else if (hdr.key != e.key || hdr.n_tokens != e.n_tokens || hdr.pos_min != e.pos_min || hdr.pos_max != e.pos_max ||
                (int64_t) tokens.size() < hdr.n_tokens) {
         why = "entry mismatch";
-    } else if (sizeof(hdr) + sizeof(llama_token) * hdr.n_tokens + hdr.n_tgt + hdr.n_dft + hdr.n_spec != n_file || hdr.n_tgt == 0) {
+    } else if (hdr.n_tgt == 0 || hdr.n_tgt > n_file || hdr.n_dft > n_file || hdr.n_spec > n_file ||
+               sizeof(hdr) + sizeof(llama_token) * hdr.n_tokens + hdr.n_tgt + hdr.n_dft + hdr.n_spec != n_file) {
+        // each part is bounded by the file size first, so a corrupt header cannot wrap the sum to n_file
         why = "payload size mismatch";
     } else {
         toks.resize(hdr.n_tokens);
