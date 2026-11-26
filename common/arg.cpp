@@ -2487,7 +2487,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--kv-rot-k-nrot"}, "N",
-        "K attention-rotation size, a power of 2 dividing head_dim (default: 0 = largest; env LLAMA_ATTN_ROT_K_NROT)",
+        "K attention-rotation size, a power of 2 of at least 64 dividing head_dim, other values are ignored (default: 0 = largest; env LLAMA_ATTN_ROT_K_NROT)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("--kv-rot-k-nrot must be >= 0");

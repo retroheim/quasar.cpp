@@ -785,12 +785,19 @@ llama_kv_cache::llama_kv_cache(
             const int k_nrot = policy.rot_k_nrot;
 
             n_rot_k = 64;
-            if (k_nrot == 0) {
+            // the rotation matrices are made for the powers of 2 from 64 to the head size (attn_rot_hadamard below):
+            // another size failed the context with a bare map::at, and one that did not divide head_dim became 64
+            const bool k_nrot_ok = k_nrot >= 64 && (k_nrot & (k_nrot - 1)) == 0 && n_embd_head_k_all % k_nrot == 0;
+            if (k_nrot > 0 && !k_nrot_ok) {
+                LLAMA_LOG_WARN("%s: --kv-rot-k-nrot %d ignored: it must be a power of 2 of at least 64 that divides the K head size %d\n",
+                        __func__, k_nrot, n_embd_head_k_all);
+            }
+            if (k_nrot_ok) {
+                n_rot_k = (uint32_t) k_nrot;
+            } else {
                 while (n_embd_head_k_all % (2*n_rot_k) == 0) {
                     n_rot_k *= 2;
                 }
-            } else if (k_nrot > 0 && n_embd_head_k_all % k_nrot == 0) {
-                n_rot_k = (uint32_t) k_nrot;
             }
         }
         if (attn_rot_v) {
