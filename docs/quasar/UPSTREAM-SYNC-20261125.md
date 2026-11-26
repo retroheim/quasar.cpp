@@ -59,7 +59,26 @@ check (ik_llama.cpp #2967) stays beside it; #32651 (RPC request helpers) keeps p
 blocks in few-row MMQ quantization) is a two-line CUDA guard. Merge-loss audit: 8 quasar lines gone, all of them
 rewritten in the resolutions above.
 
-The rest, `1d3aad2fd..9c003a97a` (98 commits), deferred: 50 files and 183 conflicting hunks against stage 1
+Stage 2 (branch `sync/ggml-stage2-20261125`, on stage 1, not compiled yet): 2a `1d3aad2fd..30ec35ae2` and 2b
+`..c212d25ad`, 8 commits.
+
+- Metal (#32677, #32824, #32825): every ggml-metal file stays quasar's (PrismML's kernels); upstream's Metal work
+  arrives through PrismML, which owns that code. Kept from it: the #32740 refusal of FLASH_ATTN_EXT with an
+  indexed bias, so Metal never ignores a bias it does not implement.
+- llama-quant (#33, target-size quantization): upstream's `fallback_type_for` / `tensor_type_fallback`, with
+  quasar's ConvRot guard first and quasar's fallbacks (KT, Q1_0 -> PQ1_0, PTQ1_0/PQ2_0 -> Q4_0, TQ3_4S -> TQ3_1S)
+  in `fallback_type_for`, which the target-size search also uses; quasar's estimated imatrix, imatrix exception
+  for the token embedding / output, collapse warning and TQ ftypes beside upstream's search and imatrix report.
+- llama-graph: the MoE amax rescale takes upstream's `llm_arch_mmid_down_bf16` (restores LAGUNA, which an earlier
+  merge had dropped from quasar's moe_offload lambda).
+- #32828 in server-slot-sched: ours (`TAG_QUASAR_UNIFIED_RESTORE`).
+
+Stage 2 stops before #31669 (upstream GDN replay), which duplicates PrismML's replay: PATCH-SURFACE says PrismML
+first for duplicate features, and the choice needs the Vulkan prefill comparison on the A4000.
+
+The rest, `c212d25ad..9c003a97a` (90 commits), deferred: 43 files and 153 conflicting hunks (5 of them Metal),
+mostly the GDN replay (CUDA, Vulkan, `llama-memory-recurrent`, `delta-net-base`) and the CUDA FA refactor.
+Before stage 2: 50 files and 183 conflicting hunks against stage 1
 (55 and 188 before it, so stage 1 removes little of the GPU work). The big ones: #32677 (Metal, above), #32901 (CUDA FA data-loading refactor) against the turbo FA
 paths, #31669 (upstream GDN replay) against PrismML's replay, #32740 (FA bias). The FA and GDN ones need A4000
 KLD and test-backend-ops runs to resolve safely. PrismML cherry-picks upstream (merge base still 2026-10-26), so
