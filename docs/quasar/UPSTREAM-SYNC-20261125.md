@@ -7,7 +7,7 @@ Branch `sync/upstreams-20261125` (worktree `~/Documents/GitHub/quasar-sync-1125`
 | TheTom (pending since 11-22) | `sync/upstreams-20261122` (`b67ae12a1`, 18 commits) | merged, no conflicts with main |
 | PrismML `prism` | `d12ca13bb..856b1529e`, 85 commits | merged, 21 files resolved |
 | TheTom `feature/turboquant-kv-cache` | `09b62b763..f7c3638e8`, 7 commits (TQ3_4S on CUDA) | merged, 8 files resolved |
-| ggml-org `master` | `8d60873df..5917b39ff`, 127 commits | **deferred** (see below) |
+| ggml-org `master` | `8d60873df..1d3aad2fd`, the first 31 of 129 commits (master at `9c003a97a`) | stage 1 merged on `sync/ggml-stage1-20261125`; the rest **deferred** (see below) |
 | ik_llama.cpp | `11f5e7cf6..162147322`, 25 commits | triaged, nothing to port |
 | InferSSD | `910afae91..897592f`, 21 commits | triaged, ports listed below |
 
@@ -39,12 +39,31 @@ closing brace. TheTom's TQ3_4S MMQ tile loader was written against the old loade
 quasar's `x_gate` argument and `GGML_PREC_Q8` config getters, as the TQ3_1S loader does. Merge-loss audit (lines only quasar had, gone after the merge): every hit is a deliberate
 resolution or a line its upstream removed.
 
-## ggml master: deferred
+## ggml master: stage 1 merged, the rest deferred
 
-55 files, ~200 conflicting hunks. The big ones: #32901 (CUDA FA data-loading refactor) against the turbo FA
-paths, #31669 (upstream GDN replay) against PrismML's replay, #32740 (FA bias). Both need A4000 KLD and
-test-backend-ops runs to resolve safely. PrismML tracks upstream and owns the GDN replay choice, so this range
-is smaller after PrismML absorbs it; otherwise do it in a GPU window.
+Stage 1 (`8d60873df..1d3aad2fd`, 31 commits) stops before #32677, the Metal MUL_MAT refactor (tensor kernels
+moved to `mul_mm_tensor.metal`, shorter template lists, BF16/F32 src1 variants). It collides with PrismML's own
+Metal kernels (`kernel_mul_mm_pq2_0_f32_fewrow`, `kernel_mul_mm_w64`, the PQ/TQ instantiations), which cannot be
+compiled here; PrismML owns them and will port them onto the refactor. Stage 1 has 7 conflicts:
+
+- `common/parsers/qwen3-coder.cpp`: #29307 (token-aware parsing) with PrismML 660022d4b, the think close drops
+  the tool-call lookahead when a response format is set.
+- `tests/test-backend-ops.cpp`: #32820 compares only snapshot slot 0 for `n_seq_tokens > K`; quasar keeps
+  comparing every slot (PrismML's GDN writes all of them and the MTP rollback reads them).
+- `src/llama-impl.*`: #32574 moved `llama_clear_tensor_data` into `ggml_backend_tensor_memset`; quasar's
+  `llama_tensor_is_host_weight` stays.
+- `ggml-metal.cpp` (#31815, upstream's form of PrismML's iOS command-buffer split), includes, skill doc.
+
+Auto-merged and checked: #32807 adds an INKLING2_LOOP-only early return to `sched_copy_experts`, quasar's general
+check (ik_llama.cpp #2967) stays beside it; #32651 (RPC request helpers) keeps protocol 10.0.7; #32566 (zero
+blocks in few-row MMQ quantization) is a two-line CUDA guard. Merge-loss audit: 8 quasar lines gone, all of them
+rewritten in the resolutions above.
+
+The rest, `1d3aad2fd..9c003a97a` (98 commits), deferred: 50 files and 183 conflicting hunks against stage 1
+(55 and 188 before it, so stage 1 removes little of the GPU work). The big ones: #32677 (Metal, above), #32901 (CUDA FA data-loading refactor) against the turbo FA
+paths, #31669 (upstream GDN replay) against PrismML's replay, #32740 (FA bias). The FA and GDN ones need A4000
+KLD and test-backend-ops runs to resolve safely. PrismML cherry-picks upstream (merge base still 2026-10-26), so
+waiting for it does not shrink this range: do it in a GPU window.
 
 ## Validation
 
@@ -60,6 +79,20 @@ is smaller after PrismML absorbs it; otherwise do it in a GPU window.
 - CUDA sm_86 (ggml-cuda, llama-server, test-backend-ops), Vulkan (same targets) and HIP gfx1201 (ggml-hip):
   compile clean. Nothing was run on a GPU; GPU validation
   (test-backend-ops CUDA and Vulkan on the A4000, TQ3_4S, PQ1_0 kernels, Bonsai KLD) is pending.
+
+## GPU run list (A4000 window; the owner stops the nvidia-0 unit and its socket first)
+
+On `sync/ggml-stage1-20261125` (it contains the sync branch and the Vulkan barrier), CUDA build with
+`-DCMAKE_CUDA_ARCHITECTURES=86` and a Vulkan build, one at a time:
+
+1. `test-backend-ops -b CUDA0` and `-b Vulkan0`, ops `MUL_MAT`, `MUL_MAT_ID`, `FLASH_ATTN_EXT`, `GATED_DELTA_NET`,
+   `GET_ROWS`, `CPY`, `SET_ROWS`. New since the last GPU run: TQ3_4S (CUDA MMQ, tile loader fixed here), PQ1_0,
+   the few-row MMQ zero-block guard (#32566), every snapshot slot of GATED_DELTA_NET.
+2. Vulkan host barrier: the op runs above, then Bonsai 2 27B on Vulkan at temperature 0, the same prompt on this
+   build and on main: same tokens, tg128 within noise (InferSSD measured no cost).
+3. KLD of Bonsai 2 27B PQ2_0 against main's logits (`llama-perplexity --kl-divergence-base`), CUDA and Vulkan.
+4. Server smoke on the production flags (`-np 2 --kv-unified`, turbo3, `draft-mtp,ngram-mod`): two agent turns
+   with tool calls (the qwen3-coder parser is now token-aware, #29307) and a sleep/wake.
 
 ## ik_llama.cpp triage (162147322)
 
