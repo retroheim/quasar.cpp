@@ -1956,7 +1956,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
 
-    prec_policy.apply(res);
+    prec_policy.apply(res, w);
 
     if (w_s) {
         res = ggml_mul(ctx0, res, w_s);
@@ -2030,7 +2030,6 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * ids,
           const llama_moe_offload_layer * moe) const {
     ggml_tensor * w_s = model.get_w_scale(w);
-
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     auto set_prec = [&](ggml_tensor * mm) {
@@ -2052,7 +2051,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     }
 
     // after the NVFP4 default, so that the policy can request a higher precision
-    prec_policy.apply(res);
+    prec_policy.apply(res, w);
 
     if (w_s) {
         const int64_t n_expert = w_s->ne[0];
@@ -2845,9 +2844,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
             //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
             //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
+            const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+
             llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
 
-            if (arch == LLM_ARCH_MISTRAL4 || arch == LLM_ARCH_MELLUM || arch == LLM_ARCH_FLINT) {
+            if (use_amax) {
                 amax_src1 = build_amax_src1_f16(cur);
                 cur = amax_src1.res;
             }
@@ -2865,7 +2866,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             experts = build_lora_mm_id(down_exps, cur_down, ids_mm, l); // [n_embd, n_expert_used, n_tokens]
-            //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
             cb(experts, "ffn_moe_down", il);
 
             if (amax_src1.scale_s) {
