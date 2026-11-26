@@ -103,8 +103,6 @@ struct buffer_view {
     }
 };
 
-void llama_clear_tensor_data(ggml_tensor * t, size_t offset, size_t size);
-
 // weights in host memory, e.g. the MoE experts kept in the CPU
 bool llama_tensor_is_host_weight(const ggml_tensor * t);
 

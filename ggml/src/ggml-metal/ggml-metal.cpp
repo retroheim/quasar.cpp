@@ -667,13 +667,12 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     ggml_metal_graph_optimize(ctx, cgraph);
 }
 
-// iOS can stop a GPU command buffer that runs for more than a few seconds.
-// Use more, shorter command buffers there so large prompt batches stay under that limit.
+// iOS can stop a command buffer that runs for more than a few seconds, so split the graph into shorter ones there
 #if TARGET_OS_IPHONE
 #define GGML_METAL_DEFAULT_N_CB 8
 #else
 #define GGML_METAL_DEFAULT_N_CB 1
-#endif
+#endif // TARGET_OS_IPHONE
 
 static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {
     GGML_ASSERT(ggml_backend_is_metal(backend));
