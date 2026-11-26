@@ -1199,6 +1199,28 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
     );
 }
 
+// quasar: record last in a submission whose results the host reads after waiting on its fence. The fence orders
+// device work only; the writes must also be made available to the host stage, or the host can read stale
+// host-visible memory (seen on an integrated GPU by InferSSD #399). [TAG_QUASAR_VK_HOST_BARRIER]
+void ggml_vk_sync_host(vk_context& subctx) {
+    if (subctx->s == nullptr) {
+        return;
+    }
+    const bool transfer_queue = subctx->p->q->transfer_only;
+
+    subctx->s->buffer->buf.pipelineBarrier(
+        subctx->p->q->stage_flags,
+        vk::PipelineStageFlagBits::eHost,
+        {},
+        { {
+          { !transfer_queue ? (vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite) : vk::AccessFlagBits::eTransferWrite },
+          { vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eHostWrite }
+        } },
+        {},
+        {}
+    );
+}
+
 static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
     VK_LOG_DEBUG("ggml_vk_set_event()");
 
@@ -14458,6 +14480,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 #endif
 
     if (submit || last_node) {
+        if (last_node) {
+            // the graph's outputs may be in host memory (a host pointer, or host-visible memory on UMA)
+            ggml_vk_sync_host(compute_ctx);
+        }
         ggml_vk_ctx_end(compute_ctx);
 
         // TODO probably it'd be better to pass a exit_node flag to ggml_vk_compute_forward
@@ -15148,6 +15174,8 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             cmd_buf = compute_ctx->s->buffer;
         }
 
+        // asynchronous reads are copied out of the staging buffer after the wait below
+        ggml_vk_sync_host(compute_ctx);
         ggml_vk_ctx_end(compute_ctx);
 
         for (auto& cpy : compute_ctx->in_memcpys) {

@@ -204,6 +204,11 @@ Every line we change in a file owned by a source fork is a potential conflict on
   side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).
 - **Vulkan FA f32 accumulation** for every quantized K/V type (`ggml-vulkan.cpp`, f32acc predicate).
   q8_0 at head size 128 produced inf with f16 accumulation on RADV (reproduced in test-backend-ops).
+- **Vulkan host-read barrier** (`ggml_vk_sync_host`, `TAG_QUASAR_VK_HOST_BARRIER`, idea from InferSSD #399):
+  a barrier from the queue's stages into the host stage, recorded at the end of a graph, in
+  `ggml_vk_submit_sync` and in `ggml_vk_synchronize` before their fence wait. A fence orders device work
+  only; without the barrier the host may read stale staging, pinned or UMA memory. ggml master has no such
+  barrier (only the direct UMA read path, #23770). Drop it if upstream adds an equivalent.
 - **CUDA `quantize_q8_1`** stores `ds.y = d * sum(q)` (TheTom `6000b3c66`, matches the CPU reference).
 - **Fixes to upstream code kept until upstream has them** (2026-11-22; if a sync rewrites the spot, re-check the fix):
   `ggml-backend.cpp` `ggml_backend_sched_split_graph` lists a host expert tensor as an input of every split whose

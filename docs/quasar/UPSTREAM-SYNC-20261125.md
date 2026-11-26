@@ -73,7 +73,9 @@ work and ik's own CPU kernels.
 - **#399 (high)**: ggml-vulkan waits on a fence before host reads, but a fence does not make device writes
   visible to the host; it records a queue -> host barrier at graph end, before synchronous staging reads and
   in `ggml_vk_synchronize`. ggml master has the same gap; affects host-visible / host-pointer buffers.
-  Port with the next Vulkan GPU validation.
+  **Ported** (`TAG_QUASAR_VK_HOST_BARRIER`): the same three sites, the staging one in `ggml_vk_submit_sync`,
+  which every synchronous read goes through (including the batched and pinned reads of #31418). Compiles;
+  run test-backend-ops on Vulkan in the GPU window.
 - **#390**: slot-start headers and SSE pings, the same fix as `TAG_QUASAR_STREAM_EARLY_HEADERS`.
 - **#373** one prompt-cache state per conversation (replace older states of the same conversation),
   **#383** restore from prefix caches made elsewhere, **#377** share an app's leading context across
