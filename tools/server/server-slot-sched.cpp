@@ -162,6 +162,13 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
         throw std::runtime_error("unsupported file version");
     }
 
+    // quasar: bound every part by the file size before summing them, so a corrupt header cannot wrap the sum
+    // to the file size and reach a huge allocation
+    if (header.n_hashes > entry.size / sizeof(server_tokens::prefix_hash) || header.size_tokens > entry.size ||
+            header.size_main > entry.size || header.size_drft > entry.size || header.size_checkpoints > entry.size) {
+        throw std::runtime_error("invalid header");
+    }
+
     const uint64_t size_hashes = header.n_hashes * sizeof(server_tokens::prefix_hash);
     const uint64_t size_file   = sizeof(header) + size_hashes + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
 
@@ -496,6 +503,12 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         for (uint64_t i = 0; i < header.n_checkpoints; i++) {
             server_cache_disk_checkpoint ckpt_header;
             read_bytes(in, &ckpt_header, sizeof(ckpt_header));
+
+            // quasar: each part is bounded first, so the sum below cannot wrap
+            if (ckpt_header.size_tgt > header.size_checkpoints || ckpt_header.size_dft > header.size_checkpoints ||
+                    ckpt_header.size_spec > header.size_checkpoints) {
+                throw std::runtime_error("invalid checkpoint size");
+            }
 
             size_checkpoints += sizeof(ckpt_header) + ckpt_header.size_tgt + ckpt_header.size_dft + ckpt_header.size_spec;
             if (size_checkpoints > header.size_checkpoints) {
