@@ -266,12 +266,18 @@ GGML_API void turbo_cpu_fwht_inverse(float * x, int group_size) {
 /* ---------- TURBO3_0: 3-bit PolarQuant with WHT rotation ---------- */
 
 void quantize_row_turbo3_0_ref(const float * GGML_RESTRICT x, block_turbo3_0 * GGML_RESTRICT y, int64_t k) {
+    // WHT group size from the global (the CPU SET_ROWS handler passes its own through the _g variant)
+    extern int turbo3_cpu_wht_group_size;
+    quantize_row_turbo3_0_ref_g(x, y, k, turbo3_cpu_wht_group_size);
+}
+
+void quantize_row_turbo3_0_ref_g(const float * GGML_RESTRICT x_in, void * GGML_RESTRICT y_out, int64_t k, int group_size) {
+    const float * GGML_RESTRICT x = x_in;
+    block_turbo3_0 * GGML_RESTRICT y = (block_turbo3_0 *) y_out;
+
     assert(k % QK_TURBO3 == 0);
 
-    // Read WHT group size from global (set by CPU SET_ROWS handler before each call).
     // Fallback: 128 if row is 128-aligned, else 64.
-    extern int turbo3_cpu_wht_group_size;
-    int group_size = turbo3_cpu_wht_group_size;
     if (group_size != 64 && group_size != 128) {
         group_size = (k % 128 == 0) ? 128 : 64;
     }
@@ -363,10 +369,18 @@ size_t quantize_turbo3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
 /* ---------- TURBO2_0: 2-bit PolarQuant (no QJL) ---------- */
 
 void quantize_row_turbo2_0_ref(const float * GGML_RESTRICT x, block_turbo2_0 * GGML_RESTRICT y, int64_t k) {
+    // WHT group size from the global (the CPU SET_ROWS handler passes its own through the _g variant)
+    extern int turbo3_cpu_wht_group_size;
+    quantize_row_turbo2_0_ref_g(x, y, k, turbo3_cpu_wht_group_size);
+}
+
+void quantize_row_turbo2_0_ref_g(const float * GGML_RESTRICT x_in, void * GGML_RESTRICT y_out, int64_t k, int group_size) {
+    const float * GGML_RESTRICT x = x_in;
+    block_turbo2_0 * GGML_RESTRICT y = (block_turbo2_0 *) y_out;
+
     assert(k % QK_TURBO2 == 0);
 
-    extern int turbo3_cpu_wht_group_size;
-    int group_size = turbo3_cpu_wht_group_size;
+    // Fallback: 128 if row is 128-aligned, else 64.
     if (group_size != 64 && group_size != 128) {
         group_size = (k % 128 == 0) ? 128 : 64;
     }
