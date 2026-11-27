@@ -10,6 +10,7 @@
 
 #include "json.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <thread>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using json = common_json;
@@ -322,6 +324,31 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 // if validate_utf8(text) == text.size(), then the whole text is valid utf8
 size_t validate_utf8(const std::string& text);
 
+struct server_stop_match {
+    size_t pos = std::string_view::npos;
+    const std::string * word = nullptr;
+};
+
+inline server_stop_match server_find_stop(std::string_view text, const std::vector<std::string> & words,
+        size_t last_token_size, bool full) {
+    const size_t before_last = text.size() - std::min(text.size(), last_token_size);
+    server_stop_match match;
+    for (const auto & word : words) {
+        if (word.empty() || (full && word.size() > text.size())) {
+            continue;
+        }
+        const size_t from = before_last - std::min(before_last, word.size());
+        const size_t pos = full ? text.find(word, from) : string_find_partial_stop(text, word);
+        if (pos < match.pos) {
+            match = {pos, &word};
+            if (pos == 0) {
+                break;
+            }
+        }
+    }
+    return match;
+}
+
 // true if the address is publicly routable
 bool server_addr_is_public(const std::string & addr);
 
@@ -428,13 +455,6 @@ server_tokens tokenize_oai_content_array(
     bool add_special,
     bool parse_special,
     const mtmd_helper_init_opt & init_opt);
-
-// TODO: move it to server-task.cpp
-json format_embeddings_response_oaicompat(
-    const json & request,
-    const std::string & model_name,
-    const json & embeddings,
-    bool use_base64 = false);
 
 // TODO: move it to server-task.cpp
 json format_response_rerank(
@@ -627,6 +647,8 @@ std::string format_anthropic_sse(const json & data);
 
 bool is_valid_utf8(const std::string & str);
 
+void append_token_piece(json & tokens, llama_token token, std::string piece);
+
 //
 // formatting output responses
 // TODO: move these to server-task.cpp
@@ -644,9 +666,11 @@ llama_tokens format_prompt_infill(
         const llama_tokens & tokens_prompt);
 
 std::string format_rerank_template(
-        const std::string & tmpl,
-        const std::string & query,
-        const std::string & doc);
+        std::string_view tmpl,
+        std::string_view query,
+        std::string_view doc,
+        size_t query_media = 0,
+        size_t doc_media = 0);
 
 // format rerank task: [BOS]query[EOS][SEP]doc[EOS].
 // query_files/doc_files carry decoded media for multimodal (Qwen) inputs; when non-empty the

@@ -42,6 +42,8 @@ struct common_trie {
   private:
     int32_t n_patterns = 0;
 
+    size_t get_or_create_child(size_t parent, uint32_t symbol);
+
     size_t create_node() {
         size_t index = nodes.size();
         nodes.emplace_back();

@@ -7,6 +7,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -690,18 +691,29 @@ struct parser_executor {
 
     common_peg_parse_result operator()(const common_peg_until_parser & p) const {
         common_trie matcher(p.delimiters);
+        const auto & root = matcher.nodes.front().children;
+        std::array<bool, 128> ascii_start{};
+        for (const auto & child : root) {
+            if (child.first < ascii_start.size()) {
+                ascii_start[child.first] = true;
+            }
+        }
 
         // Scan input and check for delimiters
         size_t pos = start_pos;
-        size_t last_valid_pos = start_pos;
         std::vector<common_peg_invalid_utf8> invalid_utf8;
 
         while (pos < ctx.input.size()) {
+            const auto byte = static_cast<unsigned char>(ctx.input[pos]);
+            if (byte < ascii_start.size() && !ascii_start[byte]) {
+                ++pos;
+                continue;
+            }
             auto utf8_result = common_parse_utf8_codepoint(ctx.input, pos);
 
             if (utf8_result.status == utf8_parse_result::INCOMPLETE && ctx.is_lenient()) {
                 // The rest of the sequence may still arrive, return what we have so far
-                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, last_valid_pos, {}, std::move(invalid_utf8));
+                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, pos, {}, std::move(invalid_utf8));
             }
 
             if (utf8_result.status != utf8_parse_result::SUCCESS) {
@@ -709,7 +721,11 @@ struct parser_executor {
                 // A delimiter cannot start inside bytes that fail to decode, so consume them and move on
                 invalid_utf8.push_back({pos, utf8_result.bytes_consumed});
                 pos += utf8_result.bytes_consumed;
-                last_valid_pos = pos;
+                continue;
+            }
+
+            if (byte >= ascii_start.size() && root.find(utf8_result.codepoint) == root.end()) {
+                pos += utf8_result.bytes_consumed;
                 continue;
             }
 
@@ -728,14 +744,13 @@ struct parser_executor {
             }
 
             pos += utf8_result.bytes_consumed;
-            last_valid_pos = pos;
         }
 
-        if (last_valid_pos == ctx.input.size() && ctx.is_lenient()) {
+        if (pos == ctx.input.size() && ctx.is_lenient()) {
             // Reached the end of a partial stream, there might still be more input that we need to consume.
-            return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, last_valid_pos, {}, std::move(invalid_utf8));
+            return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, pos, {}, std::move(invalid_utf8));
         }
-        return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, last_valid_pos, {}, std::move(invalid_utf8));
+        return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos, {}, std::move(invalid_utf8));
     }
 
     common_peg_parse_result operator()(const common_peg_schema_parser & p) {

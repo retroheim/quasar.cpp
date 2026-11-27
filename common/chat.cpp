@@ -122,8 +122,15 @@ void common_chat_msg_delimiters::tokenize(const llama_vocab * vocab) {
 }
 
 common_chat_msg_spans common_chat_msg_delimiters::split(const llama_tokens & tokens, const std::map<size_t, size_t> & skips) const {
-    std::vector<std::pair<common_chat_role, size_t>> matches;
+    common_chat_msg_spans spans;
+    if (delimiters.empty()) {
+        return spans;
+    }
 
+    const auto & first = delimiters.front().tokens;
+    const bool shared_start = !first.empty() && std::all_of(delimiters.begin(), delimiters.end(), [&](const auto & d) {
+        return !d.tokens.empty() && d.tokens.front() == first.front();
+    });
     auto skip = skips.begin();
     for (size_t i = 0; i < tokens.size();) {
         if (skip != skips.end() && i == skip->first) {
@@ -131,25 +138,31 @@ common_chat_msg_spans common_chat_msg_delimiters::split(const llama_tokens & tok
             ++skip;
             continue;
         }
+        if (shared_start) {
+            const size_t limit = skip != skips.end() && skip->first > i ? std::min(skip->first, tokens.size()) : tokens.size();
+            const auto stop = tokens.begin() + limit;
+            i = std::find(tokens.begin() + i, stop, first.front()) - tokens.begin();
+            if (i == limit) {
+                continue;
+            }
+        }
         for (const auto & d : delimiters) {
-            if (i + d.tokens.size() > tokens.size()) {
+            if (!d.tokens.empty() && d.tokens.front() != tokens[i]) {
+                continue;
+            }
+            if (d.tokens.size() > tokens.size() - i) {
                 continue;
             }
             if (std::equal(d.tokens.begin(), d.tokens.end(), tokens.begin() + i)) {
-                matches.emplace_back(d.role, i);
+                if (!spans.spans.empty()) {
+                    auto & previous = spans.spans.back();
+                    previous.len = i - previous.pos;
+                }
+                spans.add(d.role, i, tokens.size() - i);
                 break;
             }
         }
         i++;
-    }
-
-    matches.emplace_back(COMMON_CHAT_ROLE_UNKNOWN, tokens.size());
-
-    common_chat_msg_spans spans;
-    for (size_t i = 0; i + 1 < matches.size(); i++) {
-        const auto & curr = matches[i];
-        const auto & next = matches[i + 1];
-        spans.add(curr.first, curr.second, next.second - curr.second);
     }
 
     return spans;
@@ -1850,8 +1863,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         LOG_DBG("No parser definition detected, assuming pure content parser.");
     }
 
-    common_chat_input effective_input = input;
-    effective_input.prepend(params.generation_prompt);
+    common_chat_input effective_input = params.generation_prompt;
+    effective_input.append(input);
 
     //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.text.c_str());
 
@@ -1933,11 +1946,20 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     {
         // Recovery must not turn a corrupted tool call into an executable one: malformed bytes inside a tool call
         // surface as U+FFFD in its fields after the retry, or stay raw when the parser accepted them directly
-        std::string tmp;
-        const bool input_malformed = recovered_malformed_utf8 || common_utf8_sanitize(ctx.input, tmp);
+        std::optional<bool> input_malformed;
         const auto corrupted = [&](const std::string & f) {
             std::string tmp_f;
-            return (input_malformed && f.find("\xef\xbf\xbd") != std::string::npos) || common_utf8_sanitize(f, tmp_f);
+            if (common_utf8_sanitize(f, tmp_f)) {
+                return true;
+            }
+            if (f.find("\xef\xbf\xbd") == std::string::npos) {
+                return false;
+            }
+            if (!input_malformed.has_value()) {
+                std::string tmp;
+                input_malformed = recovered_malformed_utf8 || common_utf8_sanitize(ctx.input, tmp);
+            }
+            return *input_malformed;
         };
         for (const auto & tool_call : msg.tool_calls) {
             if (corrupted(tool_call.id) || corrupted(tool_call.name) || corrupted(tool_call.arguments)) {

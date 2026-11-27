@@ -127,13 +127,20 @@ COMMON_JSON_UMAP(size_t)
 
 template <typename T>
 static std::shared_ptr<common_json> vec_json(const std::vector<T> & vals) {
-    common_json out = common_json::array();
-
-    for (const auto & val : vals) {
-        out.push_back(val);
-    }
-
-    return std::make_shared<common_json>(std::move(out));
+    return guard([&] {
+        auto out = std::make_shared<common_json>();
+        if constexpr (std::is_same<T, common_json>::value) {
+            ordered_json::array_t array;
+            array.reserve(vals.size());
+            for (const auto & val : vals) {
+                array.push_back(as_json(&val));
+            }
+            as_json(out.get()) = std::move(array);
+        } else {
+            as_json(out.get()) = ordered_json(vals);
+        }
+        return out;
+    });
 }
 
 // a vector value is usable only for the types below
@@ -344,13 +351,13 @@ std::string common_json::dump_safe(int indent) const {
     return as_json(this).dump(indent, ' ', false, ordered_json::error_handler_t::replace);
 }
 
-// an array is indexed directly, an object needs a walk from the start
 common_json & common_json::iterator::operator*() const {
     return guard([&]() -> common_json & {
         ordered_json & j = as_json(node);
 
         if (j.is_object()) {
-            return as_common(std::next(j.begin(), idx).value());
+            const auto it = j.get_ref<ordered_json::object_t &>().begin() + idx;
+            return as_common(it->second);
         }
         if (j.is_array()) {
             return as_common(j[idx]);
@@ -362,7 +369,13 @@ common_json & common_json::iterator::operator*() const {
 }
 
 std::string common_json::iterator::key() const {
-    return guard([&] { return std::next(as_json(node).begin(), idx).key(); });
+    return guard([&] {
+        const auto & j = as_json(node);
+        if (j.is_object()) {
+            return (j.get_ref<const ordered_json::object_t &>().begin() + idx)->first;
+        }
+        return std::next(j.begin(), idx).key();
+    });
 }
 
 common_json::iterator common_json::begin() const {
@@ -379,9 +392,8 @@ common_json::items_view::entry common_json::items_view::iterator::operator*() co
         ordered_json & j = as_json(node);
 
         if (j.is_object()) {
-            auto it = std::next(j.begin(), idx);
-
-            return { it.key(), as_common(it.value()) };
+            const auto it = j.get_ref<ordered_json::object_t &>().begin() + idx;
+            return { it->first, as_common(it->second) };
         }
         if (j.is_array()) {
             return { std::to_string(idx), as_common(j[idx]) };

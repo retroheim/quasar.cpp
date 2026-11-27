@@ -155,8 +155,8 @@ struct task_result_state {
 
     task_result_state(common_chat_session session = {});
 
-    // parse partial tool calls and update the internal state
-    common_chat_msg update_chat_msg(
+    // Returns the current message stored in this state.
+    const common_chat_msg & update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
@@ -559,6 +559,12 @@ struct server_task_result_embd : server_task_result {
     json to_json_oaicompat();
 };
 
+json format_embeddings_response_oaicompat(
+        const json & request,
+        const std::string & model_name,
+        const std::vector<server_task_result_ptr> & results,
+        bool use_base64);
+
 // one event of a realtime conversation: text and audio of the response being generated, or its end
 struct server_task_result_realtime : server_task_result {
     common_chat_input  content;             // the text with its token
@@ -625,11 +631,6 @@ struct server_task_result_metrics : server_task_result {
 
     virtual json to_json() override;
 
-    struct metric_item {
-        std::string name;
-        std::string description;
-        double value; // prometheus values are always float64
-    };
     std::string to_metrics();
 };
 

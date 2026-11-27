@@ -79,6 +79,38 @@ def test_slot_save_restore():
     assert res.body["timings"]["prompt_n"] == 1
 
 
+def test_slot_restore_rejects_truncated_tensor_state():
+    server.start()
+    prompt = {
+        "prompt": "The quick brown fox jumps over the lazy dog.",
+        "n_predict": 1,
+        "temperature": 0,
+        "return_tokens": True,
+        "id_slot": 0,
+    }
+    original = server.make_request("POST", "/completion", data=dict(prompt, cache_prompt=False))
+    assert original.status_code == 200
+    assert len(original.body["tokens"]) == 1
+
+    saved = server.make_request("POST", "/slots/0?action=save", data={"filename": "valid.bin"})
+    assert saved.status_code == 200
+    with open(os.path.join(server.slot_save_path, "valid.bin"), "rb") as file:
+        state = file.read()
+    assert len(state) == saved.body["n_written"] > 4096
+    with open(os.path.join(server.slot_save_path, "truncated.bin"), "wb") as file:
+        file.write(state[:-4096])
+
+    rejected = server.make_request("POST", "/slots/0?action=restore", data={"filename": "truncated.bin"})
+    assert rejected.status_code == 400
+    restored = server.make_request("POST", "/slots/0?action=restore", data={"filename": "valid.bin"})
+    assert restored.status_code == 200
+    assert restored.body["n_restored"] == saved.body["n_saved"]
+    replay = server.make_request("POST", "/completion", data=dict(prompt, cache_prompt=True))
+    assert replay.status_code == 200
+    assert replay.body["tokens"] == original.body["tokens"]
+    assert replay.body["timings"]["cache_n"] > 0
+
+
 def test_slot_restore_legacy_token_list():
     global server
     server.start()
@@ -698,7 +730,7 @@ def parse_ckpt_appendix(data):
 
 
 # a damaged appendix must be ignored, or its checkpoints dropped when they fail to load, without aborting the server
-@pytest.mark.parametrize("damage", ["oversized_blob", "empty_target", "corrupt_state", "many_checkpoints"])
+@pytest.mark.parametrize("damage", ["oversized_blob", "empty_target", "corrupt_state", "many_checkpoints", "empty_discarded_target"])
 def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     server = swa_server
     server.start()
@@ -755,8 +787,17 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     else:
         # more than 1024 entries: one-byte fillers that never match go first, the real checkpoints stay last
         filler = struct.pack("<qiiQBQQ", 0, 0, 1 << 30, 1, 0, 0, 0)
-        data = data[:off + 12] + filler * (1025 - len(ckpts)) + data[off + 12:]
+        extras = 1025 - len(ckpts)
+        if damage == "empty_discarded_target":
+            empty = struct.pack("<qiiQQQ", 0, 0, 1 << 30, 0, 0, 0)
+            appended = empty + filler * (extras - 1)
+        else:
+            appended = filler * extras
+        data = data[:off + 12] + appended + data[off + 12:]
         struct.pack_into("<I", data, off + 8, 1025)
+        if damage == "many_checkpoints":
+            # A trailing draft appendix checks the end offset after skipping old checkpoints.
+            data += struct.pack("<IIQQ", 0x54464453, 1, 0, 0)
 
     with open(path, "wb") as f:
         f.write(data)
@@ -765,8 +806,10 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
         "filename": "ckpt_damaged.bin",
     })
     assert res.status_code == 200
-    if damage in ("oversized_blob", "empty_target"):
+    if damage in ("oversized_blob", "empty_target", "empty_discarded_target"):
         assert res.body["n_read"] == off
+    elif damage == "many_checkpoints":
+        assert res.body["n_read"] == len(data)
 
     res = server.make_request("POST", "/completion", data={
         "prompt": base + "But the second ending was different and sad.",

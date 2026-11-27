@@ -1,0 +1,103 @@
+diff --git a/vendor/hash/sha256/sha256.c b/vendor/hash/sha256/sha256.c
+index a7a87aeb2..a5cb1166b 100644
+--- a/vendor/hash/sha256/sha256.c
++++ b/vendor/hash/sha256/sha256.c
+@@ -5,6 +5,8 @@ This code is based on public domain code from Wei Dai's Crypto++ library. */
+ #include "rotate-bits/rotate-bits.h"
+ #include "sha256.h"
+ 
++#include <string.h>
++
+ /* define it for speed optimization */
+ #define _SHA256_UNROLL
+ #define _SHA256_UNROLL2
+@@ -147,16 +149,16 @@ sha256_transform(uint32_t *state, const uint32_t *data)
+ #undef s1
+ 
+ static void
+-sha256_write_byte_block(sha256_t *p)
++sha256_write_byte_block(sha256_t *p, const unsigned char *data)
+ {
+   uint32_t data32[16];
+   unsigned i;
+   for (i = 0; i < 16; i++)
+     data32[i] =
+-      ((uint32_t)(p->buffer[i * 4    ]) << 24) +
+-      ((uint32_t)(p->buffer[i * 4 + 1]) << 16) +
+-      ((uint32_t)(p->buffer[i * 4 + 2]) <<  8) +
+-      ((uint32_t)(p->buffer[i * 4 + 3]));
++      ((uint32_t)(data[i * 4    ]) << 24) +
++      ((uint32_t)(data[i * 4 + 1]) << 16) +
++      ((uint32_t)(data[i * 4 + 2]) <<  8) +
++      ((uint32_t)(data[i * 4 + 3]));
+   sha256_transform(p->state, data32);
+ }
+ 
+@@ -174,18 +176,30 @@ sha256_hash(unsigned char *buf, const unsigned char *data, size_t size)
+ void
+ sha256_update(sha256_t *p, const unsigned char *data, size_t size)
+ {
+-  uint32_t curBufferPos = (uint32_t)p->count & 0x3F;
+-  while (size > 0)
++  const size_t curBufferPos = (size_t)p->count & 0x3F;
++  if (size == 0)
++    return;
++  p->count += size;
++
++  if (curBufferPos != 0)
++  {
++    const size_t space = sizeof(p->buffer) - curBufferPos;
++    const size_t n = size < space ? size : space;
++    memcpy(p->buffer + curBufferPos, data, n);
++    if (n < space)
++      return;
++    sha256_write_byte_block(p, p->buffer);
++    data += n;
++    size -= n;
++  }
++  while (size >= sizeof(p->buffer))
+   {
+-    p->buffer[curBufferPos++] = *data++;
+-    p->count++;
+-    size--;
+-    if (curBufferPos == 64)
+-    {
+-      curBufferPos = 0;
+-      sha256_write_byte_block(p);
+-    }
++    sha256_write_byte_block(p, data);
++    data += sizeof(p->buffer);
++    size -= sizeof(p->buffer);
+   }
++  if (size != 0)
++    memcpy(p->buffer, data, size);
+ }
+ 
+ 
+@@ -196,19 +210,20 @@ sha256_final(sha256_t *p, unsigned char *digest)
+   uint32_t curBufferPos = (uint32_t)p->count & 0x3F;
+   unsigned i;
+   p->buffer[curBufferPos++] = 0x80;
+-  while (curBufferPos != (64 - 8))
++  if (curBufferPos > 64 - 8)
+   {
+-    curBufferPos &= 0x3F;
+-    if (curBufferPos == 0)
+-      sha256_write_byte_block(p);
+-    p->buffer[curBufferPos++] = 0;
++    memset(p->buffer + curBufferPos, 0, 64 - curBufferPos);
++    sha256_write_byte_block(p, p->buffer);
++    curBufferPos = 0;
+   }
++  memset(p->buffer + curBufferPos, 0, 64 - 8 - curBufferPos);
++  curBufferPos = 64 - 8;
+   for (i = 0; i < 8; i++)
+   {
+     p->buffer[curBufferPos++] = (unsigned char)(lenInBits >> 56);
+     lenInBits <<= 8;
+   }
+-  sha256_write_byte_block(p);
++  sha256_write_byte_block(p, p->buffer);
+ 
+   for (i = 0; i < 8; i++)
+   {

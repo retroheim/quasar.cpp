@@ -1,5 +1,6 @@
 #include "server-task.h"
 
+#include "base64.hpp"
 #include "build-info.h"
 #include "server-chat.h"
 #include "chat.h"
@@ -12,6 +13,8 @@
 #include "server-quasar-cache.h"
 
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 //
 // task_params
@@ -19,11 +22,10 @@
 
 json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const {
     json data = json::array();
-    for (const auto & lb : logit_bias) {
-        data.push_back(json{
-            {"bias", lb.bias},
-            {"token", lb.token},
-        });
+    for (size_t i = 0; i < logit_bias.size(); ++i) {
+        auto & row = data[i];
+        row["bias"] = logit_bias[i].bias;
+        row["token"] = logit_bias[i].token;
     }
     return data;
 }
@@ -36,8 +38,10 @@ json task_params::to_json(bool only_metrics) const {
     }
 
     json lora = json::array();
-    for (auto & it : this->lora) {
-        lora.push_back({{"id", it.first}, {"scale", it.second}});
+    for (const auto & [id, scale] : this->lora) {
+        auto & row = lora[lora.size()];
+        row["id"] = id;
+        row["scale"] = scale;
     }
 
     if (only_metrics) {
@@ -83,14 +87,14 @@ json task_params::to_json(bool only_metrics) const {
             {"timings_per_token",         timings_per_token},
             {"post_sampling_probs",       post_sampling_probs},
             {"backend_sampling",          sampling.backend_sampling},
-            {"lora",                      lora},
+            {"lora",                      std::move(lora)},
         };
     }
 
     auto grammar_triggers = json::array();
     for (const auto & trigger : sampling.grammar_triggers) {
         server_grammar_trigger ct(trigger);
-        grammar_triggers.push_back(ct.to_json());
+        grammar_triggers[grammar_triggers.size()] = ct.to_json();
     }
 
     return json {
@@ -131,7 +135,7 @@ json task_params::to_json(bool only_metrics) const {
         {"min_keep",                  sampling.min_keep},
         {"grammar",                   common_grammar_value(sampling.grammar)},
         {"grammar_lazy",              sampling.grammar_lazy},
-        {"grammar_triggers",          grammar_triggers},
+        {"grammar_triggers",          std::move(grammar_triggers)},
         {"preserved_tokens",          sampling.preserved_tokens},
         {"chat_format",               common_chat_format_name(chat_format)},
         {"reasoning_format",          common_reasoning_format_name(reasoning_format)},
@@ -142,7 +146,7 @@ json task_params::to_json(bool only_metrics) const {
         {"timings_per_token",         timings_per_token},
         {"post_sampling_probs",       post_sampling_probs},
         {"backend_sampling",          sampling.backend_sampling},
-        {"lora",                      lora},
+        {"lora",                      std::move(lora)},
     };
 }
 
@@ -157,17 +161,17 @@ task_result_state::task_result_state(common_chat_session session)
     , oai_resp_message_id("msg_" + random_string()) {
 }
 
-common_chat_msg task_result_state::update_chat_msg(
+const common_chat_msg & task_result_state::update_chat_msg(
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
-    auto msg_prv_copy = chat_msg;
-    auto new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
-    if (!new_msg.empty()) {
+    const auto & parsed = is_partial ? chat_session.feed(added) : chat_session.finish(added);
+    if (!parsed.empty()) {
+        auto new_msg = parsed;
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
-        chat_msg = new_msg;
-        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
+        auto previous = std::exchange(chat_msg, std::move(new_msg));
+        auto all_diffs = common_chat_msg_diff::compute_diffs(previous, chat_msg);
 
         if (!filter_tool_calls) {
             diffs = std::move(all_diffs);
@@ -254,42 +258,29 @@ static inline std::string stop_type_to_str(stop_type type) {
 // completion_token_output
 //
 
+static void set_token_probability(json & row, llama_token id, const std::string & text, float prob, bool post_sampling_probs) {
+    row["id"] = id;
+    row["token"] = std::string_view(text).substr(0, validate_utf8(text));
+    row["bytes"] = completion_token_output::str_to_bytes(text);
+    row[post_sampling_probs ? "prob" : "logprob"] = post_sampling_probs ? prob : completion_token_output::logarithm(prob);
+}
+
 json completion_token_output::to_json(bool post_sampling_probs) const {
-    json probs_for_token = json::array();
-    for (const auto & p : probs) {
-        std::string txt(p.txt);
-        txt.resize(validate_utf8(txt));
-        probs_for_token.push_back(json {
-            {"id",      p.tok},
-            {"token",   txt},
-            {"bytes",   str_to_bytes(p.txt)},
-            {
-                post_sampling_probs ? "prob" : "logprob",
-                post_sampling_probs ? p.prob : logarithm(p.prob)
-            },
-        });
+    json out = json::array();
+    for (size_t i = 0; i < probs.size(); ++i) {
+        const auto & p = probs[i];
+        set_token_probability(out[i], p.tok, p.txt, p.prob, post_sampling_probs);
     }
-    return probs_for_token;
+    return out;
 }
 
 json completion_token_output::probs_vector_to_json(const std::vector<completion_token_output> & probs, bool post_sampling_probs) {
     json out = json::array();
-    for (const auto & p : probs) {
-        std::string txt(p.text_to_send);
-        txt.resize(validate_utf8(txt));
-        out.push_back(json {
-            {"id",           p.tok},
-            {"token",        txt},
-            {"bytes",        str_to_bytes(p.text_to_send)},
-            {
-                post_sampling_probs ? "prob" : "logprob",
-                post_sampling_probs ? p.prob : logarithm(p.prob)
-            },
-            {
-                post_sampling_probs ? "top_probs" : "top_logprobs",
-                p.to_json(post_sampling_probs)
-            },
-        });
+    for (size_t i = 0; i < probs.size(); ++i) {
+        const auto & p = probs[i];
+        auto & row = out[i];
+        set_token_probability(row, p.tok, p.text_to_send, p.prob, post_sampling_probs);
+        row[post_sampling_probs ? "top_probs" : "top_logprobs"] = p.to_json(post_sampling_probs);
     }
     return out;
 }
@@ -300,11 +291,7 @@ float completion_token_output::logarithm(float x) {
 }
 
 std::vector<unsigned char> completion_token_output::str_to_bytes(const std::string & str) {
-    std::vector<unsigned char> bytes;
-    for (unsigned char c : str) {
-        bytes.push_back(c);
-    }
-    return bytes;
+    return std::vector<unsigned char>(str.begin(), str.end());
 }
 
 //
@@ -1504,6 +1491,40 @@ json server_task_result_embd::to_json_oaicompat() {
     };
 }
 
+json format_embeddings_response_oaicompat(
+        const json & request,
+        const std::string & model_name,
+        const std::vector<server_task_result_ptr> & results,
+        bool use_base64) {
+    json response = {
+        {"model", json_value(request, "model", model_name)},
+        {"object", "list"},
+        {"usage", json::object()},
+        {"data", json::array()},
+    };
+    auto & data = response["data"];
+    int32_t n_tokens = 0;
+    for (size_t i = 0; i < results.size(); ++i) {
+        const auto * result = dynamic_cast<const server_task_result_embd *>(results[i].get());
+        GGML_ASSERT(result && !result->embedding.empty());
+        const auto & values = result->embedding.front();
+        auto & row = data[i];
+        if (use_base64) {
+            row["embedding"] = base64::encode(reinterpret_cast<const char *>(values.data()), values.size() * sizeof(float));
+        } else {
+            row["embedding"] = values;
+        }
+        row["index"] = i;
+        row["object"] = "embedding";
+        if (use_base64) {
+            row["encoding_format"] = "base64";
+        }
+        n_tokens += result->n_tokens;
+    }
+    response["usage"] = json{{"prompt_tokens", n_tokens}, {"total_tokens", n_tokens}};
+    return response;
+}
+
 //
 // server_task_result_rerank
 //
@@ -1573,86 +1594,31 @@ json server_task_result_metrics::to_json() {
 
 // metrics definition: https://prometheus.io/docs/practices/naming/#metric-names
 std::string server_task_result_metrics::to_metrics() {
-    const std::vector<metric_item> counters = {
-        {
-            "prompt_tokens_total",
-            "Number of prompt tokens processed, excluding cached tokens",
-            (double) metrics.prompt.count
-        }, {
-            "prompt_tokens_cached_total",
-            "Number of prompt tokens reused from the cache",
-            (double) metrics.n_prompt_cached
-        }, {
-            "prompt_seconds_total",
-            "Total time spent processing prompts",
-            metrics.prompt.time / 1.e6
-        }, {
-            "tokens_predicted_total",
-            "Number of generation tokens processed",
-            (double) metrics.predict.count
-        }, {
-            "tokens_predicted_seconds_total",
-            "Total time spent generating tokens",
-            metrics.predict.time / 1.e6
-        }, {
-            "n_decode_total",
-            "Total number of llama_decode() calls, excluding speculative decoding and multimodal decoding",
-            (double) metrics.n_decode
-        }, {
-            "n_tokens_max",
-            "Largest observed sequence length (prompt + generation)",
-            (double) metrics.n_tokens_max
-        }, {
-            "spec_decode_num_draft_tokens_total",
-            "Speculative: Total draft tokens generated",
-            (double) metrics.n_draft_tokens
-        }, {
-            "spec_decode_num_accepted_tokens_total",
-            "Speculative: Total draft tokens accepted by the target model",
-            (double) metrics.n_draft_accepted
-        }, {
-            "spec_decode_num_drafts_total",
-            "Speculative: Total speculative decoding verification steps",
-            (double) metrics.n_draft_verif_steps
-        },
-    };
+    std::ostringstream prometheus;
+#define WRITE_METRIC(type, name, description, value) \
+    prometheus << "# HELP llamacpp:" name " " description "\n" \
+                  "# TYPE llamacpp:" name " " type "\n" \
+                  "llamacpp:" name " " << (value) << '\n'
 
-    const std::vector<metric_item> gauges = {
-        {
-            "prompt_tokens_seconds",
-            "Average prompt throughput in tokens/s",
-            metrics.prompt_bucket.n_per_second()
-        }, {
-            "predicted_tokens_seconds",
-            "Average generation throughput in tokens/s",
-            metrics.predict_bucket.n_per_second()
-        }, {
-            "requests_processing",
-            "Number of requests processing",
-            (double) n_processing_slots
-        }, {
-            "requests_deferred",
-            "Number of requests deferred",
-            (double) n_tasks_deferred
-        }, {
-            "n_busy_slots_per_decode",
-            "Average number of busy slots per llama_decode() call",
-            (double) metrics.n_busy_slots / std::max((double) metrics.n_decode, 1.0)
-        },
-    };
+    WRITE_METRIC("counter", "prompt_tokens_total", "Number of prompt tokens processed, excluding cached tokens", (double) metrics.prompt.count);
+    WRITE_METRIC("counter", "prompt_tokens_cached_total", "Number of prompt tokens reused from the cache", (double) metrics.n_prompt_cached);
+    WRITE_METRIC("counter", "prompt_seconds_total", "Total time spent processing prompts", metrics.prompt.time / 1.e6);
+    WRITE_METRIC("counter", "tokens_predicted_total", "Number of generation tokens processed", (double) metrics.predict.count);
+    WRITE_METRIC("counter", "tokens_predicted_seconds_total", "Total time spent generating tokens", metrics.predict.time / 1.e6);
+    WRITE_METRIC("counter", "n_decode_total", "Total number of llama_decode() calls, excluding speculative decoding and multimodal decoding", (double) metrics.n_decode);
+    WRITE_METRIC("counter", "n_tokens_max", "Largest observed sequence length (prompt + generation)", (double) metrics.n_tokens_max);
+    WRITE_METRIC("counter", "spec_decode_num_draft_tokens_total", "Speculative: Total draft tokens generated", (double) metrics.n_draft_tokens);
+    WRITE_METRIC("counter", "spec_decode_num_accepted_tokens_total", "Speculative: Total draft tokens accepted by the target model", (double) metrics.n_draft_accepted);
+    WRITE_METRIC("counter", "spec_decode_num_drafts_total", "Speculative: Total speculative decoding verification steps", (double) metrics.n_draft_verif_steps);
 
-    std::stringstream prometheus;
+    WRITE_METRIC("gauge", "prompt_tokens_seconds", "Average prompt throughput in tokens/s", metrics.prompt_bucket.n_per_second());
+    WRITE_METRIC("gauge", "predicted_tokens_seconds", "Average generation throughput in tokens/s", metrics.predict_bucket.n_per_second());
+    WRITE_METRIC("gauge", "requests_processing", "Number of requests processing", (double) n_processing_slots);
+    WRITE_METRIC("gauge", "requests_deferred", "Number of requests deferred", (double) n_tasks_deferred);
+    WRITE_METRIC("gauge", "n_busy_slots_per_decode", "Average number of busy slots per llama_decode() call",
+            (double) metrics.n_busy_slots / std::max((double) metrics.n_decode, 1.0));
 
-    auto add_items = [&prometheus](const char * type, const std::vector<metric_item> & items) {
-        for (const auto & item : items) {
-            prometheus << "# HELP llamacpp:" << item.name << " " << item.description << "\n"
-                       << "# TYPE llamacpp:" << item.name << " " << type             << "\n"
-                       << "llamacpp:"        << item.name << " " << item.value       << "\n";
-        }
-    };
-
-    add_items("counter", counters);
-    add_items("gauge",   gauges);
+#undef WRITE_METRIC
 
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {

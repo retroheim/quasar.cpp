@@ -5,7 +5,6 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "chat.h"
-#include "base64.hpp"
 #include "hash/hash.h"
 
 #include "server-common.h"
@@ -13,10 +12,13 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <random>
 #include <sstream>
+#include <string_view>
 #include <fstream>
 #include <limits>
 #include <cstring>
@@ -213,7 +215,10 @@ const char * get_media_marker() {
 std::string pcm_f32_to_s16(const float * samples, size_t n) {
     std::string bytes(n * sizeof(int16_t), '\0');
     for (size_t i = 0; i < n; i++) {
-        const int16_t v = (int16_t) std::lround(std::max(-1.0f, std::min(1.0f, samples[i])) * 32767.0f);
+        const float scaled = std::max(-1.0f, std::min(1.0f, samples[i])) * 32767.0f;
+        const int whole = (int) scaled;
+        // Compare with the half steps to round ties away from zero.
+        const int16_t v = (int16_t) (whole + (scaled >= whole + 0.5f) - (scaled <= whole - 0.5f));
         memcpy(&bytes[2 * i], &v, sizeof(v));
     }
     return bytes;
@@ -355,68 +360,56 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 }
 
 //
-// base64 utils (TODO: use the base64::decode from base64.hpp)
+// media base64 decoding stops at the first non-alphabet byte
 //
 
-static const std::string base64_chars =
-             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-             "abcdefghijklmnopqrstuvwxyz"
-             "0123456789+/";
-
-static inline bool is_base64(uint8_t c) {
-    return (isalnum(c) || (c == '+') || (c == '/'));
-}
-
-static inline raw_buffer base64_decode(const std::string & encoded_string) {
-    int i = 0;
-    int j = 0;
-    int in_ = 0;
-
-    int in_len = encoded_string.size();
-
-    uint8_t char_array_4[4];
-    uint8_t char_array_3[3];
-
-    raw_buffer ret;
-
-    while (in_len-- && (encoded_string[in_] != '=') && is_base64(encoded_string[in_])) {
-        char_array_4[i++] = encoded_string[in_]; in_++;
-        if (i == 4) {
-            for (i = 0; i < 4; i++) {
-                char_array_4[i] = base64_chars.find(char_array_4[i]);
-            }
-
-            char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-            char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-            char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-            for (i = 0; (i < 3); i++) {
-                ret.push_back(char_array_3[i]);
-            }
-
-            i = 0;
+static raw_buffer base64_decode(std::string_view encoded) {
+    static constexpr auto values = [] {
+        std::array<int8_t, 256> table{};
+        for (auto & value : table) {
+            value = -1;
         }
+        constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (size_t i = 0; i < alphabet.size(); ++i) {
+            table[uint8_t(alphabet[i])] = int8_t(i);
+        }
+        return table;
+    }();
+
+    size_t pos = 0;
+    const auto next = [&]() -> int {
+        if (pos == encoded.size()) {
+            return -1;
+        }
+        const uint8_t byte = encoded[pos++];
+        const int value = values[byte];
+        // The old decoder mapped locale-specific alphanumeric bytes to uint8_t(npos).
+        return value < 0 && byte >= 0x80 && std::isalnum(byte) ? 255 : value;
+    };
+
+    raw_buffer decoded;
+    while (pos < encoded.size()) {
+        const int a = next();
+        if (a < 0) {
+            break;
+        }
+        const int b = next();
+        if (b < 0) {
+            break;
+        }
+        decoded.push_back(uint8_t((a << 2) + ((b & 0x30) >> 4)));
+        const int c = next();
+        if (c < 0) {
+            break;
+        }
+        decoded.push_back(uint8_t(((b & 0x0f) << 4) + ((c & 0x3c) >> 2)));
+        const int d = next();
+        if (d < 0) {
+            break;
+        }
+        decoded.push_back(uint8_t(((c & 0x03) << 6) + d));
     }
-
-    if (i) {
-        for (j = i; j < 4; j++) {
-            char_array_4[j] = 0;
-        }
-
-        for (j = 0; j < 4; j++) {
-            char_array_4[j] = base64_chars.find(char_array_4[j]);
-        }
-
-        char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-        char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-        char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-        for (j = 0; j < i - 1; j++) {
-            ret.push_back(char_array_3[j]);
-        }
-    }
-
-    return ret;
+    return decoded;
 }
 
 //
@@ -507,6 +500,16 @@ public:
         return values;
     }
 
+    std::string_view read_blob() {
+        const size_t n = read<uint32_t>();
+        if (n > remaining()) {
+            throw std::runtime_error("Unexpected end of server tokens state");
+        }
+        const std::string_view blob(data + pos, n);
+        pos += n;
+        return blob;
+    }
+
     size_t remaining() const {
         return size - pos;
     }
@@ -549,26 +552,23 @@ llama_pos server_tokens::pos_next(int64_t n_tokens) const {
         return res;
     }
 
-    int64_t idx = 0;
+    size_t idx = 0;
     llama_pos pos = 0;
 
     GGML_ASSERT(n_tokens <= (int64_t)tokens.size());
+    const size_t limit = size_t(n_tokens);
 
-    while (idx < n_tokens) {
-        const auto media_it = map_idx_to_media.find(idx);
-        if (media_it != map_idx_to_media.end()) {
-            const auto & chunk = media_it->second;
-            const llama_pos n_pos = mtmd_input_chunk_get_n_pos(chunk.get());
-            const size_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
-
-            pos += n_pos;
-            idx += n_tok;
-        } else {
-            pos++;
-            idx++;
+    for (const auto & [start, chunk] : map_idx_to_media) {
+        if (start >= limit) {
+            break;
         }
+        pos += llama_pos(start - idx) + mtmd_input_chunk_get_n_pos(chunk.get());
+        idx = start + mtmd_input_chunk_get_n_tokens(chunk.get());
     }
 
+    if (idx < limit) {
+        pos += llama_pos(limit - idx);
+    }
     return pos;
 }
 
@@ -577,29 +577,33 @@ size_t server_tokens::size_up_to_pos(llama_pos max_pos) const {
         return std::min((size_t)max_pos, tokens.size());
     }
 
-    size_t idx = 0;
-    llama_pos pos = 0;
-
-    while (idx < tokens.size()) {
-        const auto media_it = map_idx_to_media.find(idx);
-        if (media_it != map_idx_to_media.end()) {
-            const auto & chunk = media_it->second;
-            const llama_pos n_pos = mtmd_input_chunk_get_n_pos(chunk.get());
-            const size_t n_tok = mtmd_input_chunk_get_n_tokens(chunk.get());
-
-            pos += n_pos;
-            idx += n_tok;
-        } else {
-            pos++;
-            idx++;
-        }
-
-        if (pos >= max_pos) {
-            break;
-        }
+    if (tokens.empty()) {
+        return 0;
+    }
+    if (max_pos <= 0) {
+        // A nonempty media stream consumes at least its first segment.
+        const auto first = map_idx_to_media.begin();
+        return first != map_idx_to_media.end() && first->first == 0 ? mtmd_input_chunk_get_n_tokens(first->second.get()) : 1;
     }
 
-    return idx;
+    size_t idx = 0;
+    size_t remaining = size_t(max_pos);
+    for (const auto & [start, chunk] : map_idx_to_media) {
+        const size_t text = start - idx;
+        if (remaining <= text) {
+            return idx + remaining;
+        }
+        remaining -= text;
+
+        const size_t positions = mtmd_input_chunk_get_n_pos(chunk.get());
+        idx = start + mtmd_input_chunk_get_n_tokens(chunk.get());
+        if (remaining <= positions) {
+            return idx;
+        }
+        remaining -= positions;
+    }
+
+    return idx + std::min(remaining, tokens.size() - idx);
 }
 
 std::string server_tokens::str() const {
@@ -750,7 +754,9 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
         throw std::runtime_error("Unsupported server tokens state version");
     }
 
-    const llama_tokens tokens = reader.read_vector<llama_token>();
+    server_tokens result;
+    result.has_mtmd = has_mtmd;
+    result.tokens = reader.read_vector<llama_token>();
 
     // the media start indices, followed by the media chunks in the same order
     const std::vector<uint32_t> media_keys = reader.read_vector<uint32_t>();
@@ -758,11 +764,9 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
         throw std::runtime_error("Cannot restore media tokens without an mmproj");
     }
 
-    server_tokens result(tokens, has_mtmd);
-
     for (const uint32_t key : media_keys) {
         const size_t start_idx = key;
-        const std::vector<char> chunk_data = reader.read_vector<char>();
+        const std::string_view chunk_data = reader.read_blob();
         if (chunk_data.empty()) {
             throw std::runtime_error("Cannot load media chunk from server tokens state");
         }
@@ -774,14 +778,11 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
         result.map_idx_to_media[start_idx] = std::move(chunk);
     }
 
-    // the hashes from the constructor do not include the media chunks
-    result.hashes.clear();
-    result.update_hashes();
-
     if (reader.remaining() >= sizeof(llama_token)) {
         throw std::runtime_error("Trailing data in server tokens state");
     }
 
+    result.update_hashes();
     return result;
 }
 
@@ -902,8 +903,11 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
 
 void server_tokens::update_hashes() {
     const size_t n_blocks = tokens.size() / hash_block_size;
-
+    if (hashes.size() >= n_blocks) {
+        return;
+    }
     std::string buf;
+    buf.reserve(prefix_hash{}.size() + hash_block_size * sizeof(llama_token));
     const auto append = [&buf](const void * data, size_t len) {
         buf.append((const char *) data, len);
     };
@@ -937,6 +941,17 @@ size_t server_tokens::get_common_prefix_lower(const std::vector<prefix_hash> & b
     // a hash covers all the tokens before it, so the equal entries come first
     size_t lo = 0;
     size_t hi = std::min(a_hashes.size(), b_hashes.size());
+    if (hi >= 16) {
+        if (a_hashes.front()[0] != b_hashes.front()[0]) {
+            hi = 0;
+        } else {
+            const auto & a_last = a_hashes[hi - 1];
+            const auto & b_last = b_hashes[hi - 1];
+            if (a_last.front() == b_last.front() && a_last == b_last) {
+                lo = hi;
+            }
+        }
+    }
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2;
         if (a_hashes[mid] == b_hashes[mid]) {
@@ -1050,8 +1065,9 @@ bool json_is_array_of_mixed_numbers_strings(const json & data) {
 
 bool json_is_array_and_contains_numbers(const json & data) {
     if (data.is_array()) {
-        for (const auto & e : data) {
-            if (e.is_number_integer()) {
+        const size_t count = data.size();
+        for (size_t i = 0; i < count; ++i) {
+            if (data.at(i).is_number_integer()) {
                 return true;
             }
         }
@@ -1062,58 +1078,45 @@ bool json_is_array_and_contains_numbers(const json & data) {
 
 json json_get_nested_values(const std::vector<std::string> & paths, const json & js) {
     json result = json::object();
+    std::string key;
 
     for (const std::string & path : paths) {
-        json current = js;
-        const auto keys = string_split<std::string>(path, /*separator*/ '/');
-        bool valid_path = true;
-        for (const std::string & k : keys) {
-            if (valid_path && current.is_object() && current.contains(k)) {
-                current = current[k];
-            } else {
-                valid_path = false;
+        const json * current = &js;
+        size_t start = 0;
+        while (current->is_object()) {
+            const size_t end = path.find('/', start);
+            key.assign(path, start, end == std::string::npos ? end : end - start);
+            if (!current->contains(key)) {
+                break;
             }
-        }
-        if (valid_path) {
-            result[path] = current;
+            current = &current->at(key);
+            if (end == std::string::npos) {
+                result[path] = *current;
+                break;
+            }
+            start = end + 1;
         }
     }
     return result;
 }
 
 llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt, bool add_special, bool parse_special) {
-    // If `add_bos` is true, we only add BOS, when json_prompt is a string,
-    // or the first element of the json_prompt array is a string.
-    llama_tokens prompt_tokens;
-
-    if (json_prompt.is_array()) {
-        bool first = true;
-        for (const auto & p : json_prompt) {
-            if (p.is_string()) {
-                auto s = p.template get<std::string>();
-
-                llama_tokens p;
-                if (first) {
-                    p = common_tokenize(vocab, s, add_special, parse_special);
-                    first = false;
-                } else {
-                    p = common_tokenize(vocab, s, false, parse_special);
-                }
-
-                prompt_tokens.insert(prompt_tokens.end(), p.begin(), p.end());
-            } else {
-                if (first) {
-                    first = false;
-                }
-
-                prompt_tokens.push_back(p.template get<llama_token>());
-            }
-        }
-    } else {
-        auto s = json_prompt.template get<std::string>();
-        prompt_tokens = common_tokenize(vocab, s, add_special, parse_special);
+    if (!json_prompt.is_array()) {
+        return common_tokenize(vocab, json_prompt.get<std::string>(), add_special, parse_special);
     }
 
+    const size_t count = json_prompt.size();
+    llama_tokens prompt_tokens;
+    prompt_tokens.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto & p = json_prompt.at(i);
+        if (p.is_string()) {
+            const auto tokens = common_tokenize(vocab, p.get<std::string>(), add_special && i == 0, parse_special);
+            prompt_tokens.insert(prompt_tokens.end(), tokens.begin(), tokens.end());
+        } else {
+            prompt_tokens.push_back(p.get<llama_token>());
+        }
+    }
     return prompt_tokens;
 }
 
@@ -1199,15 +1202,31 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
     constexpr char JSON_STRING_PROMPT_KEY[] = "prompt_string";
     constexpr char JSON_MTMD_DATA_KEY[] = "multimodal_data";
     const bool has_mtmd = mctx != nullptr;
-    if (json_prompt.is_string() || json_is_array_of_mixed_numbers_strings(json_prompt)) {
-        // string or mixed
-        llama_tokens tmp = tokenize_mixed(vocab, json_prompt, add_special, parse_special);
-        return server_tokens(tmp, false);
-    } else if (json_is_array_of_numbers(json_prompt)) {
-        // array of tokens
-        llama_tokens tmp = json_prompt.get<llama_tokens>();
-        return server_tokens(tmp, false);
-    } else if (json_prompt.contains(JSON_STRING_PROMPT_KEY)) {
+    if (json_prompt.is_string()) {
+        return server_tokens(tokenize_mixed(vocab, json_prompt, add_special, parse_special), false);
+    }
+    if (json_prompt.is_array()) {
+        bool all_ids = true;
+        bool seen_id = false;
+        bool seen_text = false;
+        const size_t count = json_prompt.size();
+        for (size_t i = 0; i < count; ++i) {
+            const auto & part = json_prompt.at(i);
+            if (part.is_number_integer()) {
+                seen_id = true;
+            } else {
+                all_ids = false;
+                seen_text |= part.is_string();
+            }
+            if (seen_id && seen_text) {
+                return server_tokens(tokenize_mixed(vocab, json_prompt, add_special, parse_special), false);
+            }
+        }
+        if (all_ids) {
+            return server_tokens(json_prompt.get<llama_tokens>(), false);
+        }
+    }
+    if (json_prompt.contains(JSON_STRING_PROMPT_KEY)) {
         // JSON object with prompt key.
         if (json_prompt.contains(JSON_MTMD_DATA_KEY)) {
             if (!has_mtmd)
@@ -1216,7 +1235,7 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
             // JSON object with prompt and multimodal key.
             std::vector<raw_buffer> files;
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
-                files.push_back(base64_decode(entry));
+                files.push_back(base64_decode(entry.get<std::string>()));
             }
             return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);
         } else {
@@ -1232,9 +1251,10 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
 std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtmd_context * mctx, const json & json_prompt, bool add_special, bool parse_special, const mtmd_helper_init_opt & init_opt) {
     std::vector<server_tokens> result;
     if (json_prompt.is_array() && !json_is_array_and_contains_numbers(json_prompt)) {
-        result.reserve(json_prompt.size());
-        for (const auto & p : json_prompt) {
-            result.push_back(tokenize_input_subprompt(vocab, mctx, p, add_special, parse_special, init_opt));
+        const size_t count = json_prompt.size();
+        result.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            result.push_back(tokenize_input_subprompt(vocab, mctx, json_prompt.at(i), add_special, parse_special, init_opt));
         }
     } else {
         result.push_back(tokenize_input_subprompt(vocab, mctx, json_prompt, add_special, parse_special, init_opt));
@@ -1387,19 +1407,20 @@ void handle_media(
 
     } else if (string_starts_with(url, "data:")) {
         // try to decode base64 image, video, or audio
-        std::vector<std::string> parts = string_split<std::string>(url, /*separator*/ ',');
-        if (parts.size() != 2) {
+        const std::string_view uri(url);
+        const size_t comma = uri.find(',');
+        if (comma == std::string_view::npos || uri.find(',', comma + 1) != std::string_view::npos) {
             throw std::invalid_argument("Invalid uri-encoded base64 value");
-        } else if (!string_starts_with(parts[0], "data:image/")
-                && !string_starts_with(parts[0], "data:video/")
-                && !string_starts_with(parts[0], "data:audio/")) {
-            throw std::invalid_argument("Invalid uri format: " + parts[0]);
-        } else if (!string_ends_with(parts[0], "base64")) {
+        }
+        const auto header = uri.substr(0, comma);
+        if (!string_starts_with(header, "data:image/")
+                && !string_starts_with(header, "data:video/")
+                && !string_starts_with(header, "data:audio/")) {
+            throw std::invalid_argument("Invalid uri format: " + std::string(header));
+        } else if (!string_ends_with(header, "base64")) {
             throw std::invalid_argument("uri must be base64 encoded");
         } else {
-            auto base64_data = parts[1];
-            auto decoded_data = base64_decode(base64_data);
-            out_files.push_back(decoded_data);
+            out_files.push_back(base64_decode(uri.substr(comma + 1)));
         }
 
     } else {
@@ -1408,7 +1429,7 @@ void handle_media(
         if (decoded_data.empty()) {
             throw std::runtime_error("Invalid base64 value");
         }
-        out_files.push_back(decoded_data);
+        out_files.push_back(std::move(decoded_data));
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
@@ -1794,52 +1815,6 @@ json oaicompat_chat_params_parse(
     return llama_params;
 }
 
-json format_embeddings_response_oaicompat(
-        const json & request,
-        const std::string & model_name,
-        const json & embeddings,
-        bool use_base64) {
-    json data = json::array();
-    int32_t n_tokens = 0;
-    int i = 0;
-    for (const auto & elem : embeddings) {
-        json embedding_obj;
-
-        if (use_base64) {
-            const auto& vec = json_value(elem, "embedding", json::array()).get<std::vector<float>>();
-            const char* data_ptr = reinterpret_cast<const char*>(vec.data());
-            size_t data_size = vec.size() * sizeof(float);
-            embedding_obj = {
-                {"embedding", base64::encode(data_ptr, data_size)},
-                {"index", i++},
-                {"object", "embedding"},
-                {"encoding_format", "base64"}
-            };
-        } else {
-            embedding_obj = {
-                {"embedding", json_value(elem, "embedding", json::array())},
-                {"index", i++},
-                {"object", "embedding"}
-            };
-        }
-        data.push_back(embedding_obj);
-
-        n_tokens += json_value(elem, "tokens_evaluated", 0);
-    }
-
-    json res = json {
-        {"model", json_value(request, "model", model_name)},
-        {"object", "list"},
-        {"usage", json {
-            {"prompt_tokens", n_tokens},
-            {"total_tokens", n_tokens}
-        }},
-        {"data", data}
-    };
-
-    return res;
-}
-
 json format_response_rerank(
         const json & request,
         const std::string & model_name,
@@ -1847,29 +1822,38 @@ json format_response_rerank(
         bool is_tei_format,
         std::vector<std::string> & texts,
         int top_n) {
+    struct ranked_document {
+        int index;
+        double score;
+        std::string text;
+    };
     int32_t n_tokens = 0;
-    bool return_text = is_tei_format && json_value(request, "return_text", false);
-    std::vector<json> elements; // Temporary vector to hold unsorted elements
-    std::string score_label = is_tei_format ? "score" : "relevance_score";
+    const bool return_text = is_tei_format && json_value(request, "return_text", false);
+    std::vector<ranked_document> documents;
+    documents.reserve(ranks.size());
     for (const auto & rank : ranks) {
-        int index = json_value(rank, "index", 0);
-        json elem = json{
-            {"index", index},
-            {score_label, json_value(rank, "score", 0.0)},
-        };
+        const int index = json_value(rank, "index", 0);
+        const double score = json_value(rank, "score", 0.0);
         n_tokens += json_value(rank, "tokens_evaluated", 0);
-        if (return_text) {
-            elem["text"] = std::move(texts[index]);
-        }
-        elements.push_back(elem);
+        documents.push_back({index, score, return_text ? std::move(texts[index]) : std::string()});
     }
 
-    std::sort(elements.begin(), elements.end(), [score_label](const json& a, const json& b) {
-        return json_value(a, score_label, 0.0) > json_value(b, score_label, 0.0);
+    std::sort(documents.begin(), documents.end(), [](const ranked_document & a, const ranked_document & b) {
+        return a.score > b.score;
     });
+    documents.resize(std::min(top_n, (int)documents.size()));
 
-    elements.resize(std::min(top_n, (int)elements.size()));
-    json results = elements;
+    const char * score_label = is_tei_format ? "score" : "relevance_score";
+    json results = json::array();
+    for (size_t i = 0; i < documents.size(); ++i) {
+        auto & doc = documents[i];
+        auto & row = results[i];
+        row["index"] = doc.index;
+        row[score_label] = doc.score;
+        if (return_text) {
+            row["text"] = std::move(doc.text);
+        }
+    }
 
     if (is_tei_format) return results;
 
@@ -1880,7 +1864,7 @@ json format_response_rerank(
             {"prompt_tokens", n_tokens},
             {"total_tokens", n_tokens}
         }},
-        {"results", results}
+        {"results", std::move(results)}
     };
 
     return res;
@@ -2109,24 +2093,36 @@ std::string safe_json_to_str(const json & data) {
     return data.dump_safe();
 }
 
-// TODO: reuse llama_detokenize
-template <class Iter>
-static std::string tokens_to_str(const llama_vocab * ctx, Iter begin, Iter end) {
-    std::string ret;
-    for (; begin != end; ++begin) {
-        ret += common_token_to_piece(ctx, *begin);
-    }
-
-    return ret;
-}
-
 std::string tokens_to_str(llama_context * ctx, const llama_tokens & tokens) {
     auto model = llama_get_model(ctx);
-    return tokens_to_str(llama_model_get_vocab(model), tokens.begin(), tokens.end());
+    return tokens_to_str(llama_model_get_vocab(model), tokens);
 }
 
 std::string tokens_to_str(const llama_vocab * vocab, const llama_tokens & tokens) {
-    return tokens_to_str(vocab, tokens.begin(), tokens.end());
+    if (tokens.empty()) {
+        return {};
+    }
+    std::string text;
+    text.resize(std::max(text.capacity(), tokens.size()));
+    size_t used = 0;
+    const auto write_piece = [&](llama_token token) {
+        const size_t available = std::min(text.size() - used, size_t(std::numeric_limits<int32_t>::max()));
+        // Preserve per-piece whitespace and special tokens.
+        return llama_token_to_piece(vocab, token, text.data() + used, int32_t(available), 0, true);
+    };
+    for (llama_token token : tokens) {
+        int32_t size = write_piece(token);
+        if (size < 0) {
+            const int32_t required = -size;
+            text.resize(used + size_t(required));
+            text.resize(text.capacity());
+            size = write_piece(token);
+            GGML_ASSERT(size == required);
+        }
+        used += size_t(size);
+    }
+    text.resize(used);
+    return text;
 }
 
 // format incomplete utf-8 multibyte character for output
@@ -2145,66 +2141,58 @@ std::string tokens_to_output_formatted_string(const llama_context * ctx, const l
     return out;
 }
 
-// format server-sent event (SSE), return the formatted string to send
-// note: if data is a json array, it will be sent as multiple events, one per item
-std::string format_oai_sse(const json & data) {
-    std::ostringstream ss;
-    auto send_single = [&ss](const json & data) {
-        ss << "data: " <<
-            safe_json_to_str(data) <<
-            "\n\n"; // required by RFC 8895 - A message is terminated by a blank line (two line terminators in a row).
-    };
+static void append_sse_event(std::string & out, const json & data, const std::string * name = nullptr) {
+    const std::string payload = safe_json_to_str(data);
+    constexpr std::string_view data_prefix = "data: ";
+    constexpr std::string_view event_prefix = "event: ";
+    constexpr std::string_view end_frame = "\n\n";
+    if (out.empty()) {
+        out.reserve(data_prefix.size() + payload.size() + end_frame.size() +
+                (name ? event_prefix.size() + name->size() + 1 : 0));
+    }
+    if (name) {
+        out.append(event_prefix).append(*name).push_back('\n');
+    }
+    out.append(data_prefix).append(payload).append(end_frame);
+}
 
+static void append_named_sse_event(std::string & out, const json & event) {
+    const std::string name = event.at("event").get<std::string>();
+    append_sse_event(out, event.at("data"), &name);
+}
+
+// A JSON array emits one frame per element.
+template <typename Append>
+static std::string format_sse(const json & data, Append append) {
+    std::string out;
     if (data.is_array()) {
         for (const auto & item : data) {
-            send_single(item);
+            append(out, item);
         }
     } else {
-        send_single(data);
+        append(out, data);
     }
+    return out;
+}
 
-    return ss.str();
+std::string format_oai_sse(const json & data) {
+    return format_sse(data, [](std::string & out, const json & item) {
+        append_sse_event(out, item);
+    });
 }
 
 std::string format_oai_resp_sse(const json & data) {
-    std::ostringstream ss;
-    auto send_single = [&ss](const json & event_obj) {
-        ss << "event: " << event_obj.at("event").get<std::string>() << "\n";
-        ss << "data: " << safe_json_to_str(event_obj.at("data")) << "\n\n";
-    };
-
-    if (data.is_array()) {
-        for (const auto & item : data) {
-            send_single(item);
-        }
-    } else {
-        send_single(data);
-    }
-
-    return ss.str();
+    return format_sse(data, append_named_sse_event);
 }
 
 std::string format_anthropic_sse(const json & data) {
-    std::ostringstream ss;
-
-    auto send_event = [&ss](const json & event_obj) {
-        if (event_obj.contains("event") && event_obj.contains("data")) {
-            ss << "event: " << event_obj.at("event").get<std::string>() << "\n";
-            ss << "data: " << safe_json_to_str(event_obj.at("data")) << "\n\n";
+    return format_sse(data, [](std::string & out, const json & item) {
+        if (item.contains("event") && item.contains("data")) {
+            append_named_sse_event(out, item);
         } else {
-            ss << "data: " << safe_json_to_str(event_obj) << "\n\n";
+            append_sse_event(out, item);
         }
-    };
-
-    if (data.is_array()) {
-        for (const auto & event : data) {
-            send_event(event);
-        }
-    } else {
-        send_event(data);
-    }
-
-    return ss.str();
+    });
 }
 
 bool is_valid_utf8(const std::string & str) {
@@ -2217,18 +2205,22 @@ bool is_valid_utf8(const std::string & str) {
             bytes++;
         } else if ((*bytes & 0xE0) == 0xC0) {
             // 2-byte sequence (110xxxxx 10xxxxxx)
-            if (end - bytes < 2 || (bytes[1] & 0xC0) != 0x80)
+            if (*bytes < 0xC2 || end - bytes < 2 || (bytes[1] & 0xC0) != 0x80)
                 return false;
             bytes += 2;
         } else if ((*bytes & 0xF0) == 0xE0) {
             // 3-byte sequence (1110xxxx 10xxxxxx 10xxxxxx)
             if (end - bytes < 3 || (bytes[1] & 0xC0) != 0x80 || (bytes[2] & 0xC0) != 0x80)
                 return false;
+            if ((*bytes == 0xE0 && bytes[1] < 0xA0) || (*bytes == 0xED && bytes[1] >= 0xA0))
+                return false;
             bytes += 3;
         } else if ((*bytes & 0xF8) == 0xF0) {
             // 4-byte sequence (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx)
-            if (end - bytes < 4 || (bytes[1] & 0xC0) != 0x80 ||
+            if (*bytes > 0xF4 || end - bytes < 4 || (bytes[1] & 0xC0) != 0x80 ||
                 (bytes[2] & 0xC0) != 0x80 || (bytes[3] & 0xC0) != 0x80)
+                return false;
+            if ((*bytes == 0xF0 && bytes[1] < 0x90) || (*bytes == 0xF4 && bytes[1] >= 0x90))
                 return false;
             bytes += 4;
         } else {
@@ -2238,6 +2230,16 @@ bool is_valid_utf8(const std::string & str) {
     }
 
     return true;
+}
+
+void append_token_piece(json & tokens, llama_token token, std::string piece) {
+    auto & entry = tokens[tokens.size()];
+    entry["id"] = token;
+    if (is_valid_utf8(piece)) {
+        entry["piece"] = std::move(piece);
+    } else {
+        entry["piece"] = std::vector<uint8_t>(piece.begin(), piece.end());
+    }
 }
 
 llama_tokens format_prompt_infill(
@@ -2343,22 +2345,40 @@ llama_tokens format_prompt_infill(
 }
 
 std::string format_rerank_template(
-        const std::string & tmpl,
-        const std::string & query,
-        const std::string & doc) {
-    std::string prompt;
-    prompt.reserve(tmpl.size());
-    for (size_t pos = 0; pos < tmpl.size();) {
-        if (tmpl.compare(pos, 7, "{query}") == 0) {
-            prompt += query;
-            pos += 7;
-        } else if (tmpl.compare(pos, 10, "{document}") == 0) {
-            prompt += doc;
-            pos += 10;
-        } else {
-            prompt += tmpl[pos++];
+        std::string_view tmpl,
+        std::string_view query,
+        std::string_view doc,
+        size_t query_media,
+        size_t doc_media) {
+    constexpr std::string_view query_tag = "{query}";
+    constexpr std::string_view doc_tag = "{document}";
+    const std::string_view marker = query_media || doc_media ? std::string_view(get_media_marker()) : std::string_view();
+    const auto visit = [&](auto emit) {
+        for (size_t pos = tmpl.find('{'); pos != std::string_view::npos; pos = tmpl.find('{', pos + 1)) {
+            if (tmpl.compare(pos, query_tag.size(), query_tag) == 0) {
+                emit(pos, query_tag.size(), query, query_media);
+            } else if (tmpl.compare(pos, doc_tag.size(), doc_tag) == 0) {
+                emit(pos, doc_tag.size(), doc, doc_media);
+            }
         }
-    }
+    };
+
+    size_t size = tmpl.size();
+    visit([&](size_t, size_t tag_size, std::string_view value, size_t n_media) {
+        size -= tag_size;
+        size += value.size() + n_media * marker.size();
+    });
+    std::string prompt;
+    prompt.reserve(size);
+    size_t literal = 0;
+    visit([&](size_t pos, size_t tag_size, std::string_view value, size_t n_media) {
+        prompt.append(tmpl.substr(literal, pos - literal)).append(value);
+        for (size_t i = 0; i < n_media; ++i) {
+            prompt.append(marker);
+        }
+        literal = pos + tag_size;
+    });
+    prompt.append(tmpl.substr(literal));
     return prompt;
 }
 
@@ -2381,21 +2401,10 @@ server_tokens format_prompt_rerank(
     const char * rerank_prompt = llama_model_chat_template(model, "rerank");
 
     if (rerank_prompt != nullptr) {
-        // multimodal: append one media marker per image (arrays already flattened by caller)
-        std::string q = query;
-        for (size_t i = 0; i < query_files.size(); i++) {
-            q += get_media_marker();
-        }
-        std::string d = doc;
-        for (size_t i = 0; i < doc_files.size(); i++) {
-            d += get_media_marker();
-        }
-
-        std::string prompt = format_rerank_template(rerank_prompt, q, d);
+        const std::string prompt = format_rerank_template(rerank_prompt, query, doc, query_files.size(), doc_files.size());
 
         if (query_files.empty() && doc_files.empty()) {
-            server_tokens tokens = tokenize_input_subprompt(vocab, mctx, prompt, false, true, init_opt);
-            result.push_back(tokens);
+            return server_tokens(common_tokenize(vocab, prompt, false, true), false);
         } else {
             // process_mtmd_prompt returns a complete mtmd server_tokens; return it directly
             // (push_back into a non-mtmd result would hit the NULL placeholder tokens)
@@ -2410,8 +2419,8 @@ server_tokens format_prompt_rerank(
         }
 
         // Get EOS token - use SEP token as fallback if EOS is not available
-        server_tokens query_tokens = tokenize_input_subprompt(vocab, mctx, query, false, false, init_opt);
-        server_tokens doc_tokens   = tokenize_input_subprompt(vocab, mctx, doc,   false, false, init_opt);
+        server_tokens query_tokens(common_tokenize(vocab, query, false, false), false);
+        server_tokens doc_tokens(common_tokenize(vocab, doc, false, false), false);
         llama_token eos_token = llama_vocab_eos(vocab);
         if (eos_token == LLAMA_TOKEN_NULL) {
             eos_token = llama_vocab_sep(vocab);

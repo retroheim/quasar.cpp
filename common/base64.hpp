@@ -152,13 +152,7 @@ public:
     */
     static std::string encode(const std::string& str, alphabet alphabet = alphabet::standard)
     {
-        std::string result;
-
-        result.reserve(required_encode_size(str.length()) + 1);
-
-        encode(str.begin(), str.end(), std::back_inserter(result), alphabet);
-
-        return result;
+        return encode(str.data(), str.size(), alphabet);
     }
     /**
      Encodes a char array.
@@ -171,10 +165,14 @@ public:
     static std::string encode(const char* buffer, std::size_t size, alphabet alphabet = alphabet::standard)
     {
         std::string result;
-
-        result.reserve(required_encode_size(size) + 1);
-
-        encode(buffer, buffer + size, std::back_inserter(result), alphabet);
+        if (size == 0) {
+            return result;
+        }
+        if (size > (result.max_size() / 4) * 3) {
+            throw std::length_error("base64 output is too large");
+        }
+        result.resize(required_encode_size(size));
+        encode(buffer, buffer + size, result.data(), alphabet);
 
         return result;
     }

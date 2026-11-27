@@ -708,39 +708,17 @@ struct server_slot {
         }
     }
 
-    size_t find_stopping_strings(const std::string & text, const size_t last_token_size, bool is_full_stop) {
+    size_t find_stopping_strings(std::string_view text, size_t last_token_size, bool is_full_stop) {
         GGML_ASSERT(task);
 
-        size_t stop_pos = std::string::npos;
-
-        for (const std::string & word : task->params.antiprompt) {
-            if (word.empty()) {
-                continue;
-            }
-
-            size_t pos;
-
-            if (is_full_stop) {
-                const size_t tmp      = word.size() + last_token_size;
-                const size_t from_pos = text.size() > tmp ? text.size() - tmp : 0;
-
-                pos = text.find(word, from_pos);
-            } else {
-                // otherwise, partial stop
-                pos = string_find_partial_stop(text, word);
-            }
-
-            if (pos != std::string::npos && (stop_pos == std::string::npos || pos < stop_pos)) {
-                if (is_full_stop) {
-                    stop           = STOP_TYPE_WORD;
-                    stopping_word  = word;
-                    has_next_token = false;
-                }
-                stop_pos = pos;
-            }
+        const auto match = server_find_stop(text, task->params.antiprompt, last_token_size, is_full_stop);
+        if (is_full_stop && match.word) {
+            stop           = STOP_TYPE_WORD;
+            stopping_word  = *match.word;
+            has_next_token = false;
         }
 
-        return stop_pos;
+        return match.pos;
     }
 
     void print_timings_tg() {
@@ -2435,16 +2413,17 @@ private:
         if (!incomplete) {
             size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
 
-            const std::string str_test = slot.generated.text.substr(pos);
             bool send_text = true;
 
-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
-            if (stop_pos != std::string::npos) {
-                slot.generated.truncate(pos + stop_pos);
-                pos = std::min(slot.n_sent_text, slot.generated.text.size());
-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
-                stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
-                send_text = stop_pos == std::string::npos;
+            if (!slot.task->params.antiprompt.empty()) {
+                const auto unsent = std::string_view(slot.generated.text).substr(pos);
+                const size_t stop_pos = slot.find_stopping_strings(unsent, token_str.size(), true);
+                if (stop_pos != std::string::npos) {
+                    slot.generated.truncate(pos + stop_pos);
+                    pos = std::min(slot.n_sent_text, slot.generated.text.size());
+                } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok)) {
+                    send_text = slot.find_stopping_strings(unsent, token_str.size(), false) == std::string::npos;
+                }
             }
 
             // check if there is any token to predict
@@ -3093,14 +3072,24 @@ private:
     }
 
     template <typename Buf>
-    static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, size_t & n_read) {
+    static bool ckpt_read_buf(std::ifstream & ifs, Buf * buf, size_t n_avail, size_t & n_read, bool * nonempty = nullptr) {
         uint64_t n = 0;
         // check the size against the bytes left in the file before allocating, the size field may be corrupted
-        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
+        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n_read > n_avail || n > n_avail - n_read) {
             return false;
         }
-        buf.resize(n);
-        return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
+        if (nonempty) {
+            *nonempty = n != 0;
+        }
+        if (buf) {
+            buf->resize(n);
+            return n == 0 || ckpt_read(ifs, buf->data(), n, n_read);
+        }
+        if (n > 0 && !ifs.seekg(n, std::ios::cur)) {
+            return false;
+        }
+        n_read += n;
+        return true;
     }
 
     static void ckpt_write(std::ofstream & ofs, const void * src, size_t size, size_t & n_written) {
@@ -3174,27 +3163,28 @@ private:
             return 0;
         }
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
+        // Validate every checkpoint header. Read payloads only for the retained suffix.
+        const size_t keep_from = count - std::min<size_t>(count, params_base.n_ctx_checkpoints);
         for (uint32_t i = 0; i < count; ++i) {
-            auto ckpt = std::make_shared<common_prompt_checkpoint>();
-            auto & cur = *ckpt;
-            cur.id_task = -1; // not created by a task - marks a checkpoint restored from a slot file
+            const bool keep = i >= keep_from;
+            bool has_target = false;
+            common_prompt_checkpoint cur;
             if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
                 !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
                 !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
+                !ckpt_read_buf(ifs, keep ? &cur.data_tgt  : nullptr, n_avail, n_read, &has_target) ||
+                !ckpt_read_buf(ifs, keep ? &cur.data_dft  : nullptr, n_avail, n_read) ||
+                !ckpt_read_buf(ifs, keep ? &cur.data_spec : nullptr, n_avail, n_read)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
             // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
-            if (cur.data_tgt.empty()) {
+            if (!has_target) {
                 SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
-            checkpoints.push_back(std::move(ckpt));
-            if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
-                checkpoints.pop_front();
+            if (keep) {
+                checkpoints.push_back(std::make_shared<common_prompt_checkpoint>(std::move(cur)));
             }
         }
         // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
@@ -3272,8 +3262,8 @@ private:
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
-            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
-            !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
+            !ckpt_read_buf(ifs, &data_dft,  n_avail, n_read) ||
+            !ckpt_read_buf(ifs, &data_spec, n_avail, n_read)) {
             SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
@@ -6860,25 +6850,8 @@ void server_routes::init_routes() {
             llama_tokens tokens = tokenize_mixed(ctx_server.vocab, body.at("content"), add_special, parse_special);
 
             if (with_pieces) {
-                for (const auto& token : tokens) {
-                    std::string piece = common_token_to_piece(ctx_server.vocab, token);
-                    json piece_json;
-
-                    // Check if the piece is valid UTF-8
-                    if (is_valid_utf8(piece)) {
-                        piece_json = piece;
-                    } else {
-                        // If not valid UTF-8, store as array of byte values
-                        piece_json = json::array();
-                        for (unsigned char c : piece) {
-                            piece_json.push_back(static_cast<int>(c));
-                        }
-                    }
-
-                    tokens_response.push_back({
-                        {"id", token},
-                        {"piece", piece_json}
-                    });
+                for (llama_token token : tokens) {
+                    append_token_piece(tokens_response, token, common_token_to_piece(ctx_server.vocab, token));
                 }
             } else {
                 tokens_response = tokens;
@@ -7266,7 +7239,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     }
 
     // create and queue the task
-    json responses = json::array();
     auto & rd = res->rd;
     {
         std::vector<server_task> tasks;
@@ -7294,18 +7266,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     } else if (all_results.error) {
         res->error(all_results.error->to_json());
         return res;
-    } else {
-        for (auto & res : all_results.results) {
-            GGML_ASSERT(dynamic_cast<server_task_result_embd*>(res.get()) != nullptr);
-            responses.push_back(res->to_json());
-        }
     }
 
-    // write JSON response
-    json root = res_type == TASK_RESPONSE_TYPE_OAI_EMBD
-        ? format_embeddings_response_oaicompat(body, meta->model_name, responses, use_base64)
-        : json(responses);
-    res->ok(root);
+    if (res_type == TASK_RESPONSE_TYPE_OAI_EMBD) {
+        res->ok(format_embeddings_response_oaicompat(body, meta->model_name, all_results.results, use_base64));
+    } else {
+        json responses = json::array();
+        for (auto & result : all_results.results) {
+            GGML_ASSERT(dynamic_cast<server_task_result_embd *>(result.get()) != nullptr);
+            responses.push_back(result->to_json());
+        }
+        res->ok(responses);
+    }
     return res;
 }
 
