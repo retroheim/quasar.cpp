@@ -4946,6 +4946,17 @@ public:
     std::vector<read_info> rinfos;
 };
 
+static uint8_t * llama_io_cpu_tensor_bytes(ggml_tensor * tensor, size_t offset, size_t size) {
+    // The standard CPU buffer's tensor transfers are plain byte copies.
+    auto * buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (!buffer || ggml_backend_buffer_get_type(buffer) != ggml_backend_cpu_buffer_type()) {
+        return nullptr;
+    }
+    const size_t bytes = ggml_nbytes(tensor);
+    GGML_ASSERT(tensor->data && offset <= bytes && size <= bytes - offset);
+    return static_cast<uint8_t *>(tensor->data) + offset;
+}
+
 class llama_io_write_file : public llama_io_write_i {
   public:
     llama_io_write_file(llama_file * f) : file(f) {}
@@ -4971,23 +4982,44 @@ class llama_io_write_file : public llama_io_write_i {
 
 class llama_io_read_file : public llama_io_read_i {
   public:
-    llama_io_read_file(llama_file * f) : file(f) {}
+    llama_io_read_file(llama_file * f, size_t size) : file(f), remaining(size) {}
 
     void read(void * dst, size_t size) override {
-        file->read_raw(dst, size);
-        size_read += size;
+        check_size(size);
+        read_data(dst, size);
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        read(temp_buffer.data(), size);
-        ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+        check_size(size);
+        if (size == 0) {
+            return;
+        }
+        if (auto * data = llama_io_cpu_tensor_bytes(tensor, offset, size)) {
+            read_data(data, size);
+        } else {
+            temp_buffer.resize(size);
+            read_data(temp_buffer.data(), size);
+            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset, size);
+        }
     }
 
     size_t n_bytes() override { return size_read; }
 
   private:
+    void check_size(size_t size) const {
+        if (size > remaining) {
+            throw std::runtime_error("unexpectedly reached end of state file");
+        }
+    }
+
+    void read_data(void * dst, size_t size) {
+        file->read_raw(dst, size);
+        remaining -= size;
+        size_read += size;
+    }
+
     llama_file *         file;
+    size_t               remaining;
     size_t               size_read = 0;
     std::vector<uint8_t> temp_buffer;
 };
@@ -5457,7 +5489,7 @@ bool llama_context::state_load_file(const char *  filepath,
     {
         const size_t n_state_size_cur = file.size() - file.tell();
 
-        llama_io_read_file io(&file);
+        llama_io_read_file io(&file, n_state_size_cur);
         const size_t       n_read = state_read_data(io);
 
         if (n_read != n_state_size_cur) {
@@ -5534,7 +5566,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id  seq_id,
     // restore the context state
     {
         const size_t       state_size = file.size() - file.tell();
-        llama_io_read_file io(&file);
+        llama_io_read_file io(&file, state_size);
         const size_t       nread = state_seq_read_data(io, seq_id, 0);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);

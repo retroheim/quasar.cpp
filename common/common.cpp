@@ -27,7 +27,6 @@
 #include <iostream>
 #include <iterator>
 #include <random>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -549,19 +548,41 @@ void string_replace_all(std::string & s, const std::string & search, const std::
 }
 
 std::string regex_escape(const std::string & s) {
-    static const std::regex special_chars("[.^$|()*+?\\[\\]{}\\\\]");
-    return std::regex_replace(s, special_chars, "\\$&");
+    std::string escaped;
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        switch (s[i]) {
+            case '.': case '^': case '$': case '|':
+            case '(': case ')': case '*': case '+': case '?':
+            case '[': case ']': case '{': case '}': case '\\':
+                break;
+            default:
+                continue;
+        }
+        if (start == 0) {
+            escaped.reserve(s.size());
+        }
+        escaped.append(s, start, i - start);
+        escaped.push_back('\\');
+        escaped.push_back(s[i]);
+        start = i + 1;
+    }
+    if (start == 0) {
+        return s;
+    }
+    escaped.append(s, start, std::string::npos);
+    return escaped;
 }
 
 std::string string_join(const std::vector<std::string> & values, const std::string & separator) {
-    std::ostringstream result;
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (i > 0) {
-            result << separator;
-        }
-        result << values[i];
+    if (values.empty()) {
+        return {};
     }
-    return result.str();
+    std::string result = values.front();
+    for (size_t i = 1; i < values.size(); ++i) {
+        result.append(separator).append(values[i]);
+    }
+    return result;
 }
 
 std::vector<std::string> string_split(const std::string & str, const std::string & delimiter) {

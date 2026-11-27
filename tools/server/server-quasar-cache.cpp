@@ -11,6 +11,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <numeric>
 
 #ifdef _WIN32
 #include <process.h>
@@ -67,31 +69,36 @@ llama_tokens server_reasoning_strip::strip(const llama_tokens & tokens) const {
         return tokens;
     }
 
+    const auto open = std::find(tokens.begin(), tokens.end(), beg);
+    if (open == tokens.end()) {
+        return tokens;
+    }
+
     llama_tokens res;
     res.reserve(tokens.size());
+    res.insert(res.end(), tokens.begin(), open);
 
-    bool in_span   = false;
+    bool in_span = false;
     bool after_end = false;
-
-    for (const llama_token t : tokens) {
+    for (auto it = open; it != tokens.end(); ++it) {
+        const llama_token token = *it;
         if (in_span) {
-            if (t == end) {
-                in_span   = false;
+            if (token == end) {
+                in_span = false;
                 after_end = true;
             }
             continue;
         }
-        if (t == beg) {
+        if (token == beg) {
             in_span = true;
             continue;
         }
-        if (after_end && ws_after_end.count(t)) {
+        if (after_end && ws_after_end.count(token)) {
             continue;
         }
         after_end = false;
-        res.push_back(t);
+        res.push_back(token);
     }
-
     return res;
 }
 
@@ -105,15 +112,30 @@ static size_t tokens_common_prefix(const llama_tokens & a, const llama_tokens & 
     return n;
 }
 
-server_prompt_match server_prompt_match_tokens(const server_reasoning_strip * rs, const server_tokens & a, const server_tokens & b) {
-    if (rs == nullptr || !rs->enabled() || a.has_mtmd || b.has_mtmd) {
-        return { a.get_common_prefix(b), a.size(), b.size() };
+server_prompt_matcher::server_prompt_matcher(const server_reasoning_strip * strip, const server_tokens & input)
+    : input(input), strip(strip && strip->enabled() && !input.has_mtmd ? strip : nullptr) {
+}
+
+server_prompt_match server_prompt_matcher::match(const server_tokens & candidate) {
+    if (!strip || candidate.has_mtmd) {
+        return { candidate.get_common_prefix(input), candidate.size(), input.size() };
     }
 
-    const llama_tokens sa = rs->strip(a.get_tokens());
-    const llama_tokens sb = rs->strip(b.get_tokens());
+    if (!stripped_input) {
+        stripped_input = strip->strip(input.get_tokens());
+    }
+    const llama_tokens stripped_candidate = strip->strip(candidate.get_tokens());
 
-    return { tokens_common_prefix(sa, sb), sa.size(), sb.size() };
+    return {
+        tokens_common_prefix(stripped_candidate, *stripped_input),
+        stripped_candidate.size(),
+        stripped_input->size(),
+    };
+}
+
+static server_ckpt_list::const_iterator server_prompt_checkpoint_end(const server_ckpt_list & ckpts) {
+    return std::max_element(ckpts.begin(), ckpts.end(),
+            [](const auto & a, const auto & b) { return a->n_tokens < b->n_tokens; });
 }
 
 size_t server_prompt_checkpoints_pick_drop(const server_ckpt_list & ckpts, size_t n_over, bool keep_end, std::vector<bool> & drop) {
@@ -123,14 +145,13 @@ size_t server_prompt_checkpoints_pick_drop(const server_ckpt_list & ckpts, size_
         return 0;
     }
 
-    const auto it_end = std::max_element(ckpts.begin(), ckpts.end(),
-            [](const auto & a, const auto & b) { return a->n_tokens < b->n_tokens; });
-    const size_t i_end = std::distance(ckpts.begin(), it_end);
-
+    const auto it_end = server_prompt_checkpoint_end(ckpts);
     size_t freed = 0;
+    size_t i_end = 0;
     size_t i = 0;
     for (auto it = ckpts.begin(); it != ckpts.end() && freed < n_over; ++it, ++i) {
-        if (i == i_end) {
+        if (it == it_end) {
+            i_end = i;
             continue;
         }
         drop[i] = true;
@@ -165,37 +186,35 @@ server_ckpt_list server_prompt_checkpoints_copy_kept(const server_ckpt_list & ck
     return res;
 }
 
-void server_prompt_cache_trim_checkpoints(server_prompt_cache & cache, size_t size_reserve) {
+size_t server_prompt_cache_trim_checkpoints(server_prompt_cache & cache, size_t size_reserve) {
+    size_t size = cache.size();
     if (cache.limit_size == 0) {
-        return;
+        return size;
     }
 
-    size_t size = cache.size();
-
-    std::vector<bool> drop;
     for (auto & state : cache.states) {
         if (size + size_reserve <= cache.limit_size) {
             break;
         }
 
         auto & ckpts = state.prompt.checkpoints;
-
-        size -= server_prompt_checkpoints_pick_drop(ckpts, size + size_reserve - cache.limit_size, true, drop);
-
-        size_t i = 0;
-        for (auto it = ckpts.begin(); it != ckpts.end(); ++i) {
-            if (!drop[i]) {
+        const auto it_end = server_prompt_checkpoint_end(ckpts);
+        for (auto it = ckpts.begin(); it != ckpts.end() && size + size_reserve > cache.limit_size;) {
+            if (it == it_end) {
                 ++it;
                 continue;
             }
+            const size_t removed = (*it)->size();
             SRV_WRN(" - cache size limit reached, dropping context checkpoint (n_tokens = %" PRId64 ", size = %.3f MiB) of cached prompt with %d tokens\n",
-                    (*it)->n_tokens, (*it)->size() / (1024.0 * 1024.0), state.prompt.n_tokens());
+                    (*it)->n_tokens, removed / (1024.0 * 1024.0), state.prompt.n_tokens());
             if (cache.spill && !state.prompt.tokens.has_mtmd) {
                 cache.spill->put(state.prompt.tokens.get_tokens(), **it);
             }
+            size -= removed;
             it = ckpts.erase(it);
         }
     }
+    return size;
 }
 
 //
@@ -223,6 +242,41 @@ struct spill_header {
 };
 
 static_assert(sizeof(spill_header) == 72, "spill_header layout");
+
+bool spill_sizes_fit(const spill_header & hdr, size_t n_file) {
+    if (n_file < sizeof(hdr) || hdr.n_tokens <= 0 || hdr.n_tgt == 0) {
+        return false;
+    }
+    size_t remaining = n_file - sizeof(hdr);
+    if (uint64_t(hdr.n_tokens) > remaining / sizeof(llama_token)) {
+        return false;
+    }
+    remaining -= size_t(hdr.n_tokens) * sizeof(llama_token);
+    for (uint64_t size : {hdr.n_tgt, hdr.n_dft, hdr.n_spec}) {
+        if (size > remaining || size > uint64_t(std::numeric_limits<std::streamsize>::max())) {
+            return false;
+        }
+        remaining -= size_t(size);
+    }
+    return remaining == 0;
+}
+
+const char * spill_compare_prefix(std::istream & in, const llama_token * tokens, size_t count) {
+    std::array<llama_token, 1024> chunk;
+    while (count > 0) {
+        const size_t n = std::min(count, chunk.size());
+        const size_t bytes = n * sizeof(llama_token);
+        if (!in.read(reinterpret_cast<char *>(chunk.data()), bytes)) {
+            return "short read";
+        }
+        if (std::memcmp(chunk.data(), tokens, bytes) != 0) {
+            return "token prefix mismatch";
+        }
+        tokens += n;
+        count -= n;
+    }
+    return nullptr;
+}
 
 int64_t spill_pid() {
 #ifdef _WIN32
@@ -337,17 +391,67 @@ bool server_ckpt_spill::init(const std::string & dir_new, size_t max_size_new, u
 }
 
 size_t server_ckpt_spill::size() const {
-    size_t res = 0;
-    for (const auto & e : list) {
-        res += e.size;
-    }
-    return res;
+    return disk_bytes;
+}
+
+void server_ckpt_spill::remove_file(const entry & e) {
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::u8path(e.path), ec);
 }
 
 void server_ckpt_spill::erase(size_t i) {
-    std::error_code ec;
-    std::filesystem::remove(std::filesystem::u8path(list[i].path), ec);
+    remove_file(list[i]);
+    disk_bytes -= list[i].size;
     list.erase(list.begin() + i);
+}
+
+void server_ckpt_spill::make_room(size_t size_limit) {
+    if (disk_bytes <= size_limit) {
+        return;
+    }
+
+    const auto evict = [&](const entry & e) {
+        SRV_INF("spill limit reached, removing spilled context checkpoint (n_tokens = %" PRId64 ", %.3f MiB)\n",
+                e.n_tokens, e.size / (1024.0 * 1024.0));
+        remove_file(e);
+    };
+    const auto oldest = std::min_element(list.begin(), list.end(), [](const entry & a, const entry & b) { return a.used < b.used; });
+    if (disk_bytes - oldest->size <= size_limit) {
+        evict(*oldest);
+        disk_bytes -= oldest->size;
+        list.erase(oldest);
+        return;
+    }
+
+    std::vector<size_t> order(list.size());
+    std::iota(order.begin(), order.end(), 0);
+    const auto more_recent = [&](size_t a, size_t b) {
+        return list[a].used == list[b].used ? a > b : list[a].used > list[b].used;
+    };
+    std::make_heap(order.begin(), order.end(), more_recent);
+    std::vector<bool> removed(list.size(), false);
+    size_t remaining = disk_bytes;
+    while (remaining > size_limit) {
+        std::pop_heap(order.begin(), order.end(), more_recent);
+        const size_t index = order.back();
+        order.pop_back();
+        evict(list[index]);
+        remaining -= list[index].size;
+        removed[index] = true;
+    }
+
+    // Keep insertion order for equal-length lookup candidates.
+    size_t kept = 0;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (!removed[i]) {
+            if (kept != i) {
+                list[kept] = std::move(list[i]);
+            }
+            ++kept;
+        }
+    }
+    list.resize(kept);
+    disk_bytes = remaining;
 }
 
 void server_ckpt_spill::clear() {
@@ -390,12 +494,8 @@ bool server_ckpt_spill::put(const llama_tokens & tokens, const common_prompt_che
         return false;
     }
 
-    // least recently used first
-    while (max_size > 0 && !list.empty() && size() + n_file > max_size) {
-        const auto it = std::min_element(list.begin(), list.end(), [](const entry & a, const entry & b) { return a.used < b.used; });
-        SRV_INF("spill limit reached, removing spilled context checkpoint (n_tokens = %" PRId64 ", %.3f MiB)\n",
-                it->n_tokens, it->size / (1024.0 * 1024.0));
-        erase(it - list.begin());
+    if (max_size > 0) {
+        make_room(max_size - n_file);
     }
 
     const int64_t t_start = ggml_time_us();
@@ -440,6 +540,7 @@ bool server_ckpt_spill::put(const llama_tokens & tokens, const common_prompt_che
     e.used     = ++n_used;
     e.path     = path.string();
     list.push_back(std::move(e));
+    disk_bytes += n_file;
 
     SRV_INF("spilled context checkpoint (n_tokens = %" PRId64 ", pos_min = %d, pos_max = %d, %.3f MiB, %.2f ms), %zu on disk, %.3f MiB\n",
             ckpt.n_tokens, ckpt.pos_min, ckpt.pos_max, n_file / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
@@ -457,7 +558,6 @@ bool server_ckpt_spill::load(const entry & e, const llama_tokens & tokens, commo
     const char * why = nullptr;
 
     spill_header hdr = {};
-    llama_tokens toks;
     common_prompt_checkpoint c;
 
     std::ifstream ifs(std::filesystem::u8path(e.path), std::ios::binary | std::ios::ate);
@@ -474,27 +574,26 @@ bool server_ckpt_spill::load(const entry & e, const llama_tokens & tokens, commo
     } else if (hdr.key != e.key || hdr.n_tokens != e.n_tokens || hdr.pos_min != e.pos_min || hdr.pos_max != e.pos_max ||
                (int64_t) tokens.size() < hdr.n_tokens) {
         why = "entry mismatch";
-    } else if (sizeof(hdr) + sizeof(llama_token) * hdr.n_tokens + hdr.n_tgt + hdr.n_dft + hdr.n_spec != n_file || hdr.n_tgt == 0) {
+    } else if (!spill_sizes_fit(hdr, n_file)) {
         why = "payload size mismatch";
-    } else {
-        toks.resize(hdr.n_tokens);
+    } else if ((why = spill_compare_prefix(ifs, tokens.data(), hdr.n_tokens)) == nullptr) {
         c.data_tgt.resize(hdr.n_tgt);
         c.data_dft.resize(hdr.n_dft);
         c.data_spec.resize(hdr.n_spec);
-        if (!ifs.read((char *) toks.data(),        sizeof(llama_token) * hdr.n_tokens) ||
-            !ifs.read((char *) c.data_tgt.data(),  hdr.n_tgt) ||
+        if (!ifs.read((char *) c.data_tgt.data(),  hdr.n_tgt) ||
             !ifs.read((char *) c.data_dft.data(),  hdr.n_dft) ||
             !ifs.read((char *) c.data_spec.data(), hdr.n_spec)) {
             why = "short read";
-        } else if (!std::equal(toks.begin(), toks.end(), tokens.begin())) {
-            why = "token prefix mismatch";
-        } else if (spill_checksum(hdr, toks.data(), c) != hdr.checksum) {
+        } else if (spill_checksum(hdr, tokens.data(), c) != hdr.checksum) {
             why = "checksum mismatch";
         }
     }
 
     if (why) {
         SRV_WRN("rejected spilled context checkpoint '%s' (n_tokens = %" PRId64 "): %s - removed\n", e.path.c_str(), e.n_tokens, why);
+        if (ifs.is_open()) {
+            ifs.close();
+        }
         erase(i);
         return false;
     }

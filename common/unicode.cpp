@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -77,9 +78,28 @@ utf8_parse_result common_parse_utf8_codepoint(std::string_view input, size_t off
 bool common_utf8_sanitize(const std::string & input, std::string & output) {
     output.clear();
 
+    // One bit per byte identifies words that need UTF-8 decoding.
+    constexpr uint64_t high_bits = 0x8080808080808080ULL;
+    const size_t size = input.size();
     size_t pos  = 0;
     size_t last = 0;  // start of the pending run of valid input
-    while (pos < input.size()) {
+    while (pos < size) {
+        if (!(input[pos] & 0x80)) {
+            while (size - pos >= sizeof(uint64_t)) {
+                uint64_t word;
+                std::memcpy(&word, input.data() + pos, sizeof(word));
+                if (word & high_bits) {
+                    break;
+                }
+                pos += sizeof(word);
+            }
+            while (pos < size && !(input[pos] & 0x80)) {
+                ++pos;
+            }
+            if (pos == size) {
+                break;
+            }
+        }
         auto result = common_parse_utf8_codepoint(input, pos);
         if (result.status == utf8_parse_result::SUCCESS) {
             pos += result.bytes_consumed;
@@ -97,7 +117,7 @@ bool common_utf8_sanitize(const std::string & input, std::string & output) {
 
         size_t advance = 1;
         size_t expect  = common_utf8_sequence_length(static_cast<unsigned char>(input[pos]));
-        while (advance < expect && pos + advance < input.size() &&
+        while (advance < expect && pos + advance < size &&
                (static_cast<unsigned char>(input[pos + advance]) & 0xc0) == 0x80) {
             ++advance;
         }

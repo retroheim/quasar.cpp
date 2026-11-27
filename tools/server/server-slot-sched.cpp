@@ -137,13 +137,15 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     if (limit_size > 0) {
         // quasar: trim checkpoints of cached prompts before evicting whole prompts (ik_llama.cpp #2641)
-        server_prompt_cache_trim_checkpoints(*this, state_size_new);
+        size_t size_cur = server_prompt_cache_trim_checkpoints(*this, state_size_new);
 
         // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        while (!states.empty() && size_cur + state_size_new > limit_size) {
+            const size_t oldest_size = states.front().size();
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
+                    oldest_size / (1024.0 * 1024.0));
 
+            size_cur -= oldest_size;
             states.pop_front();
         }
     }
@@ -188,8 +190,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
     // quasar: lengths and LCP without reasoning spans when enabled [TAG_QUASAR_REASONING_STRIP]
-    const auto m_best = server_prompt_match_tokens(reasoning_strip, prompt.tokens, tokens_new);
-    int lcp_best = is_empty ? 0 : m_best.lcp;
+    server_prompt_matcher matcher(reasoning_strip, tokens_new);
+    const auto m_best = is_empty ? server_prompt_match{} : matcher.match(prompt.tokens);
+    int lcp_best = m_best.lcp;
 
     float f_keep_best = is_empty ? -1.0f : float(lcp_best) / std::max<size_t>(1, m_best.n_a); // empty slot: any cache entry wins
     float f_sim_best  = float(lcp_best) / std::max<size_t>(1, m_best.n_b);
@@ -205,7 +208,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             continue;
         }
 
-        const auto m_cur = server_prompt_match_tokens(reasoning_strip, it->prompt.tokens, tokens_new);
+        const auto m_cur = matcher.match(it->prompt.tokens);
         const int lcp_cur = m_cur.lcp;
 
         const float f_keep_cur = float(lcp_cur) / std::max<size_t>(1, m_cur.n_a);
@@ -279,28 +282,31 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 }
 
 void server_prompt_cache::update() {
+    // quasar: trim checkpoints of cached prompts before evicting whole prompts (ik_llama.cpp #2641)
+    size_t size_cur = limit_size > 0 ? server_prompt_cache_trim_checkpoints(*this, 0) : size();
     if (limit_size > 0) {
-        // quasar: trim checkpoints of cached prompts before evicting whole prompts (ik_llama.cpp #2641)
-        server_prompt_cache_trim_checkpoints(*this, 0);
+        while (!states.empty() && size_cur > limit_size) {
+            const size_t oldest_size = states.front().size();
+            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", oldest_size / (1024.0 * 1024.0));
 
-        while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
+            size_cur -= oldest_size;
             states.pop_front();
         }
     }
 
     // average size per token
-    const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
+    size_t n_tokens_cur = n_tokens();
+    const float size_per_token = std::max<float>(1.0f, float(size_cur) / std::max<size_t>(1, n_tokens_cur));
 
     // dynamically increase the token limit if it can fit in the memory limit
     const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
 
     if (limit_tokens > 0) {
-        while (!states.empty() && n_tokens() > limit_tokens_cur) {
+        while (!states.empty() && n_tokens_cur > limit_tokens_cur) {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
+            n_tokens_cur -= states.front().prompt.n_tokens();
             states.pop_front();
         }
     }
@@ -378,6 +384,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     if (slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
         float f_keep     = 0;
+        server_prompt_matcher matcher(reasoning_strip, task.tokens);
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -405,7 +412,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // quasar: LCP and lengths without reasoning spans when enabled [TAG_QUASAR_REASONING_STRIP]
-            const auto m = server_prompt_match_tokens(reasoning_strip, tokens, task.tokens);
+            const auto m = matcher.match(tokens);
 
             // fraction of the Longest Common Prefix length with respect to the input prompt length
             const size_t lcp_len = m.lcp;

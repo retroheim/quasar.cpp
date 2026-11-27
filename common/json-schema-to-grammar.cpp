@@ -6,8 +6,6 @@
 #include <algorithm>
 #include <limits>
 #include <map>
-#include <regex>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -272,39 +270,31 @@ static bool is_reserved_name(const std::string & name) {
     return RESERVED_NAMES.find(name) != RESERVED_NAMES.end();
 }
 
-static std::regex GRAMMAR_LITERAL_ESCAPE_RE("[\r\n\"\\\\]");
-static std::regex GRAMMAR_RANGE_LITERAL_ESCAPE_RE("[\r\n\"\\]\\-\\\\]");
-static std::unordered_map<char, std::string> GRAMMAR_LITERAL_ESCAPES = {
-    {'\r', "\\r"}, {'\n', "\\n"}, {'"', "\\\""}, {'-', "\\-"}, {']', "\\]"}, {'\\', "\\\\"}
-};
-
 static std::unordered_set<char> NON_LITERAL_SET = {'|', '.', '(', ')', '[', ']', '{', '}', '*', '+', '?', '^', '$'};
 static std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?'};
 
-static std::string replacePattern(const std::string & input, const std::regex & regex, const std::function<std::string(const std::smatch  &)> & replacement) {
-    std::smatch match;
-    std::string result;
-
-    std::string::const_iterator searchStart(input.cbegin());
-    std::string::const_iterator searchEnd(input.cend());
-
-    while (std::regex_search(searchStart, searchEnd, match, regex)) {
-        result.append(searchStart, searchStart + match.position());
-        result.append(replacement(match));
-        searchStart = match.suffix().first;
-    }
-
-    result.append(searchStart, searchEnd);
-
-    return result;
-}
-
 static std::string format_literal(const std::string & literal) {
-    std::string escaped = replacePattern(literal, GRAMMAR_LITERAL_ESCAPE_RE, [&](const std::smatch & match) {
-        char c = match.str()[0];
-        return GRAMMAR_LITERAL_ESCAPES.at(c);
-    });
-    return "\"" + escaped + "\"";
+    std::string quoted;
+    quoted.reserve(literal.size() + 2);
+    quoted.push_back('"');
+    size_t start = 0;
+    for (size_t i = 0; i < literal.size(); ++i) {
+        char escape;
+        switch (literal[i]) {
+            case '\r': escape = 'r'; break;
+            case '\n': escape = 'n'; break;
+            case '"':  escape = '"'; break;
+            case '\\': escape = '\\'; break;
+            default: continue;
+        }
+        quoted.append(literal, start, i - start);
+        quoted.push_back('\\');
+        quoted.push_back(escape);
+        start = i + 1;
+    }
+    quoted.append(literal, start, std::string::npos);
+    quoted.push_back('"');
+    return quoted;
 }
 
 std::string gbnf_format_literal(const std::string & literal) { return format_literal(literal); }
@@ -355,8 +345,10 @@ static size_t gbnf_escape_length(const std::string & pattern, size_t pos) {
 class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options);
+    using rule_map = std::map<std::string, std::string>;
+    using added_rules = std::vector<rule_map::iterator>;
     bool _dotall;
-    std::map<std::string, std::string> _rules;
+    rule_map _rules;
     std::unordered_set<std::string> _refs_being_resolved;
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
@@ -377,19 +369,24 @@ private:
         return static_cast<const T &>(node);
     }
 
-    std::string _add_rule(const std::string & name, const std::string & rule) {
+    std::string _add_rule(const std::string & name, const std::string & rule, added_rules * added = nullptr) {
+        const auto try_add = [&](const std::string & key) {
+            const auto [it, inserted] = _rules.try_emplace(key, rule);
+            if (inserted && added) {
+                added->push_back(it);
+            }
+            return inserted || it->second == rule;
+        };
         std::string esc_name = gbnf_format_rule_name(name);
-        if (_rules.find(esc_name) == _rules.end() || _rules[esc_name] == rule) {
-            _rules[esc_name] = rule;
+        if (try_add(esc_name)) {
             return esc_name;
         }
-        int i = 0;
-        while (_rules.find(esc_name + std::to_string(i)) != _rules.end() && _rules[esc_name + std::to_string(i)] != rule) {
-            i++;
+        for (int i = 0; ; ++i) {
+            std::string key = esc_name + std::to_string(i);
+            if (try_add(key)) {
+                return key;
+            }
         }
-        std::string key = esc_name + std::to_string(i);
-        _rules[key] = rule;
-        return key;
     }
 
     std::string _generate_union_rule(const std::string & name, const std::vector<common_chat_schema_ptr> & alt_schemas) {
@@ -412,22 +409,26 @@ private:
     };
 
     std::string _visit_pattern(const std::string & pattern, const std::string & name) {
-        auto rules_snapshot = _rules;
+        added_rules added;
+        const auto rollback = [&] {
+            for (auto it : added) {
+                _rules.erase(it);
+            }
+        };
         try {
-            return _pattern_to_rule(pattern, name);
+            return _pattern_to_rule(pattern, name, added);
         } catch (const unsupported_pattern & err) {
-            // revert rules
-            _rules = std::move(rules_snapshot);
+            rollback();
             _warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
             return _add_rule(name, _add_primitive("string", PRIMITIVE_RULES.at("string")));
         } catch (const invalid_pattern & err) {
-            _rules = std::move(rules_snapshot);
+            rollback();
             _errors.push_back("Invalid pattern " + pattern + ": " + err.what());
             return "";
         }
     }
 
-    std::string _pattern_to_rule(const std::string & pattern, const std::string & name) {
+    std::string _pattern_to_rule(const std::string & pattern, const std::string & name, added_rules & added) {
         if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
             throw unsupported_pattern("not anchored with '^' and '$'");
         }
@@ -454,7 +455,7 @@ private:
                 } else {
                     rule = "[^\\x0A\\x0D]";
                 }
-                return _add_rule("dot", rule);
+                return _add_rule("dot", rule, &added);
             };
 
             // Joins the sequence, merging consecutive literals together.
@@ -592,7 +593,7 @@ private:
                     if (!sub_is_literal) {
                         std::string & sub_id = sub_rule_ids[sub];
                         if (sub_id.empty()) {
-                            sub_id = _add_rule(name + "-" + std::to_string(sub_rule_ids.size()), sub);
+                            sub_id = _add_rule(name + "-" + std::to_string(sub_rule_ids.size()), sub, &added);
                         }
                         sub = sub_id;
                     }
@@ -651,7 +652,7 @@ private:
             throw invalid_pattern("unbalanced parentheses");
         }
 
-        return _add_rule(name, "\"\\\"\" (" + rule + ") \"\\\"\"");
+        return _add_rule(name, "\"\\\"\" (" + rule + ") \"\\\"\"", &added);
     }
 
     /*
@@ -666,10 +667,9 @@ private:
         common_trie trie(strings);
 
         std::string char_rule = _add_primitive("char", PRIMITIVE_RULES.at("char"));
-        std::ostringstream out;
-        out << "[\"] ( ";
+        std::string out = "[\"] ( ";
         // one level per char of the longest name
-        std::function<void(size_t, int)> visit = [&](size_t idx, int depth) {
+        const auto visit = [&](const auto & self, size_t idx, int depth) -> void {
             if (depth >= COMMON_RECURSIVE_LIMIT) {
                 throw std::invalid_argument("JSON schema property name is longer than " + std::to_string(COMMON_RECURSIVE_LIMIT) + " chars");
             }
@@ -682,29 +682,29 @@ private:
                 if (first) {
                     first = false;
                 } else {
-                    out << " | ";
+                    out += " | ";
                 }
-                out << "[" << c << "]";
+                out.append("[").append(c).append("]");
                 if (!trie.nodes[child].children.empty()) {
-                    out << " (";
-                    visit(child, depth + 1);
-                    out << ")";
+                    out += " (";
+                    self(self, child, depth + 1);
+                    out += ')';
                 } else {
-                    out << " " << char_rule << "+";
+                    out.append(" ").append(char_rule).append("+");
                 }
             }
             if (!node.children.empty()) {
-                out << " | [^\"" << rejects << "] " << char_rule << "*";
+                out.append(" | [^\"").append(rejects).append("] ").append(char_rule).append("*");
             }
         };
-        visit(0, 0);
+        visit(visit, 0, 0);
 
-        out << " )";
+        out += " )";
         if (trie.nodes[0].pattern < 0) {
-            out << "?";
+            out += '?';
         }
-        out << " [\"]";
-        return out.str();
+        out += " [\"]";
+        return out;
     }
 
     std::string _resolve_ref(const common_chat_schema_ref & schema) {
@@ -801,33 +801,31 @@ private:
                 rule += " \",\" space ( ";
             }
 
-            std::function<std::string(const std::vector<std::string> &, bool)> get_recursive_refs = [&](const std::vector<std::string> & ks, bool first_is_optional) {
-                std::string res;
-                if (ks.empty()) {
-                    return res;
+            // Register suffixes deepest first to retain rule names when names collide.
+            std::vector<std::string> rest(optional_props.size() - 1);
+            const std::string prefix = name.empty() ? "" : name + "-";
+            for (size_t i = optional_props.size() - 1; i > 0; --i) {
+                const auto & prop = optional_props[i];
+                std::string suffix = "( \",\" space " + prop_kv_rule_names[prop] + (prop == "*" ? " )*" : " )?");
+                if (i < rest.size()) {
+                    suffix += " " + rest[i];
                 }
-                const std::string& k = ks[0];
-                std::string kv_rule_name = prop_kv_rule_names[k];
-                std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
-                if (first_is_optional) {
-                    res = comma_ref + (k == "*" ? "*" : "?");
-                } else {
-                    res = kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
-                }
-                if (ks.size() > 1) {
-                    res += " " + _add_rule(
-                        name + (name.empty() ? "" : "-") + k + "-rest",
-                        get_recursive_refs(std::vector<std::string>(ks.begin() + 1, ks.end()), true)
-                    );
-                }
-                return res;
-            };
+                rest[i - 1] = _add_rule(prefix + optional_props[i - 1] + "-rest", suffix);
+            }
 
             for (size_t i = 0; i < optional_props.size(); i++) {
                 if (i > 0) {
                     rule += " | ";
                 }
-                rule += get_recursive_refs(std::vector<std::string>(optional_props.begin() + i, optional_props.end()), false);
+                const auto & prop = optional_props[i];
+                const auto & kv_rule = prop_kv_rule_names[prop];
+                rule += kv_rule;
+                if (prop == "*") {
+                    rule += " ( \",\" space " + kv_rule + " )*";
+                }
+                if (i < rest.size()) {
+                    rule += " " + rest[i];
+                }
             }
             if (!required_props.empty()) {
                 rule += " )";

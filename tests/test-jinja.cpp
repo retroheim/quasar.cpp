@@ -6,6 +6,9 @@
 #include <array>
 #include <fstream>
 #include <iterator>
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
 
 #include "chat-tts-norm.h"
 #include "json.h"
@@ -69,7 +72,227 @@ static std::shared_ptr<const common_tts_dicts> test_tts_dicts() {
     return dicts;
 }
 
+static void test_lexer_newlines(testing & t) {
+    jinja::lexer lexer;
+    t.assert_equal("empty source", std::string(), lexer.tokenize("").source);
+    t.assert_equal("trim one trailing LF", std::string("a\n"), lexer.tokenize("a\n\n").source);
+    t.assert_equal("trim trailing CRLF", std::string("a"), lexer.tokenize("a\r\n").source);
+    t.assert_equal("preserve trailing bare CR as LF", std::string("a\n"), lexer.tokenize("a\r").source);
+    t.assert_equal("adjacent mixed newlines", std::string("\n\n\n\nx"), lexer.tokenize("\r\r\n\n\r\nx").source);
+    t.assert_equal("preserve embedded NUL", std::string("a\0\nb", 4), lexer.tokenize(std::string("a\0\r\nb", 5)).source);
+
+    const auto result = lexer.tokenize("head\r\n{{ value }}\rtrail\n");
+    t.assert_equal("mixed newline source", std::string("head\n{{ value }}\ntrail"), result.source);
+    const std::vector<jinja::token> expected = {
+        {jinja::token::text, "head\n", 0},
+        {jinja::token::open_expression, "{{", 5},
+        {jinja::token::identifier, "value", 8},
+        {jinja::token::close_expression, "}}", 14},
+        {jinja::token::text, "\ntrail", 16},
+    };
+    if (t.assert_equal("token count", expected.size(), result.tokens.size())) {
+        for (size_t i = 0; i < expected.size(); ++i) {
+            t.assert_equal("token type", expected[i].t, result.tokens[i].t);
+            t.assert_equal("token value", expected[i].value, result.tokens[i].value);
+            t.assert_equal("token position", expected[i].pos, result.tokens[i].pos);
+        }
+    }
+}
+
+static int bench_lexer_newlines() {
+    constexpr size_t samples = 9;
+    jinja::lexer lexer;
+    const std::string prefix = "{{ role }}";
+    const std::string line = "Template text with no interpolation.";
+    std::puts("workload,elements,median_us");
+    for (const size_t lines : {64, 4096}) {
+        const size_t repeats = lines == 64 ? 128 : 8;
+        for (const auto & ending : { "\n", "\r\n", "\r" }) {
+            std::string source = prefix;
+            std::string normalized = prefix;
+            for (size_t i = 0; i < lines; ++i) {
+                source += ending + line;
+                normalized += '\n' + line;
+            }
+            const auto check = lexer.tokenize(source);
+            if (check.source != normalized || check.tokens.size() != 4 ||
+                    check.tokens.back().value != normalized.substr(prefix.size())) return 1;
+
+            double timings[samples];
+            for (double & timing : timings) {
+                size_t observed = 0;
+                const auto start = std::clock();
+                for (size_t i = 0; i < repeats; ++i) {
+                    observed += lexer.tokenize(source).source.size();
+                }
+                timing = double(std::clock() - start) * 1e6 / CLOCKS_PER_SEC / repeats;
+                if (observed != repeats * normalized.size()) return 1;
+            }
+            std::sort(timings, timings + samples);
+            const char * name = ending[0] == '\n' ? "lf" : ending[1] == '\n' ? "crlf" : "cr";
+            std::printf("%s,%zu,%.3f\n", name, lines, timings[samples / 2]);
+        }
+    }
+    return 0;
+}
+
+static void test_json_string_encoding(testing & t) {
+    const auto empty = jinja::mk_val<jinja::value_string>();
+    t.assert_equal("empty string", std::string("\"\""), jinja::value_to_json(empty));
+
+    std::string bytes;
+    for (int c = 0; c < 128; ++c) {
+        bytes += static_cast<char>(c);
+    }
+    bytes += "\xC3\xA9\xF0\x9F\x98\x80";
+    jinja::string parts(bytes.substr(0, 16), true);
+    parts.append(jinja::string(bytes.substr(16)));
+    const auto str = jinja::mk_val<jinja::value_string>(parts);
+    const auto quoted = json(bytes).dump();
+    t.assert_equal("ASCII controls, punctuation, and UTF-8", quoted, jinja::value_to_json(str));
+
+    const auto obj = jinja::mk_val<jinja::value_object>();
+    const std::string key("k\0\"\\", 4);
+    obj->insert("z", empty);
+    obj->insert(key, str);
+    const auto field = json(key).dump() + "=" + quoted;
+    t.assert_equal("escaped key in insertion order", "{\"z\"=\"\";" + field + "}",
+            jinja::value_to_json(obj, -1, ";", "="));
+    t.assert_equal("escaped key with sorting and indentation", "{\n  " + field + ";\n  \"z\"=\"\"\n}",
+            jinja::value_to_json(obj, 2, ";", "=", true));
+}
+
+static int bench_json_string_encoding() {
+    constexpr size_t samples = 9;
+    std::puts("workload,elements,median_us");
+    const auto measure = [&](const char * name, size_t count, const jinja::value & value, const std::string & expected, size_t repeats) {
+        if (jinja::value_to_json(value, -1, ",", ":") != expected) return false;
+        double timings[samples];
+        for (double & timing : timings) {
+            size_t observed = 0;
+            const auto start = std::clock();
+            for (size_t i = 0; i < repeats; ++i) {
+                observed += jinja::value_to_json(value, -1, ",", ":").size();
+            }
+            timing = double(std::clock() - start) * 1e6 / CLOCKS_PER_SEC / repeats;
+            if (observed != repeats * expected.size()) return false;
+        }
+        std::sort(timings, timings + samples);
+        std::printf("%s,%zu,%.3f\n", name, count, timings[samples / 2]);
+        return true;
+    };
+    for (const auto & fixture : {
+            std::make_pair("short", std::string("user")),
+            std::make_pair("plain", std::string(4096, 'x')),
+            std::make_pair("controls", std::string(512, '\x01') + std::string(512, '\\'))}) {
+        const auto & [name, text] = fixture;
+        if (!measure(name, text.size(), jinja::mk_val<jinja::value_string>(text), json(text).dump(), 128)) return 1;
+    }
+
+    constexpr size_t tools = 64;
+    const auto array = jinja::mk_val<jinja::value_array>();
+    json expected = json::array();
+    for (size_t i = 0; i < tools; ++i) {
+        const std::string name = "lookup_" + std::to_string(i);
+        const std::string description = "Look up an item by name.\nReturns the matching details or an empty result.";
+        const auto tool = jinja::mk_val<jinja::value_object>();
+        tool->insert("name", jinja::mk_val<jinja::value_string>(name));
+        tool->insert("description", jinja::mk_val<jinja::value_string>(description));
+        array->push_back(tool);
+        expected.push_back(json{{"name", name}, {"description", description}});
+    }
+    return measure("tools", tools, array, expected.dump(), 64) ? 0 : 1;
+}
+
+static void test_tts_capture_rollback(testing & t) {
+    const common_tts_norm_pattern alternation("((a)b|a(c))");
+    const auto spans = common_tts_norm_scan("\xC3\xA9" "ac ab ac", {&alternation});
+    const auto missing = std::make_pair(std::string::npos, std::string::npos);
+    using offsets = std::pair<size_t, size_t>;
+    if (t.assert_equal("alternating matches and unmatched spans", size_t(6), spans.size())) {
+        t.assert_true("UTF-8 byte offsets and failed second capture",
+                spans[1].start == 2 && spans[1].end == 4 &&
+                spans[1].groups == std::vector<offsets>{{2, 4}, missing, {3, 4}});
+        t.assert_true("next match uses the first branch",
+                spans[3].groups == std::vector<offsets>{{5, 7}, {5, 6}, missing});
+        t.assert_true("later match clears the previous branch captures",
+                spans[5].groups == std::vector<offsets>{{8, 10}, missing, {9, 10}});
+    }
+
+    const common_tts_norm_pattern optional("((a)b)?a(c)");
+    t.assert_equal("failed optional group discards partial captures",
+            std::string("||c"), common_tts_norm_sub("ac", optional, "%1|%2|%3"));
+    const common_tts_norm_pattern lookahead("(?=(a))(a)");
+    t.assert_equal("lookahead discards captures even on success",
+            std::string("|a"), common_tts_norm_sub("a", lookahead, "%1|%2"));
+
+    const common_tts_norm_pattern empty("()");
+    const common_tts_norm_pattern literal("c");
+    const auto mixed = common_tts_norm_scan("acc", {&empty, &alternation, &literal});
+    t.assert_true("zero-width matches are skipped and capture counts follow the matched rule",
+            mixed.size() == 2 && mixed[0].rule == 1 && mixed[0].groups.size() == 3 &&
+            mixed[1].rule == 2 && mixed[1].groups.empty());
+
+    size_t end = 9;
+    std::vector<std::pair<int64_t, int64_t>> groups = {{1, 2}};
+    t.assert_true("failed direct match preserves the caller's outputs",
+            !alternation.match_at({'a', 'd'}, 0, end, groups) &&
+            end == 9 && groups == std::vector<std::pair<int64_t, int64_t>>{{1, 2}});
+}
+
+static int bench_tts_normalization() {
+    constexpr size_t samples = 9;
+    constexpr size_t repeats = 24;
+    std::puts("workload,elements,median_us");
+    const auto measure = [&](const char * name, size_t bytes, const auto & run, size_t expected) {
+        double timings[samples];
+        for (double & timing : timings) {
+            size_t observed = 0;
+            const auto start = std::clock();
+            for (size_t i = 0; i < repeats; ++i) {
+                observed += run();
+            }
+            timing = double(std::clock() - start) * 1e6 / CLOCKS_PER_SEC / repeats;
+            if (observed != repeats * expected) return false;
+        }
+        std::sort(timings, timings + samples);
+        std::printf("%s,%zu,%.3f\n", name, bytes, timings[samples / 2]);
+        return true;
+    };
+
+    const common_tts_norm_pattern money("%$(%d+)(?:%.(%d%d))?");
+    const common_tts_norm_pattern time("(%d%d?):(%d%d)(?!%d)");
+    const common_tts_norm_pattern number("%d+");
+    const std::vector<const common_tts_norm_pattern *> captured = {&money, &time};
+    const std::vector<const common_tts_norm_pattern *> plain = {&number};
+
+    constexpr size_t phrases = 64;
+    std::string text;
+    std::string misses;
+    std::string replaced;
+    for (size_t i = 0; i < phrases; ++i) {
+        text += "Pay $3.50 or $7 by 10:45. ";
+        misses += "Read these words aloud. ";
+        replaced += "Pay USD 3 [50] or USD 7 [] by 10:45. ";
+    }
+    const std::string replacement = "USD %1 [%2]";
+    if (common_tts_norm_sub(text, money, replacement) != replaced) return 1;
+    return !(measure("no-captures", text.size(), [&] { return common_tts_norm_scan(text, plain).size(); }, 10 * phrases + 1) &&
+             measure("captures", text.size(), [&] { return common_tts_norm_scan(text, captured).size(); }, 6 * phrases + 1) &&
+             measure("misses", misses.size(), [&] { return common_tts_norm_scan(misses, captured).size(); }, 1) &&
+             measure("substitute", text.size(), [&] { return common_tts_norm_sub(text, money, replacement).size(); }, replaced.size()));
+}
+
 int main(int argc, char *argv[]) {
+    if (argc == 2 && std::string(argv[1]) == "--bench-lexer-newlines") {
+        return bench_lexer_newlines();
+    }
+    if (argc == 2 && std::string(argv[1]) == "--bench-json-string-encoding") {
+        return bench_json_string_encoding();
+    }
+    if (argc == 2 && std::string(argv[1]) == "--bench-tts-normalization") {
+        return bench_tts_normalization();
+    }
     testing t(std::cout);
     t.verbose = true;
 
@@ -88,6 +311,11 @@ int main(int argc, char *argv[]) {
     }
 
     t.test("whitespace control", test_whitespace_control);
+    if (!g_python_mode) {
+        t.test("lexer newlines", test_lexer_newlines);
+        t.test("JSON string encoding", test_json_string_encoding);
+        t.test("TTS capture rollback", test_tts_capture_rollback);
+    }
     t.test("conditionals", test_conditionals);
     t.test("loops", test_loops);
     t.test("expressions", test_expressions);

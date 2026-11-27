@@ -110,6 +110,7 @@ patch_files = [
     # backport of the fix for the stack overflow on deeply nested values (nlohmann/json#5387)
     # TODO: remove once nlohmann/json releases a version newer than 3.12.0
     "vendor/nlohmann/json-deep-nesting.patch",
+    "vendor/hash/sha256-block-update.patch",
 ]
 
 for url, filename in vendor.items():

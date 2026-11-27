@@ -484,8 +484,27 @@ struct tts_norm_parser {
 
 struct tts_norm_matcher {
     const std::vector<uint32_t> & t;
-    bool icase;
+    bool icase = false;
     std::vector<std::pair<int64_t, int64_t>> caps;
+    std::vector<std::pair<int64_t, int64_t>> saved_caps;
+
+    explicit tts_norm_matcher(const std::vector<uint32_t> & text) : t(text) {}
+
+    bool match_at(const common_tts_norm_pattern & pattern, size_t pos, size_t & end) {
+        icase = pattern.icase;
+        caps.assign(pattern.n_caps, {-1, -1});
+        return match_alts(pattern.root->alts, pos, end);
+    }
+
+    size_t save_caps() {
+        const size_t offset = saved_caps.size();
+        saved_caps.insert(saved_caps.end(), caps.begin(), caps.end());
+        return offset;
+    }
+
+    void restore_caps(size_t offset) {
+        std::copy_n(saved_caps.begin() + offset, caps.size(), caps.begin());
+    }
 
     bool is_w(size_t i) const {
         return i < t.size() && tts_norm_class_match('w', t[i]);
@@ -516,13 +535,15 @@ struct tts_norm_matcher {
     }
 
     bool match_alts(const std::vector<tts_norm_seq> & alts, size_t i, size_t & end) {
+        const size_t saved = save_caps();
         for (const auto & seq : alts) {
-            auto saved = caps;
             if (match_seq(seq, i, end)) {
+                saved_caps.resize(saved);
                 return true;
             }
-            caps = std::move(saved);
+            restore_caps(saved);
         }
+        saved_caps.resize(saved);
         return false;
     }
 
@@ -531,16 +552,8 @@ struct tts_norm_matcher {
         for (const auto & it : seq) {
             int count = 0;
             while (count < it.max) {
-                const bool is_group = it.atom.op == tts_norm_op::GROUP;
-                std::vector<std::pair<int64_t, int64_t>> saved;
-                if (is_group) {
-                    saved = caps;
-                }
                 size_t e = pos;
                 if (!match_once(it.atom, pos, e)) {
-                    if (is_group) {
-                        caps = std::move(saved);
-                    }
                     break;
                 }
                 if (e == pos) {
@@ -602,10 +615,11 @@ struct tts_norm_matcher {
             }
             case tts_norm_op::LOOKAHEAD: {
                 // captures made inside a lookahead are discarded
-                auto saved = caps;
+                const size_t saved = save_caps();
                 size_t e = i;
                 const bool ok = match_alts(node.alts, i, e);
-                caps = std::move(saved);
+                restore_caps(saved);
+                saved_caps.resize(saved);
                 end = i;
                 return ok != node.neg;
             }
@@ -652,9 +666,9 @@ common_tts_norm_pattern::common_tts_norm_pattern(common_tts_norm_pattern &&) noe
 common_tts_norm_pattern & common_tts_norm_pattern::operator=(common_tts_norm_pattern &&) noexcept = default;
 
 bool common_tts_norm_pattern::match_at(const std::vector<uint32_t> & cpts, size_t pos, size_t & end, std::vector<std::pair<int64_t, int64_t>> & groups) const {
-    tts_norm_matcher m{cpts, icase, std::vector<std::pair<int64_t, int64_t>>(n_caps, {-1, -1})};
+    tts_norm_matcher m(cpts);
     size_t e = pos;
-    if (!m.match_alts(root->alts, pos, e)) {
+    if (!m.match_at(*this, pos, e)) {
         return false;
     }
     end = e;
@@ -679,13 +693,13 @@ std::vector<common_tts_norm_segment> common_tts_norm_scan(const std::string & te
     const size_t n = cpts.size();
     size_t i = 0;
     size_t pending = 0; // start of the current unmatched run
-    std::vector<std::pair<int64_t, int64_t>> groups;
+    tts_norm_matcher matcher(cpts);
 
     while (i < n) {
         bool matched = false;
         for (size_t r = 0; r < rules.size(); r++) {
             size_t end = i;
-            if (rules[r]->match_at(cpts, i, end, groups) && end > i) {
+            if (matcher.match_at(*rules[r], i, end) && end > i) {
                 if (pending < i) {
                     out.push_back({-1, offs[pending], offs[i], {}});
                 }
@@ -693,7 +707,8 @@ std::vector<common_tts_norm_segment> common_tts_norm_scan(const std::string & te
                 seg.rule  = static_cast<int>(r);
                 seg.start = offs[i];
                 seg.end   = offs[end];
-                for (const auto & g : groups) {
+                seg.groups.reserve(matcher.caps.size());
+                for (const auto & g : matcher.caps) {
                     if (g.first < 0) {
                         seg.groups.emplace_back(std::string::npos, std::string::npos);
                     } else {

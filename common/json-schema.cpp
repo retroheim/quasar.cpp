@@ -2,7 +2,6 @@
 #include "common.h"
 
 #include <cmath>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -25,10 +24,7 @@ class common_chat_schema_builder {
     const common_json &      root_;
     common_chat_schema_document & doc_;
 
-    // the targets built here, moved into doc_ once the whole schema is built
-    std::map<std::string, common_chat_schema_ptr> refs_;
-
-    // ref nodes get their target once every $ref is built, a cycle would otherwise need it too early
+    // Only references to targets still being built need to be linked later.
     std::vector<common_chat_schema_ref *> pending_;
 
     [[noreturn]] static void fail(const std::string & path, const std::string & msg) {
@@ -85,9 +81,11 @@ class common_chat_schema_builder {
 
     const common_json & resolve_ref(const std::string & ref, const std::string & path) {
         const common_json * target = &root_;
-        auto tokens = string_split(ref.substr(1), "/");
-        for (size_t i = 1; i < tokens.size(); i++) {
-            const std::string & sel = tokens[i];
+        std::string sel;
+        size_t start = 2; // Skip "#/", which build_ref has checked.
+        for (;;) {
+            const size_t end = ref.find('/', start);
+            sel.assign(ref, start, end == std::string::npos ? end : end - start);
             if (target->is_object() && target->contains(sel)) {
                 target = &target->at(sel);
             } else if (target->is_array()) {
@@ -104,8 +102,11 @@ class common_chat_schema_builder {
             } else {
                 fail(path, "cannot resolve $ref " + ref + ", " + sel + " not found");
             }
+            if (end == std::string::npos) {
+                return *target;
+            }
+            start = end + 1;
         }
-        return *target;
     }
 
     common_chat_schema_ptr build_ref(const common_json & value, const std::string & path) {
@@ -116,13 +117,16 @@ class common_chat_schema_builder {
         if (ref.compare(0, 2, "#/") != 0) {
             fail(path, "unsupported $ref " + ref + ", only references into the same document are supported");
         }
-        if (refs_.find(ref) == refs_.end()) {
-            // reserve the key first, so that a cycle back to this $ref stops here
-            refs_[ref] = nullptr;
-            refs_[ref] = build_node(resolve_ref(ref, path), ref);
+        const auto [entry, inserted] = doc_.refs.try_emplace(ref);
+        if (inserted) {
+            entry->second = build_node(resolve_ref(ref, path), ref);
         }
-        auto node = std::make_unique<common_chat_schema_ref>(ref);
-        pending_.push_back(node.get());
+        auto node = std::make_unique<common_chat_schema_ref>(std::move(ref));
+        if (entry->second) {
+            node->target = entry->second.get();
+        } else {
+            pending_.push_back(node.get());
+        }
         return node;
     }
 
@@ -135,9 +139,14 @@ class common_chat_schema_builder {
             fail(path, "must not be empty");
         }
         auto node = std::make_unique<T>();
+        node->children.reserve(alts.size());
+        std::string child_path = path + "/";
+        const size_t prefix = child_path.size();
         size_t i = 0;
         for (const auto & alt : alts) {
-            node->children.push_back(build_node(alt, path + "/" + std::to_string(i++)));
+            child_path.resize(prefix);
+            child_path += std::to_string(i++);
+            node->children.push_back(build_node(alt, child_path));
         }
         return node;
     }
@@ -154,13 +163,20 @@ class common_chat_schema_builder {
             }
         }
 
-        if (schema.contains("properties")) {
+        const bool has_properties = schema.contains("properties");
+        if (has_properties) {
             const common_json & properties = schema.at("properties");
             if (!properties.is_object()) {
                 fail(path, "properties must be an object");
             }
-            for (const auto & [name, prop] : properties.items()) {
-                node->properties.push_back({name, build_node(prop, path + "/properties/" + name), required.count(name) > 0});
+            node->properties.reserve(properties.size());
+            std::string child_path = path + "/properties/";
+            const size_t prefix = child_path.size();
+            for (auto [name, prop] : properties.items()) {
+                child_path.resize(prefix);
+                child_path += name;
+                const bool is_required = required.count(name) > 0;
+                node->properties.push_back({std::move(name), build_node(prop, child_path), is_required});
             }
         }
 
@@ -175,7 +191,7 @@ class common_chat_schema_builder {
             } else {
                 fail(path, "additionalProperties must be a boolean or a schema");
             }
-        } else if (!schema.contains("properties")) {
+        } else if (!has_properties) {
             // {"type": "object"} on its own accepts any object
             node->additional_properties = std::make_unique<common_chat_schema_any>();
         }
@@ -191,9 +207,14 @@ class common_chat_schema_builder {
             const common_json & items = schema.at(key);
             if (items.is_array()) {
                 auto tuple = std::make_unique<common_chat_schema_tuple>();
+                tuple->items.reserve(items.size());
+                std::string item_path = path + "/" + key + "/";
+                const size_t prefix = item_path.size();
                 size_t i = 0;
                 for (const auto & item : items) {
-                    tuple->items.push_back(build_node(item, path + "/" + key + "/" + std::to_string(i++)));
+                    item_path.resize(prefix);
+                    item_path += std::to_string(i++);
+                    tuple->items.push_back(build_node(item, item_path));
                 }
                 return tuple;
             }
@@ -244,17 +265,21 @@ class common_chat_schema_builder {
     }
 
     common_chat_schema_ptr build_node_impl(const common_json & schema, const std::string & path) {
+        if (!schema.is_object()) {
+            fail(path, "schema must be an object");
+        }
         // Preserve the fork's tolerance for generators that emit empty unions.
         // Drop only schema keywords at this node; do not rewrite literal data in const/enum.
         for (const char * key : {"oneOf", "anyOf", "type"}) {
-            if (schema.is_object() && schema.contains(key) && schema.at(key).is_array() && schema.at(key).empty()) {
+            if (!schema.contains(key)) {
+                continue;
+            }
+            const auto & value = schema.at(key);
+            if (value.is_array() && value.empty()) {
                 common_json rest = schema;
                 rest.erase(key);
                 return build_node_impl(rest, path);
             }
-        }
-        if (!schema.is_object()) {
-            fail(path, "schema must be an object");
         }
         if (schema.contains("$ref")) {
             return build_ref(schema.at("$ref"), path);
@@ -264,21 +289,24 @@ class common_chat_schema_builder {
             return build_alternatives<common_chat_schema_any_of>(schema.at(key), path + "/" + key);
         }
 
-        common_json type;
-        if (schema.contains("type")) {
-            type = schema.at("type");
-        }
+        static const common_json null_type;
+        const auto & type = schema.contains("type") ? schema.at("type") : null_type;
         if (type.is_array()) {
             // {"type": ["a", "b"], ...} is {"anyOf": [{"type": "a", ...}, {"type": "b", ...}]}
             if (type.empty()) {
                 fail(path, "type must not be empty");
             }
             auto node = std::make_unique<common_chat_schema_any_of>();
+            node->children.reserve(type.size());
+            std::string child_path = path + "/type/";
+            const size_t prefix = child_path.size();
             size_t i = 0;
             for (const auto & t : type) {
                 common_json alt = schema;
                 alt["type"] = t;
-                node->children.push_back(build_node(alt, path + "/type/" + std::to_string(i++)));
+                child_path.resize(prefix);
+                child_path += std::to_string(i++);
+                node->children.push_back(build_node(alt, child_path));
             }
             return node;
         }
@@ -291,6 +319,7 @@ class common_chat_schema_builder {
                 fail(path, "enum must be a non-empty array");
             }
             auto node = std::make_unique<common_chat_schema_enum>();
+            node->values.reserve(values.size());
             for (const auto & value : values) {
                 node->values.push_back(value);
             }
@@ -355,9 +384,6 @@ class common_chat_schema_builder {
 
     common_chat_schema_ptr build() {
         auto node = build_node(root_, "#");
-        for (auto & entry : refs_) {
-            doc_.refs[entry.first] = std::move(entry.second);
-        }
         for (auto * ref : pending_) {
             ref->target = doc_.refs.at(ref->ref).get();
         }

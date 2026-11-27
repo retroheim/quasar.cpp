@@ -8,6 +8,7 @@
 #include "../src/llama-grammar.h"
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
+#include "../tools/server/server-task.h"
 #include "chat-auto-parser.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
@@ -8779,6 +8780,48 @@ static void test_chat_session() {
             session.feed(common_chat_input(output.substr(i, 3)));
         }
         assert_msg_equals(simple_assist_msg("", "I'm\nthinking", "special_function", "{\"arg1\":1}"), session.finish());
+    }
+
+    {
+        task_result_state state(common_chat_session(tmpls.get(), nullptr, inputs));
+        std::string reasoning;
+        std::string name;
+        std::string id;
+        std::string args;
+        const auto collect = [&](const std::vector<common_chat_msg_diff> & diffs) {
+            for (const auto & diff : diffs) {
+                reasoning += diff.reasoning_content_delta;
+                assert_equals(true, diff.content_delta.empty());
+                if (diff.tool_call_index != std::string::npos) {
+                    assert_equals(size_t(0), diff.tool_call_index);
+                    if (!diff.tool_call_delta.id.empty()) {
+                        assert_equals(true, id.empty());
+                        id = diff.tool_call_delta.id;
+                    }
+                    if (!diff.tool_call_delta.name.empty()) {
+                        name = diff.tool_call_delta.name;
+                    }
+                    args += diff.tool_call_delta.arguments;
+                }
+            }
+        };
+        for (size_t i = 0; i < output.size(); i += 3) {
+            server_task_result_cmpl_partial partial;
+            partial.content = common_chat_input(output.substr(i, 3));
+            partial.update(state);
+            collect(partial.oaicompat_msg_diffs);
+        }
+        server_task_result_cmpl_final final;
+        final.update(state);
+        collect(final.oaicompat_msg_diffs);
+        assert_equals(std::string("I'm\nthinking"), reasoning);
+        assert_equals(std::string("special_function"), name);
+        assert_equals(std::string("{\"arg1\":1}"), args);
+        assert_equals(false, id.empty());
+        const auto & call = final.oaicompat_msg.tool_calls.at(0);
+        assert_equals(id, call.id);
+        assert_equals(name, call.name);
+        assert_equals(args, call.arguments);
     }
 
     // a copy does not see what is fed to the original

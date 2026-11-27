@@ -220,6 +220,18 @@ static void test_object(testing & t) {
         t.assert_true("a required", o.properties[0].required);
     });
 
+    t.test("property names survive shorter siblings and nested parsing", [](testing & t) {
+        auto doc = parse(R"({"properties":{"a very long property name":{"properties":{"left":{"type":"null"},"r":{"type":"boolean"}}},
+            "b":{"type":"integer"}},"required":["b","a very long property name","b"]})");
+        const auto & o = root<common_chat_schema_object>(t, doc);
+        const auto & nested = as<common_chat_schema_object>(t, o.properties.at(0).schema.get(), "nested");
+        t.assert_true("original names and required flags", o.properties.at(0).name == "a very long property name" &&
+                o.properties.at(1).name == "b" && o.properties.at(0).required && o.properties.at(1).required &&
+                nested.properties.at(0).name == "left" && nested.properties.at(1).name == "r");
+        assert_error(t, R"({"properties":{"long_property_name":{"type":"string"},"x":{"items":[{}, {}, {"type":"bad"}]}}})",
+                "#/properties/x/items/2: unrecognized type bad");
+    });
+
     t.test("additionalProperties false implies an object", [](testing & t) {
         auto doc = parse(R"({"additionalProperties": false})");
         const auto & o = root<common_chat_schema_object>(t, doc);
@@ -367,6 +379,25 @@ static void test_ref(testing & t) {
         const auto & u = root<common_chat_schema_any_of>(t, doc);
         const auto & r = as<common_chat_schema_ref>(t, u.children[1].get(), "children[1]");
         as<common_chat_schema_null>(t, r.target, "target");
+    });
+
+    t.test("pointer retains empty path components", [](testing & t) {
+        auto doc = parse(R"({"$ref":"#//part/","":{"part":{"":{"const":19}}}})");
+        const auto & r = root<common_chat_schema_ref>(t, doc);
+        const auto & value = as<common_chat_schema_const>(t, r.target, "empty key target");
+        t.assert_true("value", value.value == 19);
+    });
+
+    t.test("mutual recursion and repeated references share owned targets", [](testing & t) {
+        auto doc = parse(R"({"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/a"}],"$defs":{
+            "a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}}})");
+        const auto & u = root<common_chat_schema_any_of>(t, doc);
+        const auto & first = as<common_chat_schema_ref>(t, u.children[0].get(), "first");
+        const auto & second = as<common_chat_schema_ref>(t, u.children[1].get(), "second");
+        const auto & a = as<common_chat_schema_ref>(t, first.target, "a");
+        const auto & b = as<common_chat_schema_ref>(t, a.target, "b");
+        t.assert_true("two owned targets form a cycle", doc.refs.size() == 2 && first.target == second.target &&
+                first.target == doc.refs.at("#/$defs/a").get() && a.target == doc.refs.at("#/$defs/b").get() && b.target == first.target);
     });
 
     t.test("targets survive moving the document", [](testing & t) {

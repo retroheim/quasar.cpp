@@ -41,8 +41,18 @@ common_trie::match_result common_trie::check_at(std::string_view sv, size_t star
     return match_result{match_result::NO_MATCH};
 }
 
+size_t common_trie::get_or_create_child(size_t parent, uint32_t symbol) {
+    const auto it = nodes[parent].children.find(symbol);
+    if (it != nodes[parent].children.end()) {
+        return it->second;
+    }
+    const size_t child = create_node();
+    nodes[parent].children.emplace(symbol, child);
+    return child;
+}
+
 int32_t common_trie::insert(const std::string & word) {
-    std::vector<uint32_t> symbols;
+    size_t current = 0;
     size_t pos = 0;
     while (pos < word.length()) {
         auto result = common_parse_utf8_codepoint(word, pos);
@@ -50,23 +60,19 @@ int32_t common_trie::insert(const std::string & word) {
             break;
         }
 
-        symbols.push_back(result.codepoint);
+        current = get_or_create_child(current, result.codepoint);
         pos += result.bytes_consumed;
     }
-    return insert(symbols);
+    if (nodes[current].pattern < 0) {
+        nodes[current].pattern = n_patterns++;
+    }
+    return nodes[current].pattern;
 }
 
 int32_t common_trie::insert(const std::vector<uint32_t> & symbols) {
     size_t current = 0;
     for (uint32_t ch : symbols) {
-        auto it = nodes[current].children.find(ch);
-        if (it == nodes[current].children.end()) {
-            size_t child = create_node();
-            nodes[current].children[ch] = child;
-            current = child;
-        } else {
-            current = it->second;
-        }
+        current = get_or_create_child(current, ch);
     }
     if (nodes[current].pattern < 0) {
         nodes[current].pattern = n_patterns++;
