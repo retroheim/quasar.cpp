@@ -63,23 +63,16 @@ list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 file(GLOB   SRCS "../ggml-cuda/iqk/*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
-
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
-# Exclude D>=576 tile kernels: exceed HIP local memory limit (67584 > 65536)
-list(FILTER SRCS EXCLUDE REGEX "dkq640")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
-# Native q4_0/q8_0 K/V MMA instances are NVIDIA-only (ggml_cuda_fattn_mma_kv_native_supported).
-list(FILTER SRCS EXCLUDE REGEX "fattn-mma-f16-instance-q[48]_0-")
-# Fused turbo MMA decode instances are NVIDIA-only (the fattn.cu turbo gate needs Turing MMA).
-list(FILTER SRCS EXCLUDE REGEX "fattn-mma-turbo-instance")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
+# Native q4_0/q8_0 K/V MMA instances and fused turbo MMA decode instances are NVIDIA-only and are not
+# globbed here (ggml_cuda_fattn_mma_kv_native_supported, the fattn.cu turbo gate needs Turing MMA).
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
-ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+# Exclude D>=576 tile kernels: exceed HIP local memory limit (67584 > 65536)
+list(FILTER SRCS EXCLUDE REGEX "dkq640")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 # TurboQuant KV-cache vec instances are always built
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-vec-instance-*turbo*.cu")

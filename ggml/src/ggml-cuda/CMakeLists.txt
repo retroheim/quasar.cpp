@@ -119,16 +119,18 @@ if (CUDAToolkit_FOUND)
     file(GLOB   SRCS "iqk/*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
-    file(GLOB   SRCS "template-instances/fattn-tile*.cu")
-    list(APPEND GGML_SOURCES_CUDA ${SRCS})
-    file(GLOB   SRCS "template-instances/fattn-mma*.cu")
+    # Native q4_0/q8_0 K/V MMA instances and fused turbo MMA decode instances: NVIDIA only, always built
+    # (ggml_cuda_fattn_instances only picks up the fattn-mma-f16-instance-<type_K>-<type_V>-* files).
+    file(GLOB   SRCS "template-instances/fattn-mma-f16-instance-q4_0-ncols*.cu"
+                     "template-instances/fattn-mma-f16-instance-q8_0-ncols*.cu"
+                     "template-instances/fattn-mma-turbo-instance*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
-    ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
+    ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     # TurboQuant KV-cache vec instances (turbo2/3/4/5/6 x {turbo, q8_0, f16}) are always built
     file(GLOB   SRCS "template-instances/fattn-vec-instance-*turbo*.cu")

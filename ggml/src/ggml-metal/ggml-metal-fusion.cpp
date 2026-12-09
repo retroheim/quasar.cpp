@@ -4,6 +4,7 @@
 #include "ggml-metal-device.h"
 
 #include "ggml-backend-impl.h"
+#include "ggml-impl.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -124,11 +125,17 @@ static bool ggml_metal_fusion_check_norm(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(mode);
-    GGML_UNUSED(gf);
-    GGML_UNUSED(node_idxs);
-    GGML_UNUSED(idx);
 
     GGML_ASSERT(fusion->ops.size() >= 2);
+
+    // the fused kernel stores only the last node; each elided intermediate must be consumed
+    // exactly once, else a second use (e.g. mul(a, a)) reads a buffer that is never written
+    const int n_ops = (int) fusion->ops.size();
+    for (int j = 0; j < n_ops - 1; j++) {
+        if (ggml_node_get_use_count(gf, node_idxs[idx + j]) != 1) {
+            return false;
+        }
+    }
 
     if (fusion->id == GGML_METAL_FUSION_NORM_SCALE) {
         GGML_ASSERT(fusion->ops.size() == 2);
@@ -142,7 +149,7 @@ static bool ggml_metal_fusion_check_norm(
         return true;
     }
 
-    for (int j = 1; j < (int) fusion->ops.size(); j++) {
+    for (int j = 1; j < n_ops; j++) {
         // MUL/ADD are commutative, the previous node can be either operand
         const ggml_tensor * src = nodes[j]->src[0] == nodes[j - 1] ? nodes[j]->src[1] : nodes[j]->src[0];
 
@@ -796,6 +803,10 @@ static bool ggml_metal_fusion_check_mul_mat_add(
 
     const ggml_tensor * mm  = nodes[0];
     const ggml_tensor * add = nodes[1];
+
+    if (ggml_get_src_scale(mm, 0) != nullptr) {
+        return false;
+    }
 
     if (ggml_metal_mul_mat_add_operand(mm, add) == nullptr ||
         !ggml_metal_op_mul_mat_may_use_mma(mm)) {
