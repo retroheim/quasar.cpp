@@ -44,9 +44,12 @@ public:
 
     // Load an offline corpus to pre-warm the tree before any request.
     // Supported formats (.json or .bin)
+    // n_vocab > 0: a .bin corpus with a token id outside [0, n_vocab) is refused (its drafts would fail the
+    // target batch); 0 skips the check
     bool load_corpus(
             const std::string & path,
-            std::function<std::vector<llama_token>(const std::string &)> tokenize_fn = {});
+            std::function<std::vector<llama_token>(const std::string &)> tokenize_fn = {},
+            int32_t n_vocab = 0);
 
     int  max_depth()   const { return _max_depth; }
     int  token_count() const { return (int)_tokens.size(); }

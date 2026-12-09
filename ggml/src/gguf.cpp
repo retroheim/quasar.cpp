@@ -726,7 +726,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     // silently decoding them as the wrong type.
     const bool agention_trellis = gguf_find_key(ctx, "agention.trellis.state_bits") != -1;
 
-    // PrismML numbers its PQ1_0 weight type 144, which is ik_llama.cpp IQ4_KS here (GGML_TYPE_PQ1_0 = 160).
+    // PrismML numbers its PQ1_0 weight type 144, which is ik_llama.cpp IQ4_KS here (GGML_TYPE_PQ1_0 = 95).
     // Both sides write general.file_type = 144 (LLAMA_FTYPE_MOSTLY_PQ1_0) for a PQ1_0 model, an IQ4_KS model
     // says 145, so in such a file tensor type 144 is PQ1_0.
     bool prism_pq1_0 = false;

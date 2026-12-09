@@ -416,6 +416,7 @@ endif()
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
 llama_build_and_test(test-speculative-adaptive.cpp)
+llama_build_and_test(test-suffix-tree.cpp)
 llama_build_and_test(test-speculative-draft-params.cpp) # quasar, ik_llama.cpp PR 2838
 llama_build_and_test(test-glm-ocr-mtp.cpp LABEL behavior) # quasar, ik_llama.cpp PR 2814
 llama_test(test-glm-ocr-mtp NAME test-glm-ocr-mtp-q8 LABEL behavior ARGS --q8)
@@ -505,6 +506,7 @@ target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 # TurboQuant WHT round-trip test (links ggml turbo codec symbols via llama)
 llama_build_and_test(test-turbo-quant.c LABEL "turbo")
+llama_build_and_test(test-turbo-set-rows.cpp LABEL "turbo")
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h

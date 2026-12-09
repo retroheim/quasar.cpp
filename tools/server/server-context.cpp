@@ -1202,6 +1202,9 @@ private:
             // quasar [TAG_QUASAR_SLEEP_KEEPS_CACHE]: the slots' states live in the contexts that destroy()
             // frees; put them in the prompt cache, which outlives the reload
             if (prompt_cache) {
+                // destroy() removes the spill files, so a checkpoint spilled by these saves would be written for nothing;
+                // load_model() attaches the spill directory again
+                prompt_cache->spill = nullptr;
                 for (auto & slot : slots) {
                     if (slot.prompt.n_tokens() > 0 && slot.prompt_save(*prompt_cache)) {
                         prompt_cache->update();
@@ -3179,6 +3182,11 @@ private:
                 !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
+            }
+            // a checkpoint covers a prefix of the restored prompt and a position range: one that does not can never be
+            // restored correctly, so it is dropped (the rest of the appendix stays)
+            if (cur.n_tokens <= 0 || cur.n_tokens > slot.prompt.n_tokens() || cur.pos_min < 0 || cur.pos_min > cur.pos_max) {
+                continue;
             }
             // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
             if (cur.data_tgt.empty()) {

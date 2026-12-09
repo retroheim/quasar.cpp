@@ -417,6 +417,7 @@ struct common_params_speculative_suffix {
     int32_t     min_match_len = 5;    // minimum context-match length for proposing a draft
     int32_t     n_max         = 16;   // maximum draft tokens per call
     float       p_min         = 0.1f; // minimum branch probability
+    int32_t     max_history   = 8192; // tokens of a request's history the tree indexes (the last ones), 0 = all
     std::string corpus_path;          // optional offline corpus for prewarming the tree (.json or .bin)
 };
 

@@ -139,6 +139,10 @@ GGML_API size_t quantize_turbo4_0(const float * GGML_RESTRICT src, void * GGML_R
 GGML_API void quantize_row_turbo2_0_ref(const float * GGML_RESTRICT x, block_turbo2_0 * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_turbo2_0(const block_turbo2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API size_t quantize_turbo2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+// with an explicit WHT group size (64 or 128, else the row-size rule); the _ref variants above take it from
+// turbo3_cpu_wht_group_size. y is a block_turbo3_0 / block_turbo2_0 row.
+GGML_API void quantize_row_turbo3_0_ref_g(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, int group_size);
+GGML_API void quantize_row_turbo2_0_ref_g(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, int group_size);
 
 // TURBO6_0: 6-bit TurboQuant KV cache (WHT + 64-level Lloyd-Max PolarQuant)
 GGML_API void quantize_row_turbo6_0_ref(const float * GGML_RESTRICT x, block_turbo6_0 * GGML_RESTRICT y, int64_t k);

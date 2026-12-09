@@ -191,7 +191,9 @@ Every line we change in a file owned by a source fork is a potential conflict on
   them to the dsv4 values. UNVERIFIED against a real checkpoint.
 - **Attention rotation** (`src/llama-kv-cache.cpp`): upstream default ON for quantized K/V, skipped
   per side for TURBO types (they apply their own WHT). `LLAMA_ATTN_ROT_{K,V}_OVERRIDE=0/1` forces a
-  side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two).
+  side; `LLAMA_ATTN_ROT_K_NROT` forces the K size (default 0 = upstream largest power of two); a forced size
+  must be a power of 2 >= 64 that divides head_dim (the sizes the rotation matrices exist for), other values warn
+  and keep the default.
 - **Vulkan FA f32 accumulation** for every quantized K/V type (`ggml-vulkan.cpp`, f32acc predicate).
   q8_0 at head size 128 produced inf with f16 accumulation on RADV (reproduced in test-backend-ops).
 - **Vulkan host-read barrier** (`ggml_vk_sync_host`, `TAG_QUASAR_VK_HOST_BARRIER`, idea from InferSSD #399):

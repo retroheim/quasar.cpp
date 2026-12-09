@@ -20,6 +20,9 @@ extern "C" {
 // (ELF interposition may merge them; two-level-namespace and DLL targets will
 // not), which made the group-size propagation silently link-order dependent.
 GGML_API int turbo3_cpu_wht_group_size;
+// ggml-quants.h (libggml-base): the turbo quantizers with an explicit WHT group size
+GGML_API void quantize_row_turbo3_0_ref_g(const float * x, void * y, int64_t k, int group_size);
+GGML_API void quantize_row_turbo2_0_ref_g(const float * x, void * y, int64_t k, int group_size);
 }
 
 // ggml_compute_forward_dup
@@ -5833,12 +5836,25 @@ static void ggml_compute_forward_set_rows_impl(
 
     ggml_from_float_t const from_float = ggml_get_type_traits_cpu(dst->type)->from_float;
 
-    // For turbo types: communicate WHT group size to the quantize function via global
+    // For turbo types: the WHT group size comes from op_params. TURBO3/TURBO2 rows are quantized with it directly,
+    // so this op does not depend on the process-wide global, which another graph computing at the same time may
+    // set to another value; the global is still set for the quantize paths that read it (CPY to a turbo type).
+    int turbo_gs = 0;
     if (ggml_is_turbo_type(dst->type)) {
         int gs = 0;
         memcpy(&gs, dst->op_params, sizeof(int));
-        turbo3_cpu_wht_group_size = (gs == 64 || gs == 128) ? gs : 0;
+        turbo_gs = (gs == 64 || gs == 128) ? gs : 0;
+        turbo3_cpu_wht_group_size = turbo_gs;
     }
+    const auto quantize_row = [&](const float * x, void * y, int64_t n) {
+        if (dst->type == GGML_TYPE_TURBO3_0) {
+            quantize_row_turbo3_0_ref_g(x, y, n, turbo_gs);
+        } else if (dst->type == GGML_TYPE_TURBO2_0) {
+            quantize_row_turbo2_0_ref_g(x, y, n, turbo_gs);
+        } else {
+            from_float(x, y, n);
+        }
+    };
 
     for (int64_t i03 = 0; i03 < ne03; ++i03) {
         for (int64_t i02 = 0; i02 < ne02; ++i02) {
@@ -5852,7 +5868,7 @@ static void ggml_compute_forward_set_rows_impl(
                 GGML_ASSERT(i1 >= 0 && i1 < ne1);
 
                 if constexpr (std::is_same_v<src_t, float>) {
-                    from_float(
+                    quantize_row(
                             (const float *) ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03),
                                             ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3), nc);
                 } else if constexpr (std::is_same_v<src_t, ggml_fp16_t>) {
@@ -5866,7 +5882,7 @@ static void ggml_compute_forward_set_rows_impl(
                         ggml_fp16_to_fp32_row(
                                 (const ggml_fp16_t *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03),
                                 wdata, nc);
-                        from_float(wdata,
+                        quantize_row(wdata,
                                 ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3), nc);
                     }
                 } else if constexpr (std::is_same_v<src_t, ggml_bf16_t>) {
@@ -5880,7 +5896,7 @@ static void ggml_compute_forward_set_rows_impl(
                         ggml_bf16_to_fp32_row(
                                 (const ggml_bf16_t *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03),
                                 wdata, nc);
-                        from_float(wdata,
+                        quantize_row(wdata,
                                 ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3), nc);
                     }
                 } else {
