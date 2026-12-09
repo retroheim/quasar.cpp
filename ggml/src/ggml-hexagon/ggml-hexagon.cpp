@@ -1648,7 +1648,7 @@ struct ggml_hexagon_opqueue {
         size_t tr_size = 0;
         if (opt_profile == 3) {
             req.n_traces = opt_optrace;
-            tr_size = shm_buf->sess->n_threads * req.n_traces * sizeof(htp_trace_desc);
+            tr_size      = (size_t) shm_buf->sess->n_threads * req.n_traces * sizeof(htp_trace_desc);
         } else {
             req.n_traces = 0;
         }
@@ -1703,7 +1703,7 @@ struct ggml_hexagon_opqueue {
         uint32_t n_traces = 0;
         if (opt_profile == 3) {
             n_traces = opt_optrace;
-            tr_size = shm_buf->sess->n_threads * n_traces * sizeof(htp_trace_desc);
+            tr_size  = (size_t) shm_buf->sess->n_threads * n_traces * sizeof(htp_trace_desc);
         }
 
         const size_t m_size = b_size + t_size + o_size + p_size + tr_size;
@@ -2484,7 +2484,6 @@ ggml_hexagon_session::~ggml_hexagon_session() noexcept(true) {
 }
 
 // ** backend interface
-
 
 static const char * ggml_backend_hexagon_name(ggml_backend_t backend) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);

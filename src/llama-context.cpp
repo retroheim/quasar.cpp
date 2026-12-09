@@ -227,6 +227,7 @@ llama_context::llama_context(
     const auto & hparams = model.hparams;
 
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
+    cparams.n_kv_vram_cells = params.n_kv_vram_cells;
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
     }
@@ -6097,6 +6098,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_rot_k_nrot               =*/ -1,
         /*.ser_min_experts             =*/ -1,
         /*.ser_thresh                  =*/ 0.0f,
+        /*.n_kv_vram_cells             =*/ 0,
     };
 
     return result;

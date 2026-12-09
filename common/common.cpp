@@ -1871,6 +1871,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_size = params.moe_cache_size;
     cparams.expert_opts    = params.expert_opts.empty() ? nullptr : params.expert_opts.c_str();
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.n_kv_vram_cells     = (uint32_t) std::max(0, params.n_kv_vram_cells);
 
     return cparams;
 }

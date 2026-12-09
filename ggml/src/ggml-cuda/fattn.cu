@@ -3421,6 +3421,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (!ggml_cuda_fattn_turbo56_pair_supported(K->type, V->type)) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        // a K/V row must be whole blocks of its type (PQ2_0 / PQ2_0M blocks are 128 wide, D = 64 is half a block);
+        // turbo2/3/4 are exempt: checked above, their kernels are instantiated for D = 64
+        if ((!is_turbo(K->type) && K->ne[0] % ggml_blck_size(K->type) != 0) ||
+            (!is_turbo(V->type) && V->ne[0] % ggml_blck_size(V->type) != 0)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
     }
 
     if (mask && mask->ne[2] != 1) {
@@ -3762,12 +3768,38 @@ static void ggml_cuda_flash_attn_ext_pad72(ggml_backend_cuda_context & ctx, ggml
     CUDA_CHECK(cudaGetLastError());
 }
 
+// ggml-cuda.cu: host-tail staging of tiered buffers (ggml_backend_cuda_tier_buffer_type)
+void * ggml_cuda_tier_stage(int device, const void * ptr, size_t nbytes, cudaStream_t stream);
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     const int device = ggml_cuda_get_device();
     if (ggml_cuda_fattn_pad72_applies(device, ggml_cuda_info().devices[device].cc, dst)) {
         ggml_cuda_flash_attn_ext_pad72(ctx, dst);
         return;
+    }
+
+    // K/V in a tiered buffer whose host tail this op reaches: copy the used host rows into the VRAM staging
+    // buffer with the copy engine and point K/V at the all-VRAM alias of the same range for this op. Prefill
+    // kernels read each K/V row once per query tile, which for host rows would be PCIe traffic every time;
+    // decode reads each row once, but DMA moves it faster than SMs reading host memory from inside the
+    // kernel (RTX 4070, 180k context, 86k cells in host memory: +28% decode). Nothing is copied for ops
+    // that stay below the tier line. The staged bytes are the same bytes, so results are unchanged.
+    // K/V->data are restored on every return below, including the early returns of the turbo MMA paths.
+    ggml_tensor * K = dst->src[1];
+    ggml_tensor * V = dst->src[2];
+    struct kv_data_restore {
+        ggml_tensor * t;
+        void * data;
+        ~kv_data_restore() { if (t) { t->data = data; } }
+    } K_restore{K, K ? K->data : nullptr}, V_restore{V, V ? V->data : nullptr};
+    if (K && V && V != K) {
+        if (void * a = ggml_cuda_tier_stage(ctx.device, K->data, ggml_nbytes(K), ctx.stream())) {
+            K->data = a;
+        }
+        if (void * a = ggml_cuda_tier_stage(ctx.device, V->data, ggml_nbytes(V), ctx.stream())) {
+            V->data = a;
+        }
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
