@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <memory>
 
 // quasar: host prompt cache and slot matching helpers
@@ -10,6 +12,7 @@
 #include "common.h"
 
 #include <list>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -44,8 +47,16 @@ struct server_prompt_match {
     size_t n_b = 0;
 };
 
-// LCP of a and b and their lengths; reasoning spans are excluded when rs is enabled and neither list has mtmd chunks
-server_prompt_match server_prompt_match_tokens(const server_reasoning_strip * rs, const server_tokens & a, const server_tokens & b);
+class server_prompt_matcher {
+public:
+    server_prompt_matcher(const server_reasoning_strip * strip, const server_tokens & input);
+    server_prompt_match match(const server_tokens & candidate);
+
+private:
+    const server_tokens & input;
+    const server_reasoning_strip * strip;
+    std::optional<llama_tokens> stripped_input;
+};
 
 // prompt checkpoints as kept by the server prompt cache (upstream: shared, immutable)
 using server_ckpt_list = std::list<std::shared_ptr<const common_prompt_checkpoint>>;
@@ -62,8 +73,8 @@ server_ckpt_list server_prompt_checkpoints_copy_kept(const server_ckpt_list & ck
 
 // drop context checkpoints until size() + size_reserve fits in limit_size: oldest state first, oldest checkpoint first
 // the prompt-end checkpoint (largest n_tokens) of each state is kept, it is the restore point of the next turn
-// dropped checkpoints go to cache.spill when it is set
-void server_prompt_cache_trim_checkpoints(server_prompt_cache & cache, size_t size_reserve);
+// dropped checkpoints go to cache.spill when it is set. Returns the remaining cached bytes.
+size_t server_prompt_cache_trim_checkpoints(server_prompt_cache & cache, size_t size_reserve);
 
 // quasar: context checkpoints spilled to disk instead of dropped [TAG_QUASAR_CKPT_SPILL]
 // idea from ik_llama.cpp (PR #2446, TitanMamo): a checkpoint evicted by the slot cap or the prompt
@@ -110,12 +121,31 @@ struct server_ckpt_spill {
     // returns nullptr if there is none
     template <typename F>
     const entry * find(const llama_tokens & tokens, int64_t n_max, F && accept) const {
+        struct prefix_hash {
+            int64_t length = 0;
+            uint64_t hash = 0;
+        };
+        std::array<prefix_hash, 4> recent{};
+        size_t next = 0;
         const entry * best = nullptr;
         for (const auto & e : list) {
             if (e.n_tokens > n_max || e.n_tokens > (int64_t) tokens.size() || (best && best->n_tokens >= e.n_tokens)) {
                 continue;
             }
-            if (e.key == hash_tokens(tokens.data(), e.n_tokens) && accept(e)) {
+            uint64_t hash;
+            if (e.n_tokens < 64) {
+                hash = hash_tokens(tokens.data(), e.n_tokens);
+            } else {
+                const auto hit = std::find_if(recent.begin(), recent.end(), [&](const auto & r) { return r.length == e.n_tokens; });
+                if (hit == recent.end()) {
+                    hash = hash_tokens(tokens.data(), e.n_tokens);
+                    recent[next] = {e.n_tokens, hash};
+                    next = (next + 1) % recent.size();
+                } else {
+                    hash = hit->hash;
+                }
+            }
+            if (e.key == hash && accept(e)) {
                 best = &e;
             }
         }
@@ -135,13 +165,16 @@ struct server_ckpt_spill {
 private:
     std::string dir;
     size_t   max_size = 0;
+    size_t   disk_bytes    = 0;
     uint64_t ident    = 0;
     uint64_t n_used   = 0;
     uint64_t n_files  = 0;
 
     std::vector<entry> list;
 
+    void remove_file(const entry & e);
     void erase(size_t i);
+    void make_room(size_t size_limit);
 };
 
 // identity of a target (+ draft) context: model description, size and parameter count, sequence

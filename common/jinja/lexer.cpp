@@ -2,8 +2,10 @@
 #include "runtime.h"
 #include "unicode.h"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <string>
@@ -34,22 +36,29 @@ static void string_rstrip(std::string & s, const char * chars) {
 lexer_result lexer::tokenize(const std::string & source) {
     std::vector<token> tokens;
 
-    // NOTE: do NOT transform the source string (i.e. preprocessing), as we need to keep
-    //       the original character positions for error reporting etc.
     std::string src = source;
 
     if (source.empty()) {
         return {tokens, src};
     }
 
-    // Normalize \r\n or \r to \n
-    for (std::string::size_type pos = 0; (pos = src.find("\r\n", pos)) != std::string::npos; ) {
-        src.erase(pos, 1);
-        ++pos;
+    // Compact CRLF pairs without moving the entire suffix for each pair.
+    size_t write = src.find("\r\n");
+    if (write != std::string::npos) {
+        for (size_t read = write + 1; ; ) {
+            const size_t next = std::min(src.find("\r\n", read), src.size());
+            const size_t len = next - read;
+            std::memmove(src.data() + write, src.data() + read, len);
+            write += len;
+            if (next == src.size()) {
+                break;
+            }
+            read = next + 1;
+        }
+        src.resize(write);
     }
-    for (std::string::size_type pos = 0; (pos = src.find("\r", pos)) != std::string::npos; ) {
-        src.replace(pos, 1, 1, '\n');
-        ++pos;
+    for (size_t pos = 0; (pos = src.find('\r', pos)) != std::string::npos; ) {
+        src[pos++] = '\n';
     }
 
     // In the default configuration:

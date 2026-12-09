@@ -1762,6 +1762,40 @@ static std::string float_json(double val) {
     return float_repr(val);
 }
 
+static void write_json_string(std::ostringstream & out, std::string_view text) {
+    out.put('"');
+    size_t start = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c >= 0x20 && c != '"' && c != '\\') {
+            continue;
+        }
+        if (i > start) {
+            out.write(text.data() + start, static_cast<std::streamsize>(i - start));
+        }
+        switch (c) {
+            case '"':  out << "\\\""; break;
+            case '\\': out << "\\\\"; break;
+            case '\b': out << "\\b"; break;
+            case '\f': out << "\\f"; break;
+            case '\n': out << "\\n"; break;
+            case '\r': out << "\\r"; break;
+            case '\t': out << "\\t"; break;
+            default: {
+                static constexpr char hex[] = "0123456789abcdef";
+                const char escaped[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf]};
+                out.write(escaped, sizeof(escaped));
+                break;
+            }
+        }
+        start = i + 1;
+    }
+    if (start < text.size()) {
+        out.write(text.data() + start, static_cast<std::streamsize>(text.size() - start));
+    }
+    out.put('"');
+}
+
 // recursively convert value to JSON string
 // TODO: avoid circular references
 static void value_to_json_internal(std::ostringstream & oss, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys) {
@@ -1781,27 +1815,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
     } else if (is_val<value_float>(val)) {
         oss << float_json(val->as_float());
     } else if (is_val<value_string>(val)) {
-        oss << "\"";
-        for (char c : val->as_string().str()) {
-            switch (c) {
-                case '"': oss << "\\\""; break;
-                case '\\': oss << "\\\\"; break;
-                case '\b': oss << "\\b"; break;
-                case '\f': oss << "\\f"; break;
-                case '\n': oss << "\\n"; break;
-                case '\r': oss << "\\r"; break;
-                case '\t': oss << "\\t"; break;
-                default:
-                    if (static_cast<unsigned char>(c) < 0x20) {
-                        char buf[7];
-                        snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
-                        oss << buf;
-                    } else {
-                        oss << c;
-                    }
-            }
-        }
-        oss << "\"";
+        write_json_string(oss, val->as_string().str());
     } else if ((is_val<value_array>(val) || is_val<value_object>(val)) && curr_lvl >= JINJA_RECURSIVE_LIMIT) {
         throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
     } else if (is_val<value_array>(val)) {
@@ -1837,7 +1851,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
             size_t i = 0;
             for (const auto & [key, item] : items) {
                 oss << indent_str() << (indent > 0 ? std::string(indent, ' ') : "");
-                value_to_json_internal(oss, mk_val<value_string>(key), curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
+                write_json_string(oss, key);
                 oss << key_sep;
                 value_to_json_internal(oss, item, curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
                 if (i < items.size() - 1) {

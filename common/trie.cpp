@@ -62,7 +62,8 @@ common_trie::match_result common_trie::check_at(std::string_view sv, const std::
 }
 
 int32_t common_trie::insert(const std::string & word) {
-    std::vector<symbol> symbols;
+    // walks the trie directly instead of building a symbol vector first (quasar serving-hash)
+    size_t current = 0;
     size_t pos = 0;
     while (pos < word.length()) {
         auto result = common_parse_utf8_codepoint(word, pos);
@@ -70,10 +71,14 @@ int32_t common_trie::insert(const std::string & word) {
             break;
         }
 
-        symbols.push_back(symbol::codepoint(result.codepoint));
+        current = extend(current, symbol::codepoint(result.codepoint));
         pos += result.bytes_consumed;
     }
-    return insert(symbols);
+    int32_t pattern = mark(current, n_patterns);
+    if (pattern == n_patterns) {
+        n_patterns++;
+    }
+    return pattern;
 }
 
 int32_t common_trie::insert(const std::vector<symbol> & symbols) {

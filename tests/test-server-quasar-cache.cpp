@@ -1,11 +1,15 @@
 #include "testing.h"
 
+#include "log.h"
 #include "../tools/server/server-quasar-cache.h"
 #include "../tools/server/server-task.h"
 #include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -46,6 +50,27 @@ static std::vector<int64_t> ckpt_tokens(const server_prompt_cache_state & s) {
     return res;
 }
 
+static llama_tokens strip_token_by_token(const server_reasoning_strip & rs, const llama_tokens & tokens) {
+    llama_tokens result;
+    result.reserve(tokens.size());
+    bool in_span = false;
+    bool after_end = false;
+    for (llama_token token : tokens) {
+        if (in_span) {
+            if (token == rs.end) {
+                in_span = false;
+                after_end = true;
+            }
+        } else if (token == rs.beg) {
+            in_span = true;
+        } else if (!after_end || !rs.ws_after_end.count(token)) {
+            after_end = false;
+            result.push_back(token);
+        }
+    }
+    return result;
+}
+
 static void test_reasoning_strip(testing & t) {
     server_reasoning_strip rs;
     rs.beg = 100;
@@ -66,19 +91,76 @@ static void test_reasoning_strip(testing & t) {
         t.assert_true("unchanged", off.strip({1, 100, 5, 101}) == llama_tokens({1, 100, 5, 101}));
     });
 
+    t.test("exhaustive short histories", [&](testing & t) {
+        const llama_token alphabet[] = {1, 10, 100, 101, LLAMA_TOKEN_NULL};
+        constexpr size_t choices = sizeof(alphabet) / sizeof(alphabet[0]);
+        for (llama_token end : {101, 100}) {
+            server_reasoning_strip config = rs;
+            config.end = end;
+            config.ws_after_end.insert(config.beg);
+            config.ws_after_end.insert(config.end);
+            size_t count = 1;
+            for (size_t length = 0; length <= 7; ++length, count *= choices) {
+                for (size_t index = 0; index < count; ++index) {
+                    llama_tokens tokens(length);
+                    size_t digits = index;
+                    for (auto & token : tokens) {
+                        token = alphabet[digits % choices];
+                        digits /= choices;
+                    }
+                    if (config.strip(tokens) != strip_token_by_token(config, tokens)) {
+                        t.assert_true("strip mismatch at end=" + std::to_string(end) +
+                                      " length=" + std::to_string(length) + " sequence=" + std::to_string(index), false);
+                        return;
+                    }
+                }
+            }
+        }
+        t.assert_true("195312 histories match the reference", true);
+    });
+
     t.test("match", [&](testing & t) {
         // slot: system + user + generated "<think>...</think>\n\nanswer"; client resends the answer without reasoning
         const server_tokens cache (llama_tokens{1, 2, 3, 100, 50, 51, 52, 53, 54, 55, 101, 10, 7, 8}, false);
         const server_tokens prompt(llama_tokens{1, 2, 3, 7, 8, 4, 5}, false);
 
-        const auto raw = server_prompt_match_tokens(nullptr, cache, prompt);
+        const auto raw = server_prompt_matcher(nullptr, prompt).match(cache);
         t.assert_equal("raw lcp", (size_t) 3, raw.lcp);
         t.assert_equal("raw n_a", (size_t) 14, raw.n_a);
 
-        const auto m = server_prompt_match_tokens(&rs, cache, prompt);
+        const auto m = server_prompt_matcher(&rs, prompt).match(cache);
         t.assert_equal("lcp", (size_t) 5, m.lcp);
         t.assert_equal("n_a", (size_t) 5, m.n_a);
         t.assert_equal("n_b", (size_t) 7, m.n_b);
+    });
+
+    t.test("mixed text and media candidates", [&](testing & t) {
+        const server_tokens prompt(llama_tokens{1, 100, 70, 101, 10, 2}, false);
+        const server_tokens first(llama_tokens{1, 2, 3}, false);
+        const server_tokens last(llama_tokens{1, 7}, false);
+        mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+        server_tokens media(llama_tokens{1}, true);
+        media.push_back(chunks[1]);
+
+        server_prompt_matcher matcher(&rs, prompt);
+        const auto a = matcher.match(first);
+        const auto b = matcher.match(media);
+        const auto c = matcher.match(last);
+        const auto d = server_prompt_matcher(&rs, media).match(prompt);
+        t.assert_true("first text match", a.lcp == 2 && a.n_a == 3 && a.n_b == 2);
+        t.assert_true("media candidate uses raw tokens", b.lcp == 1 && b.n_a == media.size() && b.n_b == prompt.size());
+        t.assert_true("next text match", c.lcp == 1 && c.n_a == 2 && c.n_b == 2);
+        t.assert_true("media prompt uses raw tokens", d.lcp == 1 && d.n_a == prompt.size() && d.n_b == media.size());
+    });
+
+    t.test("empty stripped request", [&](testing & t) {
+        const server_tokens prompt(llama_tokens{100, 70, 101, 10}, false);
+        const server_tokens candidate(llama_tokens{1, 2}, false);
+        server_prompt_matcher matcher(&rs, prompt);
+        for (int i = 0; i < 2; ++i) {
+            const auto match = matcher.match(candidate);
+            t.assert_true("no visible request tokens", match.lcp == 0 && match.n_a == 2 && match.n_b == 0);
+        }
     });
 }
 
@@ -124,6 +206,45 @@ static void test_slot_select(testing & t) {
 }
 
 static void test_trim_checkpoints(testing & t) {
+    t.test("remaining bytes after trim with reserve", [](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.states.push_back(make_state({1}, 4, {{5, 2}, {15, 2}}));
+        cache.states.push_back(make_state({2}, 4, {{10, 1}, {20, 2}}));
+        t.assert_equal("unlimited cache", size_t(15), server_prompt_cache_trim_checkpoints(cache, 2));
+
+        cache.limit_size = 14;
+        const auto remaining = server_prompt_cache_trim_checkpoints(cache, 2);
+        t.assert_equal("exact fit after dropping both old checkpoints", size_t(12), remaining);
+        t.assert_equal("matches recount", cache.size(), remaining);
+        t.assert_true("first prompt end retained", ckpt_tokens(cache.states.front()) == std::vector<int64_t>({15}));
+        t.assert_true("second prompt end retained", ckpt_tokens(cache.states.back()) == std::vector<int64_t>({20}));
+
+        cache.limit_size = 1;
+        t.assert_equal("shortfall returns actual remaining bytes", remaining, server_prompt_cache_trim_checkpoints(cache, 0));
+    });
+
+    t.test("equal prompt ends and zero-byte checkpoints", [](testing & t) {
+        const auto state = make_state({1}, 0, {{40, 7}, {10, 0}, {40, 3}, {20, 2}});
+        std::vector<bool> drop;
+        t.assert_equal("exact budget", size_t(3), server_prompt_checkpoints_pick_drop(state.prompt.checkpoints, 3, true, drop));
+        t.assert_true("first maximum and newest checkpoint kept", drop == std::vector<bool>({false, true, true, false}));
+        t.assert_equal("protected maximum survives shortfall", size_t(5),
+                server_prompt_checkpoints_pick_drop(state.prompt.checkpoints, 6, true, drop));
+        t.assert_true("only first maximum retained", drop == std::vector<bool>({false, true, true, true}));
+        t.assert_equal("unprotected maximum can go last", size_t(12),
+                server_prompt_checkpoints_pick_drop(state.prompt.checkpoints, 6, false, drop));
+        t.assert_true("all checkpoints selected", drop == std::vector<bool>({true, true, true, true}));
+        t.assert_equal("zero budget frees nothing", size_t(0), server_prompt_checkpoints_pick_drop(state.prompt.checkpoints, 0, false, drop));
+        t.assert_true("reused mask reset", drop == std::vector<bool>({false, false, false, false}));
+
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 9;
+        cache.states.push_back(make_state({1}, 0, {{40, 7}, {10, 0}, {40, 3}, {20, 2}}));
+        t.assert_equal("direct trim reaches the exact byte cap", size_t(9), server_prompt_cache_trim_checkpoints(cache, 0));
+        t.assert_true("direct trim drops the zero-byte entry and second maximum",
+                ckpt_tokens(cache.states.front()) == std::vector<int64_t>({40, 20}));
+    });
+
     t.test("single state keeps data and prompt-end checkpoint", [](testing & t) {
         server_prompt_cache cache(2, 0);
         cache.states.push_back(make_state({1, 2, 3}, 1*MiB, {{10, MiB}, {20, MiB}, {30, MiB}, {40, MiB}}));
@@ -273,6 +394,7 @@ static void spill_reject(testing & t, const char * name, const std::function<voi
     common_prompt_checkpoint out;
     t.assert_true("rejected", !sp.load(*e, toks_load, out));
     t.assert_equal("entry removed", (size_t) 0, sp.entries().size());
+    t.assert_equal("removed entry bytes", size_t(0), sp.size());
     t.assert_equal("file removed", (size_t) 0, n_files(dir));
     t.assert_true("out untouched", out.data_tgt.empty());
 }
@@ -339,6 +461,40 @@ static void test_ckpt_spill(testing & t) {
         t.assert_true("short prompt", e && e->n_tokens == 20);
     });
 
+    t.test("same length keeps predicate order and corrupt fallback", [&](testing & t) {
+        const auto dir = spill_test_dir("find-same-length");
+        server_ckpt_spill sp;
+        std::string err;
+        const auto tokens = seq_tokens(256);
+        auto first = make_spill_ckpt(192, KiB, 1);
+        const auto shorter = make_spill_ckpt(128, KiB, 2);
+        auto last = make_spill_ckpt(192, KiB, 3);
+        --last.pos_min;
+        t.assert_true("init", sp.init(dir.string(), 0, 42, err));
+        t.assert_true("write first", sp.put(tokens, first));
+        t.assert_true("write shorter", sp.put(tokens, shorter));
+        t.assert_true("write same length with different positions", sp.put(tokens, last));
+
+        std::vector<llama_pos> observed;
+        const auto * e = sp.find(tokens, 256, [&](const server_ckpt_spill::entry & x) {
+            observed.push_back(x.pos_min);
+            return x.pos_min != first.pos_min;
+        });
+        t.assert_true("predicate called in insertion order", observed == std::vector<llama_pos>({first.pos_min, shorter.pos_min, last.pos_min}));
+        t.assert_true("same length can match after rejection", e && e->n_tokens == 192 && e->pos_min == last.pos_min);
+
+        e = sp.find(tokens, 256, accept_all);
+        if (!t.assert_true("first equal-length match wins", e && e->pos_min == first.pos_min)) {
+            return;
+        }
+        patch_file(e->path, fs::file_size(e->path) - 100, 0x40);
+        common_prompt_checkpoint out;
+        t.assert_true("corrupt first choice removed", !sp.load(*e, tokens, out));
+        e = sp.find(tokens, 256, accept_all);
+        t.assert_true("next equal-length candidate still loads", e && e->pos_min == last.pos_min && sp.load(*e, tokens, out));
+        t.assert_true("fallback snapshot bytes", out.data_tgt == last.data_tgt);
+    });
+
     // ik_llama.cpp PR #2827 (duplicate tokens after a checkpoint restore): the server asks for an entry covering at most
     // the prefix the cached tokens share with the new prompt, and matches the entry's hash against the cached tokens.
     // A restore that reached past that prefix would keep cache tokens the new prompt does not have.
@@ -391,16 +547,108 @@ static void test_ckpt_spill(testing & t) {
         t.assert_equal("nothing evicted for a refused put", (size_t) 2, sp.entries().size());
     });
 
+    t.test("multi-entry eviction keeps LRU and insertion order", [](testing & t) {
+        const auto dir = spill_test_dir("cap-multi");
+        server_ckpt_spill sp;
+        std::string err;
+        const auto ckpt = make_spill_ckpt(16, 64, 1);
+        if (!t.assert_true("probe file", sp.init(dir.string(), 0, 42, err) && sp.put(seq_tokens(16), ckpt))) {
+            return;
+        }
+        const size_t bytes = fs::file_size(sp.entries().front().path);
+        t.assert_equal("initial size matches file", bytes, sp.size());
+        t.assert_true("reset cache with cap", sp.init(dir.string(), 4 * bytes, 42, err));
+        t.assert_equal("reset clears bytes", size_t(0), sp.size());
+        for (int id = 1; id <= 4; ++id) {
+            t.assert_true("write", sp.put(seq_tokens(16, id * 100), ckpt));
+        }
+        const auto second = seq_tokens(16, 200);
+        const auto * e = sp.find(second, 16, accept_all);
+        common_prompt_checkpoint out;
+        t.assert_true("touch second entry", e && sp.load(*e, second, out));
+        const auto incoming = seq_tokens(16, 500);
+        const auto bigger = make_spill_ckpt(16, ckpt.data_tgt.size() + bytes, 5);
+        t.assert_true("large write evicts two entries", sp.put(incoming, bigger));
+        size_t on_disk = 0;
+        std::vector<uint64_t> keys;
+        for (const auto & entry : sp.entries()) {
+            on_disk += fs::file_size(entry.path);
+            keys.push_back(entry.key);
+        }
+        const auto fourth = seq_tokens(16, 400);
+        t.assert_true("survivors keep insertion order", keys == std::vector<uint64_t>({
+            server_ckpt_spill::hash_tokens(second.data(), second.size()),
+            server_ckpt_spill::hash_tokens(fourth.data(), fourth.size()),
+            server_ckpt_spill::hash_tokens(incoming.data(), incoming.size()),
+        }));
+        t.assert_equal("three files", size_t(3), n_files(dir));
+        t.assert_equal("exact cap", 4 * bytes, sp.size());
+        t.assert_equal("matches on-disk bytes", on_disk, sp.size());
+        t.assert_true("duplicate updates recency", sp.put(incoming, bigger));
+        t.assert_equal("duplicate keeps byte total", on_disk, sp.size());
+        sp.clear();
+        t.assert_equal("clear resets bytes", size_t(0), sp.size());
+        t.assert_equal("clear removes files", size_t(0), n_files(dir));
+    });
+
+    t.test("write error does not add bytes", [](testing & t) {
+        const auto dir = spill_test_dir("write-failure");
+        const auto moved = spill_test_dir("write-failure-moved");
+        server_ckpt_spill sp;
+        std::string err;
+        const auto ckpt = make_spill_ckpt(16, 64, 1);
+        if (!t.assert_true("original file", sp.init(dir.string(), 0, 42, err) && sp.put(seq_tokens(16), ckpt))) {
+            return;
+        }
+        const size_t bytes = sp.size();
+        fs::rename(dir, moved);
+        const bool written = sp.put(seq_tokens(16, 200), ckpt);
+        fs::rename(moved, dir);
+        t.assert_true("failed write reported", !written);
+        t.assert_equal("existing bytes retained", bytes, sp.size());
+        t.assert_equal("existing file retained", size_t(1), n_files(dir));
+    });
+
     t.test("corrupt payload rejected",  [](testing & t) { spill_reject(t, "payload", [](const std::string & p) { patch_file(p, fs::file_size(p) - 100, 0x40); }, seq_tokens(100)); });
     t.test("corrupt token rejected",    [](testing & t) { spill_reject(t, "token",   [](const std::string & p) { patch_file(p, 72 + 4*10, 0x01); }, seq_tokens(100)); });
+    t.test("invalid payload length rejected", [](testing & t) { spill_reject(t, "length", [](const std::string & p) { patch_file(p, 47, 0x80); }, seq_tokens(100)); });
     t.test("other identity rejected",   [](testing & t) { spill_reject(t, "ident",   [](const std::string & p) { patch_file(p, 8, 0x01); }, seq_tokens(100)); });
     t.test("other version rejected",    [](testing & t) { spill_reject(t, "version", [](const std::string & p) { patch_file(p, 4, 0x02); }, seq_tokens(100)); });
     t.test("truncated file rejected",   [](testing & t) { spill_reject(t, "trunc",   [](const std::string & p) { fs::resize_file(p, fs::file_size(p) - 1); }, seq_tokens(100)); });
+    t.test("extra file byte rejected",  [](testing & t) { spill_reject(t, "append",  [](const std::string & p) { fs::resize_file(p, fs::file_size(p) + 1); }, seq_tokens(100)); });
     t.test("missing file rejected",     [](testing & t) { spill_reject(t, "missing", [](const std::string & p) { fs::remove(p); }, seq_tokens(100)); });
+    t.test("short caller prompt rejected", [](testing & t) { spill_reject(t, "short-prompt", [](const std::string &) {}, seq_tokens(49)); });
     t.test("different prompt rejected", [](testing & t) {
         llama_tokens other = seq_tokens(100);
         other[3] = 1;
         spill_reject(t, "prompt", [](const std::string &) {}, other);
+    });
+
+    t.test("multi-block prefix and failed load output", [](testing & t) {
+        const auto dir = spill_test_dir("read-multi-block");
+        server_ckpt_spill sp;
+        std::string err;
+        const auto tokens = seq_tokens(2051);
+        const auto ckpt = make_spill_ckpt(2050, KiB, 5);
+        if (!t.assert_true("write", sp.init(dir.string(), 0, 42, err) && sp.put(tokens, ckpt))) {
+            return;
+        }
+        common_prompt_checkpoint out;
+        t.assert_true("longer caller can restore partial last block", sp.load(sp.entries().front(), tokens, out));
+        t.assert_true("all payloads restored", out.data_tgt == ckpt.data_tgt && out.data_dft == ckpt.data_dft && out.data_spec == ckpt.data_spec);
+
+        auto mismatch = tokens;
+        mismatch[1024] = 1;
+        const auto sentinel = make_spill_ckpt(7, 128, 8);
+        out = sentinel;
+        if (!t.assert_true("valid load keeps indexed file", !sp.entries().empty())) {
+            return;
+        }
+        t.assert_true("mismatch past first block rejected", !sp.load(sp.entries().front(), mismatch, out));
+        t.assert_true("failure keeps caller checkpoint", out.n_tokens == sentinel.n_tokens && out.id_task == sentinel.id_task &&
+                out.data_tgt == sentinel.data_tgt && out.data_dft == sentinel.data_dft && out.data_spec == sentinel.data_spec);
+        t.assert_equal("rejected file unlinked", size_t(0), n_files(dir));
+        t.assert_equal("rejected file removed from byte total", size_t(0), sp.size());
     });
 
     t.test("stale files removed on init", [](testing & t) {
@@ -514,7 +762,467 @@ static void test_reuse_ckpt(testing & t) {
     });
 }
 
+static void test_cache_eviction(testing & t) {
+    t.test("byte cap after checkpoint trim", [](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 7;
+        cache.states.push_back(make_state({1}, 4, {{1, 1}, {2, 1}}));
+        cache.states.push_back(make_state({2}, 4, {}));
+        cache.states.push_back(make_state({3}, 2, {}));
+        cache.update();
+        t.assert_equal("two newest kept", size_t(2), cache.states.size());
+        t.assert_true("oldest remaining prompt", !cache.states.empty() && cache.states.front().prompt.tokens.get_tokens() == llama_tokens({2}));
+        t.assert_equal("remaining bytes", size_t(6), cache.size());
+    });
+
+    t.test("token cap uses full prompt lengths", [](testing & t) {
+        server_prompt_cache cache(0, 3);
+        cache.states.push_back(make_state({1, 1, 1, 1}, 0, {}));
+        cache.states.push_back(make_state({2, 2}, 0, {}));
+        cache.states.push_back(make_state({3}, 0, {}));
+        cache.update();
+        t.assert_equal("two newest kept", size_t(2), cache.states.size());
+        t.assert_true("oldest remaining prompt", !cache.states.empty() && cache.states.front().prompt.tokens.get_tokens() == llama_tokens({2, 2}));
+        t.assert_equal("exact token cap", size_t(3), cache.n_tokens());
+        cache.limit_tokens = 1;
+        cache.update();
+        t.assert_equal("newest kept on repeat", size_t(1), cache.states.size());
+        t.assert_true("newest prompt", !cache.states.empty() && cache.states.front().prompt.tokens.get_tokens() == llama_tokens({3}));
+    });
+
+    t.test("admission reserves both state buffers", [](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 16;
+        for (llama_token token = 1; token <= 4; ++token) {
+            cache.states.push_back(make_state({token}, 4, {}));
+        }
+        server_prompt prompt;
+        prompt.tokens.push_back(5);
+        auto * state = cache.alloc(prompt, 5, 3);
+        t.assert_true("new state added", state != nullptr);
+        t.assert_equal("two old states plus new", size_t(3), cache.states.size());
+        t.assert_true("oldest remaining prompt", !cache.states.empty() && cache.states.front().prompt.tokens.get_tokens() == llama_tokens({3}));
+        t.assert_equal("exact byte cap", size_t(16), cache.size());
+    });
+}
+
+static int bench_cache_pressure() {
+    common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+    enum workload { no_pressure, evict_bytes, evict_tokens, admit };
+    const char * names[] = {"no_pressure", "evict_bytes", "evict_tokens", "admit"};
+    constexpr size_t bytes = 64;
+    constexpr size_t runs = 11;
+    std::puts("workload,entries,samples,median_us");
+    for (size_t entries : {32, 512, 2048}) {
+        for (workload mode : {no_pressure, evict_bytes, evict_tokens, admit}) {
+            double timings[runs];
+            for (double & timing : timings) {
+                server_prompt_cache cache(0, mode == evict_tokens ? entries / 4 : 0);
+                if (mode != evict_tokens) {
+                    cache.limit_size = bytes * (mode == evict_bytes ? entries / 4 : entries);
+                }
+                for (size_t i = 0; i < entries; ++i) {
+                    cache.states.push_back(make_state({llama_token(i + 1)}, bytes, {}));
+                }
+                server_prompt prompt;
+                prompt.tokens.push_back(llama_token(entries + 1));
+                const auto start = std::chrono::steady_clock::now();
+                bool ok = true;
+                if (mode == admit) {
+                    ok = cache.alloc(prompt, bytes * entries * 3 / 4, 0) != nullptr;
+                } else {
+                    cache.update();
+                }
+                timing = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                const size_t evicted = mode == no_pressure ? 0 : entries * 3 / 4;
+                if (!ok || cache.states.size() != entries - evicted + (mode == admit) ||
+                        cache.states.front().prompt.tokens.get_tokens() != llama_tokens({llama_token(evicted + 1)})) {
+                    std::fprintf(stderr, "%s entries=%zu: unexpected eviction\n", names[mode], entries);
+                    return 1;
+                }
+            }
+            std::sort(timings, timings + runs);
+            std::printf("%s,%zu,%zu,%.3f\n", names[mode], entries, runs, timings[runs / 2]);
+        }
+    }
+    return 0;
+}
+
+template <typename F>
+static const server_ckpt_spill::entry * find_spilled_reference(const server_ckpt_spill & spill, const llama_tokens & tokens,
+        int64_t n_max, F && accept) {
+    const server_ckpt_spill::entry * best = nullptr;
+    for (const auto & e : spill.entries()) {
+        if (e.n_tokens > n_max || e.n_tokens > int64_t(tokens.size()) || (best && best->n_tokens >= e.n_tokens)) {
+            continue;
+        }
+        if (e.key == server_ckpt_spill::hash_tokens(tokens.data(), e.n_tokens) && accept(e)) {
+            best = &e;
+        }
+    }
+    return best;
+}
+
+static int bench_spill_lookup() {
+    common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+    enum workload { same_length, interleaved, distinct, filtered_hit };
+    const char * names[] = {"same_length", "interleaved", "distinct", "filtered_hit"};
+    constexpr size_t samples = 9;
+    constexpr size_t repeats = 16;
+    std::puts("workload,entries,tokens,variant,samples,median_us");
+    for (size_t n_tokens : {32, 1024, 8192}) {
+        const size_t entries = n_tokens == 8192 ? 64 : 8;
+        const size_t spacing = n_tokens < 64 ? 1 : 16;
+        const auto prompt = seq_tokens(n_tokens);
+        for (workload mode : {same_length, interleaved, distinct, filtered_hit}) {
+            server_ckpt_spill spill;
+            std::string err;
+            if (!spill.init(spill_test_dir(names[mode]).string(), 0, 42, err)) {
+                std::fprintf(stderr, "%s\n", err.c_str());
+                return 1;
+            }
+            for (size_t i = 0; i < entries; ++i) {
+                size_t n = n_tokens;
+                if (mode == distinct) {
+                    n -= spacing * i;
+                } else if (mode == interleaved) {
+                    n -= 4 * spacing * (i % 4);
+                }
+                auto tokens = prompt;
+                auto ckpt = make_spill_ckpt(n, 64, (uint8_t) i);
+                if (mode == filtered_hit) {
+                    ckpt.pos_min = llama_pos(i);
+                } else {
+                    tokens[0] = llama_token(10000 + i);
+                }
+                if (!spill.put(tokens, ckpt)) {
+                    return 1;
+                }
+            }
+            const auto accept = [&](const auto & e) {
+                return mode != filtered_hit || e.pos_min == llama_pos(entries - 1);
+            };
+            for (bool reuse : {false, true}) {
+                double timings[samples];
+                for (double & timing : timings) {
+                    const auto start = std::chrono::steady_clock::now();
+                    for (size_t i = 0; i < repeats; ++i) {
+                        const auto * entry = reuse ? spill.find(prompt, n_tokens, accept) :
+                            find_spilled_reference(spill, prompt, n_tokens, accept);
+                        if (mode == filtered_hit ? !entry || entry->pos_min != llama_pos(entries - 1) : entry != nullptr) {
+                            return 1;
+                        }
+                    }
+                    timing = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / repeats;
+                }
+                std::sort(timings, timings + samples);
+                std::printf("%s,%zu,%zu,%s,%zu,%.3f\n", names[mode], entries, n_tokens,
+                        reuse ? "reuse" : "reference", samples, timings[samples / 2]);
+            }
+        }
+    }
+    return 0;
+}
+
+static int bench_spill_writes() {
+    common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+    constexpr size_t samples = 9;
+    constexpr size_t reads = 4096;
+    const auto ckpt = make_spill_ckpt(4, 64, 1);
+    const auto dir = spill_test_dir("bench-spill-writes");
+    std::puts("workload,entries,samples,median_us");
+    for (size_t entries : {32, 512, 2048}) {
+        for (size_t victims : {size_t(0), size_t(1), entries / 4}) {
+            double timings[samples];
+            for (double & timing : timings) {
+                server_ckpt_spill spill;
+                std::string err;
+                if (!spill.init(dir.string(), 0, 42, err) || !spill.put(seq_tokens(4), ckpt)) {
+                    return 1;
+                }
+                const size_t file_bytes = spill.size();
+                const size_t cap = entries * file_bytes;
+                if (!spill.init(dir.string(), cap, 42, err)) {
+                    return 1;
+                }
+                for (size_t i = 0; i < entries; ++i) {
+                    if (!spill.put(seq_tokens(4, 1000 + i), ckpt)) {
+                        return 1;
+                    }
+                }
+                if (victims == 0) {
+                    size_t observed = 0;
+                    const auto start = std::chrono::steady_clock::now();
+                    for (size_t i = 0; i < reads; ++i) {
+                        observed += spill.size();
+                    }
+                    timing = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / reads;
+                    if (observed != cap * reads) {
+                        return 1;
+                    }
+                } else {
+                    const auto incoming = seq_tokens(4, 1000 + entries);
+                    const auto bigger = make_spill_ckpt(4, ckpt.data_tgt.size() + (victims - 1) * file_bytes, 2);
+                    const auto start = std::chrono::steady_clock::now();
+                    const bool written = spill.put(incoming, bigger);
+                    timing = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                    const auto oldest = seq_tokens(4, 1000 + victims);
+                    if (!written || spill.size() != cap || spill.entries().size() != entries - victims + 1 ||
+                            spill.entries().front().key != server_ckpt_spill::hash_tokens(oldest.data(), oldest.size())) {
+                        return 1;
+                    }
+                }
+            }
+            std::sort(timings, timings + samples);
+            std::printf("%s,%zu,%zu,%.6f\n", victims == 0 ? "bytes" : victims == 1 ? "evict_one" : "evict_quarter",
+                    entries, samples, timings[samples / 2]);
+        }
+    }
+    return 0;
+}
+
+static int bench_spill_reads() {
+    common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+    enum workload { valid, early_mismatch, late_mismatch, bad_checksum };
+    const char * names[] = {"valid", "early_mismatch", "late_mismatch", "bad_checksum"};
+    constexpr size_t samples = 11;
+    const auto dir = spill_test_dir("bench-spill-reads");
+    std::puts("workload,tokens,payload_bytes,samples,median_us");
+    for (size_t n_tokens : {1024, 8192}) {
+        const size_t payload = n_tokens == 1024 ? 64 * KiB : 4096 * KiB;
+        const auto prompt = seq_tokens(n_tokens);
+        const auto ckpt = make_spill_ckpt(n_tokens, payload, 5);
+        for (workload mode : {valid, early_mismatch, late_mismatch, bad_checksum}) {
+            auto incoming = prompt;
+            if (mode == early_mismatch) {
+                incoming.front() = 1;
+            } else if (mode == late_mismatch) {
+                incoming.back() = 1;
+            }
+            server_ckpt_spill spill;
+            std::string err;
+            if (!spill.init(dir.string(), 0, 42, err)) {
+                return 1;
+            }
+            double timings[samples];
+            for (double & timing : timings) {
+                if (!spill.put(prompt, ckpt)) {
+                    return 1;
+                }
+                const auto & entry = spill.entries().front();
+                if (mode == bad_checksum) {
+                    patch_file(entry.path, entry.size - 1, 1);
+                }
+                common_prompt_checkpoint out;
+                const auto start = std::chrono::steady_clock::now();
+                const bool loaded = spill.load(entry, incoming, out);
+                timing = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                if (mode == valid) {
+                    if (!loaded || out.data_tgt != ckpt.data_tgt || out.data_dft != ckpt.data_dft || out.data_spec != ckpt.data_spec) {
+                        return 1;
+                    }
+                } else if (loaded || !spill.entries().empty() || spill.size() != 0 || !out.data_tgt.empty()) {
+                    return 1;
+                }
+            }
+            std::sort(timings, timings + samples);
+            std::printf("%s,%zu,%zu,%zu,%.3f\n", names[mode], n_tokens, payload, samples, timings[samples / 2]);
+        }
+    }
+    return 0;
+}
+
+static int bench_checkpoint_pressure() {
+    common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+    enum workload { roomy, trim, trim_then_evict, admit };
+    const char * names[] = {"roomy", "trim", "trim_then_evict", "admit"};
+    constexpr size_t state_size = 64;
+    constexpr size_t checkpoint_size = 16;
+    constexpr size_t runs = 17;
+    std::puts("workload,entries,checkpoints,samples,median_us");
+    for (size_t entries : {32, 512}) {
+        const size_t checkpoints = entries == 32 ? 8 : 32;
+        std::vector<std::pair<int64_t, size_t>> marks;
+        for (size_t i = 1; i <= checkpoints; ++i) {
+            marks.emplace_back(i, checkpoint_size);
+        }
+        const size_t total_size = entries * (state_size + checkpoints * checkpoint_size);
+        const size_t pressure = entries * checkpoints * checkpoint_size / 2;
+        for (workload mode : {roomy, trim, trim_then_evict, admit}) {
+            double timings[runs];
+            for (double & timing : timings) {
+                server_prompt_cache cache(0, 0);
+                cache.limit_size = mode == trim ? total_size - pressure : total_size;
+                if (mode == trim_then_evict) {
+                    cache.limit_size = entries / 2 * (state_size + checkpoint_size);
+                }
+                for (size_t i = 0; i < entries; ++i) {
+                    std::rotate(marks.begin(), marks.begin() + 1, marks.end());
+                    cache.states.push_back(make_state({llama_token(i + 1)}, state_size, marks));
+                }
+                server_prompt incoming;
+                incoming.tokens.push_back(llama_token(entries + 1));
+                const auto start = std::chrono::steady_clock::now();
+                bool ok = true;
+                if (mode == admit) {
+                    ok = cache.alloc(incoming, pressure, 0) != nullptr;
+                } else {
+                    cache.update();
+                }
+                timing = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+                const size_t survivors = mode == trim_then_evict ? entries / 2 : entries;
+                if (!ok || cache.size() != cache.limit_size || cache.states.size() != survivors + (mode == admit) ||
+                        cache.states.front().prompt.tokens.get_tokens() != llama_tokens({llama_token(entries - survivors + 1)})) {
+                    std::fprintf(stderr, "%s entries=%zu: wrong cache size or survivors\n", names[mode], entries);
+                    return 1;
+                }
+                for (const auto & state : cache.states) {
+                    if (state.prompt.tokens.get_tokens().front() == llama_token(entries + 1)) {
+                        continue;
+                    }
+                    const auto & list = state.prompt.checkpoints;
+                    if (std::none_of(list.begin(), list.end(), [&](const auto & ckpt) { return ckpt->n_tokens == int64_t(checkpoints); })) {
+                        std::fprintf(stderr, "%s entries=%zu: missing prompt-end checkpoint\n", names[mode], entries);
+                        return 1;
+                    }
+                }
+            }
+            std::sort(timings, timings + runs);
+            std::printf("%s,%zu,%zu,%zu,%.3f\n", names[mode], entries, checkpoints, runs, timings[runs / 2]);
+        }
+    }
+    return 0;
+}
+
+template <bool reuse>
+static int bench_cache_lookup() {
+    server_reasoning_strip rs;
+    rs.beg = 100;
+    rs.end = 101;
+    rs.ws_after_end.insert(10);
+    const server_reasoning_strip * modes[] = {nullptr, &rs};
+    constexpr size_t samples = 17;
+    std::puts("workload,tokens,entries,samples,median_us");
+    for (size_t n_tokens : {512, 8192}) {
+        const size_t insert_at = n_tokens / 4;
+        const llama_tokens reasoning = {100, 200, 201, 202, 101, 10};
+        llama_tokens tokens(n_tokens, 1);
+        tokens.insert(tokens.begin() + insert_at, reasoning.begin(), reasoning.end());
+        const server_tokens prompt(tokens, false);
+        for (size_t entries : {1, 8, 64}) {
+            std::vector<server_tokens> cached;
+            for (size_t i = 0; i < entries; ++i) {
+                llama_tokens history(n_tokens, 1);
+                history.back() = llama_token(300 + i);
+                cached.emplace_back(history, false);
+            }
+            for (const server_reasoning_strip * strip : modes) {
+                const size_t repeats = strip ? 1 : 64;
+                double timings[samples];
+                for (double & timing : timings) {
+                    size_t total = 0;
+                    const auto start = std::chrono::steady_clock::now();
+                    for (size_t i = 0; i < repeats; ++i) {
+                        if constexpr (reuse) {
+                            server_prompt_matcher matcher(strip, prompt);
+                            for (const auto & history : cached) {
+                                total += matcher.match(history).lcp;
+                            }
+                        } else {
+                            for (const auto & history : cached) {
+                                total += server_prompt_matcher(strip, prompt).match(history).lcp;
+                            }
+                        }
+                    }
+                    timing = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / repeats;
+                    if (total != repeats * entries * (strip ? n_tokens - 1 : insert_at)) {
+                        std::fprintf(stderr, "lookup tokens=%zu entries=%zu: unexpected prefix\n", n_tokens, entries);
+                        return 1;
+                    }
+                }
+                std::sort(timings, timings + samples);
+                std::printf("%s,%zu,%zu,%zu,%.3f\n", strip ? "reasoning" : "raw", n_tokens, entries, samples, timings[samples / 2]);
+            }
+        }
+    }
+    return 0;
+}
+
+static int bench_reasoning_strip() {
+    server_reasoning_strip rs;
+    rs.beg = 100;
+    rs.end = 101;
+    rs.ws_after_end.insert(10);
+    constexpr size_t count = 16384;
+    constexpr size_t repeats = 64;
+    constexpr size_t samples = 17;
+    std::puts("history,tokens,variant,samples,median_us");
+    enum history { clean, sparse, dense, mixed, truncated };
+    const char * names[] = {"clean", "sparse", "dense", "mixed", "truncated"};
+    for (history mode : {clean, sparse, dense, mixed, truncated}) {
+        llama_tokens tokens(count, 1);
+        const char * name = names[mode];
+        if (mode == truncated) {
+            tokens[count / 2] = rs.beg;
+        } else if (mode != clean) {
+            for (size_t i = 1; i + 4 < count;) {
+                tokens[i] = rs.beg;
+                tokens[i + 3] = rs.end;
+                tokens[i + 4] = 10;
+                i += mode == dense || (mode == mixed && i < 64) ? 8 : 512;
+            }
+        }
+        const auto expected = strip_token_by_token(rs, tokens);
+        if (rs.strip(tokens) != expected) {
+            std::fprintf(stderr, "%s: output differs from reference\n", name);
+            return 1;
+        }
+        for (bool optimized : {false, true}) {
+            double timings[samples];
+            for (double & timing : timings) {
+                size_t kept = 0;
+                const auto start = std::chrono::steady_clock::now();
+                for (size_t i = 0; i < repeats; ++i) {
+                    const auto stripped = optimized ? rs.strip(tokens) : strip_token_by_token(rs, tokens);
+                    kept += stripped.size();
+                }
+                timing = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / repeats;
+                if (kept != repeats * expected.size()) {
+                    return 1;
+                }
+            }
+            std::sort(timings, timings + samples);
+            std::printf("%s,%zu,%s,%zu,%.3f\n", name, count, optimized ? "optimized" : "reference", samples, timings[samples / 2]);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-cache-pressure") == 0) {
+        return bench_cache_pressure();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-checkpoint-pressure") == 0) {
+        return bench_checkpoint_pressure();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-spill-lookup") == 0) {
+        return bench_spill_lookup();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-spill-writes") == 0) {
+        return bench_spill_writes();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-spill-reads") == 0) {
+        return bench_spill_reads();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-cache-lookup") == 0) {
+        return bench_cache_lookup<true>();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-cache-lookup-unprepared") == 0) {
+        return bench_cache_lookup<false>();
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--bench-reasoning-strip") == 0) {
+        return bench_reasoning_strip();
+    }
     testing t;
 
     const char * verbose = getenv("LLAMA_TEST_VERBOSE");
@@ -530,6 +1238,7 @@ int main(int argc, char ** argv) {
     t.test("slot_select",      test_slot_select);
     t.test("reuse_ckpt",       test_reuse_ckpt);
     t.test("trim_checkpoints", test_trim_checkpoints);
+    t.test("cache_eviction",    test_cache_eviction);
     t.test("ckpt_spill",       test_ckpt_spill);
 
     return t.summary();

@@ -39,6 +39,8 @@ public:
     size_t n_groups() const;
 
 private:
+    friend struct tts_norm_matcher;
+
     std::unique_ptr<tts_norm_pattern_node> root;
     size_t n_caps = 0;
     bool icase = false;

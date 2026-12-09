@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace server_schema {
@@ -25,11 +26,11 @@ struct field_eval_context {
 using field_handler = std::function<void(field_eval_context &, const json &)>;
 
 struct field {
-    std::vector<const char *> name;
+    const char * name;
+    std::vector<const char *> aliases;
     const char * desc = "";
     field_handler custom_handler;
-    field() = default;
-    field(const char * n) : name({n}) {}
+    field(const char * n) : name(n) {}
     virtual ~field() = default;
     field * set_desc(const char * s) {
         desc = s;
@@ -37,10 +38,10 @@ struct field {
     }
     // if 'name' is present, use it, otherwise look for aliases following the order they were added
     field * add_alias(const char * n) {
-        name.push_back(n);
+        aliases.push_back(n);
         return this;
     }
-    field * set_handler(field_handler h) { this->custom_handler = h; return this; }
+    field * set_handler(field_handler h) { this->custom_handler = std::move(h); return this; }
     virtual void eval(field_eval_context & ctx, const json & data) = 0;
 };
 

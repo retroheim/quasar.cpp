@@ -36,10 +36,17 @@ Checked clean: socket proxies, LiteLLM logs, kernel (no amdgpu/NVRM faults since
    stop. For quasar: add turbo types, `--kv-auto-asym`, `LLAMA_ATTN_ROT_*` and draft KV types to its
    compatibility id; write from host copies off the main thread (temp + rename + checksum, as the spill code
    does); raise `TimeoutStopSec` so the shutdown save completes. Fold `--cache-spill-dir` into it.
+   **Ported** on `feat/cache-disk` (on the sync branch): the compatibility id covers the turbo/rotation options
+   and env, the draft KV and the speculative types; the PR already writes temp + rename; flushed on sleep and
+   shutdown. Not done: the write still runs on the main thread (a pop_oldest of a 27B prompt with 32
+   checkpoints writes several GiB), and the spill directory is separate. Deploy is the owner's call.
 4. **Checkpoint economy** (150 MiB each, 32 per slot): pin three anchors (end of system+tools, start of the
    last real user turn, prompt end) and evict the rest by largest remaining gap instead of oldest-first (ideas
    from ik #2020/#2491, ggml #25592); try `-ctxcp 16`; port #30683 (no re-copy of existing checkpoints);
-   f16 recurrent state (#31810) only after a GDN KLD gate.
+   f16 recurrent state (#31810) only after a GDN KLD gate. #30683 is approved upstream but not merged: it keeps
+   an existing checkpoint at the same position instead of copying it again (25-45% of prompt time on a shared
+   prefix with a new user message), and fixes `--cache-reuse` restoring a checkpoint over shifted tokens (quasar
+   has the same bug; helios does not set `--cache-reuse`). Take it with the sync that brings it.
 5. **Unified pool on Vulkan**: FA row lists (#29510) are refused by ggml-vulkan, so every ubatch builds a dense
    mask over the whole pool and attention walks the other slot's cells; #28495 measured prefill -42..54% with
    a resident second session. A/B first (other slot empty vs 150K), then row-list support in Vulkan FA and a
@@ -54,7 +61,9 @@ Checked clean: socket proxies, LiteLLM logs, kernel (no amdgpu/NVRM faults since
    so each turn diverges at the previous answer (small re-process). Compare `interleaved` reasoning against
    `preserve_thinking=false`; see #30357 (reasoning whitespace round trip).
 9. **Upstream sync notes**: #28992 supersedes CACHE_SHORT_MATCH; #32828 + #30997 overlap UNIFIED_RESTORE
-   (keep the make_room callback only if its test fails without it); #31669/#32721 GDN replay vs PrismML replay
+   (keep the make_room callback only if its test fails without it; **kept**: upstream #30997 retries after a
+   failed restore and saves the idle slots in between, which under the RAM limit can evict the very entry it
+   retries; make_room takes the entry out of the list first and skips the failed attempt); #31669/#32721 GDN replay vs PrismML replay
    (compare Vulkan prefill first). Watch #32358 (cross-slot shared prefix), #27210 (adaptive MTP depth).
 10. **opencode** (no server change): no subagent concurrency cap in 2.3 (PRs #55983/#63227 pending) - queueing
     now works, or set `permission.task = "ask"`; `agent.title.disable` saves one request per new session;

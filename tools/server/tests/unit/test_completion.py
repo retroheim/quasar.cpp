@@ -1,4 +1,5 @@
 import http.client
+import json
 import pytest
 import requests
 import time
@@ -74,6 +75,35 @@ def test_completion_stream(prompt: str, n_predict: int, re_content: str, n_promp
             assert len(data["tokens"]) > 0
             assert all(type(tok) == int for tok in data["tokens"])
             content += data["content"]
+
+
+@pytest.mark.parametrize("output,stops,expected,matched", [
+    ("alpha [checkpoint-end] omega", ["[checkpoint-end]", "omega"], "alpha ", "[checkpoint-end]"),
+    ("alpha checkstoppedX omega", ["checkstoppedY"], "alpha checkstoppedX omega", ""),
+    ("alpha checkstopped", ["checkstoppedY"], "alpha checkstopped", ""),
+    ("alpha \u20ac! omega", ["\u20ac!"], "alpha ", "\u20ac!"),
+])
+def test_completion_stream_stop_boundaries(output, stops, expected, matched):
+    server.start()
+    payload = {
+        "prompt": "Once upon a time",
+        "grammar": "root ::= " + json.dumps(output, ensure_ascii=False),
+        "temperature": 0.0,
+        "n_predict": 64,
+        "cache_prompt": False,
+        "stop": stops,
+    }
+    final = server.make_request("POST", "/completion", data={**payload, "stream": False})
+    assert final.status_code == 200
+    assert final.body["content"] == expected
+    assert final.body["stopping_word"] == matched
+
+    stream = list(server.make_stream_request("POST", "/completion", data={**payload, "stream": True}))
+    assert "".join(chunk["content"] for chunk in stream if not chunk["stop"]) == expected
+    done = [chunk for chunk in stream if chunk["stop"]]
+    assert len(done) == 1
+    assert done[0]["stopping_word"] == matched
+    assert done[0]["stop_type"] == ("word" if matched else "eos")
 
 
 def test_completion_stream_vs_non_stream():

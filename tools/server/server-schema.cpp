@@ -2,6 +2,9 @@
 
 #include "json-schema-to-grammar.h"
 
+#include <array>
+#include <charconv>
+#include <string_view>
 #include <unordered_set>
 
 namespace server_schema {
@@ -244,27 +247,38 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_json("dry_sequence_breakers"))
         ->set_desc("Specify an array of sequence breakers for DRY sampling. Only a JSON array of strings is accepted")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
-            ctx.params.sampling.dry_sequence_breakers = json_value(data, "dry_sequence_breakers", std::vector<std::string>());
-            if (ctx.params.sampling.dry_sequence_breakers.empty()) {
+            auto breakers = json_value(data, "dry_sequence_breakers", std::vector<std::string>());
+            if (breakers.empty()) {
                 throw std::runtime_error("Error: dry_sequence_breakers must be a non-empty array of strings");
             }
 
             // each distinct breaker costs a full vocabulary scan at sampler init, so dedupe before counting
-            std::unordered_set<std::string> seen;
-            std::vector<std::string> unique_breakers;
-
-            for (const auto & breaker : ctx.params.sampling.dry_sequence_breakers) {
-                if (seen.insert(breaker).second) {
-                    unique_breakers.push_back(breaker);
+            std::array<size_t, LLAMA_DRY_MAX_SEQ_BREAKERS> indices;
+            size_t count = 0;
+            {
+                std::unordered_set<std::string_view> seen;
+                seen.reserve(std::min(breakers.size(), indices.size()));
+                for (size_t i = 0; i < breakers.size(); ++i) {
+                    if (!seen.insert(breakers[i]).second) {
+                        continue;
+                    }
+                    if (count == indices.size()) {
+                        throw std::runtime_error(string_format(
+                            "Error: dry_sequence_breakers must contain at most %d distinct entries", LLAMA_DRY_MAX_SEQ_BREAKERS));
+                    }
+                    indices[count++] = i;
                 }
             }
-
-            if (unique_breakers.size() > LLAMA_DRY_MAX_SEQ_BREAKERS) {
-                throw std::runtime_error(string_format(
-                    "Error: dry_sequence_breakers must contain at most %d distinct entries", LLAMA_DRY_MAX_SEQ_BREAKERS));
+            if (count == breakers.size()) {
+                ctx.params.sampling.dry_sequence_breakers = std::move(breakers);
+            } else {
+                std::vector<std::string> unique;
+                unique.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    unique.push_back(std::move(breakers[indices[i]]));
+                }
+                ctx.params.sampling.dry_sequence_breakers = std::move(unique);
             }
-
-            ctx.params.sampling.dry_sequence_breakers = std::move(unique_breakers);
         }));
 
     // handle both "json_schema" and "grammar"
@@ -402,38 +416,53 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Modify the likelihood of specific tokens. Accepts an array of [token, bias] pairs or an object mapping token to bias. Use false as bias to ban a token")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
             GGML_ASSERT(ctx.vocab != nullptr);
-            ctx.params.sampling.logit_bias.clear();
+            auto & biases = ctx.params.sampling.logit_bias;
+            biases.clear();
             const auto & logit_bias = data.at("logit_bias");
             const int n_vocab = llama_vocab_n_tokens(ctx.vocab);
+            if (logit_bias.is_array() || logit_bias.is_object()) {
+                biases.reserve(std::min(logit_bias.size(), size_t(n_vocab)));
+            }
             auto parse_bias = [](const json & v, float & bias) -> bool {
                 if (v.is_number())                        { bias = v.get<float>(); return true; }
                 if (v.is_boolean() && !v.get<bool>())     { bias = -INFINITY;      return true; }
                 return false;
             };
             if (logit_bias.is_array()) {
-                for (const auto & el : logit_bias) {
+                const size_t count = logit_bias.size();
+                for (size_t i = 0; i < count; ++i) {
+                    const auto & el = logit_bias.at(i);
                     if (!el.is_array() || el.size() != 2) continue;
                     float bias;
-                    if (!parse_bias(el[1], bias)) continue;
-                    if (el[0].is_number_integer()) {
-                        llama_token tok = el[0].get<llama_token>();
-                        if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({tok, bias});
-                    } else if (el[0].is_string()) {
-                        for (auto tok : common_tokenize(ctx.vocab, el[0].get<std::string>(), false))
-                            ctx.params.sampling.logit_bias.push_back({tok, bias});
+                    if (!parse_bias(el.at(1), bias)) continue;
+                    const auto & token = el.at(0);
+                    if (token.is_number_integer()) {
+                        const llama_token tok = token.get<llama_token>();
+                        if (tok >= 0 && tok < n_vocab) biases.push_back({tok, bias});
+                    } else if (token.is_string()) {
+                        for (auto tok : common_tokenize(ctx.vocab, token.get<std::string>(), false))
+                            biases.push_back({tok, bias});
                     }
                 }
             } else if (logit_bias.is_object()) {
                 for (const auto & el : logit_bias.items()) {
                     float bias;
                     if (!parse_bias(el.value(), bias)) continue;
-                    char * end;
-                    llama_token tok = strtol(el.key().c_str(), &end, 10);
-                    if (*end == 0) {
-                        if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({tok, bias});
+                    const auto & key = el.key();
+                    const char * end = key.data() + key.size();
+                    llama_token tok;
+                    const auto parsed = std::from_chars(key.data(), end, tok);
+                    bool is_token_id = parsed.ec == std::errc{} && parsed.ptr == end;
+                    if (!is_token_id) {
+                        char * legacy_end;
+                        tok = strtol(key.c_str(), &legacy_end, 10);
+                        is_token_id = *legacy_end == '\0';
+                    }
+                    if (is_token_id) {
+                        if (tok >= 0 && tok < n_vocab) biases.push_back({tok, bias});
                     } else {
-                        for (auto t : common_tokenize(ctx.vocab, el.key(), false))
-                            ctx.params.sampling.logit_bias.push_back({t, bias});
+                        for (auto t : common_tokenize(ctx.vocab, key, false))
+                            biases.push_back({t, bias});
                     }
                 }
             }
@@ -604,7 +633,8 @@ void eval_tts_schema(const common_params & params_base, server_task & task, cons
 // eval() implementations
 //
 
-static void handle_with_catch(const char * name, std::function<void()> func) {
+template <typename Func>
+static void handle_with_catch(const char * name, const Func & func) {
     try {
         func();
     } catch (const std::exception & e) {
@@ -612,79 +642,83 @@ static void handle_with_catch(const char * name, std::function<void()> func) {
     }
 }
 
-// treat a null value as absent so clients can send null to request the server default
-static bool has_value(const json & data, const char * n) {
-    return data.contains(n) && !data.at(n).is_null();
+// Treat null as absent so clients can request the default.
+static std::pair<const char *, const json *> find_field(const field & f, const json & data, bool object_only = false) {
+    const auto match = [&](const char * name) -> const json * {
+        if (!data.contains(name)) {
+            return nullptr;
+        }
+        const auto & value = data.at(name);
+        return (object_only ? value.is_object() : !value.is_null()) ? &value : nullptr;
+    };
+
+    if (const auto * value = match(f.name)) {
+        return {f.name, value};
+    }
+    for (const char * alias : f.aliases) {
+        if (const auto * value = match(alias)) {
+            return {alias, value};
+        }
+    }
+    return {};
 }
 
 template <typename T>
 void field_num<T>::eval(field_eval_context & ctx, const json & data) {
-    for (const auto & n : name) {
-        if (has_value(data, n)) {
-            handle_with_catch(n, [&]() {
-                if (custom_handler) {
-                custom_handler(ctx, data);
-                } else if (!is_hard_limit) {
-                    val = std::max(min, std::min(max, data.at(n).template get<T>()));
-                } else {
-                    T tmp = data.at(n).template get<T>();
-                    if (tmp < min || tmp > max) {
-                        throw std::invalid_argument(std::string("Value must be between ") + std::to_string(min) + " <= value <= " + std::to_string(max) + ", but got " + std::to_string(tmp));
-                    }
-                    val = tmp;
-                }
-            });
-            return;
-        }
+    const auto [key, value] = find_field(*this, data);
+    if (!value) {
+        return;
     }
+    handle_with_catch(key, [&]() {
+        if (custom_handler) {
+            custom_handler(ctx, data);
+        } else {
+            const T tmp = value->template get<T>();
+            if (!is_hard_limit) {
+                val = std::max(min, std::min(max, tmp));
+            } else {
+                if (tmp < min || tmp > max) {
+                    throw std::invalid_argument(std::string("Value must be between ") + std::to_string(min) + " <= value <= " + std::to_string(max) + ", but got " + std::to_string(tmp));
+                }
+                val = tmp;
+            }
+        }
+    });
 }
 
 void field_str::eval(field_eval_context & ctx, const json & data) {
     GGML_ASSERT(custom_handler);
-    for (const auto & n : name) {
-        if (has_value(data, n)) {
-            handle_with_catch(n, [&]() {
-                custom_handler(ctx, data);
-            });
-            return;
-        }
+    const auto [key, value] = find_field(*this, data);
+    if (value) {
+        handle_with_catch(key, [&]() { custom_handler(ctx, data); });
     }
 }
 
 void field_bool::eval(field_eval_context & ctx, const json & data) {
-    for (const auto & n : name) {
-        if (has_value(data, n)) {
-            handle_with_catch(n, [&]() {
-                if (custom_handler) {
-                    custom_handler(ctx, data);
-                } else {
-                    val = data.at(n).get<bool>();
-                }
-            });
-            return;
-        }
+    const auto [key, value] = find_field(*this, data);
+    if (value) {
+        handle_with_catch(key, [&]() {
+            if (custom_handler) {
+                custom_handler(ctx, data);
+            } else {
+                val = value->get<bool>();
+            }
+        });
     }
 }
 
 void field_json::eval(field_eval_context & ctx, const json & data) {
     GGML_ASSERT(custom_handler);
-    for (const auto & n : name) {
-        if (has_value(data, n)) {
-            handle_with_catch(n, [&]() {
-                custom_handler(ctx, data);
-            });
-            return;
-        }
+    const auto [key, value] = find_field(*this, data);
+    if (value) {
+        handle_with_catch(key, [&]() { custom_handler(ctx, data); });
     }
 }
 
 void field_nested::eval(field_eval_context & ctx, const json & data) {
-    for (const auto & n : name) {
-        if (data.contains(n) && data.at(n).is_object()) {
-            for (auto & f : subfields) {
-                f->eval(ctx, data.at(n));
-            }
-            return;
+    if (const auto * value = find_field(*this, data, true).second) {
+        for (auto & f : subfields) {
+            f->eval(ctx, *value);
         }
     }
 }
