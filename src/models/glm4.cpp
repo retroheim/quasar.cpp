@@ -317,9 +317,9 @@ llama_model_glm4::graph_mtp::graph_mtp(const llama_model & model, const llm_grap
         cb(cur, "mtp_ffn_norm", il);
 
         cur = build_ffn(cur,
-                layer.ffn_up, nullptr, nullptr,
-                nullptr, nullptr, nullptr,
-                layer.ffn_down, nullptr, nullptr,
+                layer.ffn_up, nullptr,
+                nullptr, nullptr,
+                layer.ffn_down, nullptr,
                 nullptr, LLM_FFN_SWIGLU, LLM_FFN_SEQ, il);
         cb(cur, "mtp_ffn_out", il);
 
