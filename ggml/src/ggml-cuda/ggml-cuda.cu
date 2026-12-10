@@ -2567,6 +2567,9 @@ static const ggml_backend_buffer_i ggml_backend_cuda_kv_stream_buffer_interface 
     /* .cpy_tensor      = */ nullptr,
     /* .clear           = */ ggml_backend_cuda_kv_stream_buffer_clear,
     /* .reset           = */ nullptr,
+    /* .set_tensor_n    = */ nullptr,
+    /* .get_tensor_n    = */ nullptr,
+    /* .cpy_tensor_n    = */ nullptr,
 };
 
 static ggml_backend_buffer_t ggml_backend_cuda_kv_stream_buffer_alloc(

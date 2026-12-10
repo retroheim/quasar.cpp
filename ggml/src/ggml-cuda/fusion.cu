@@ -4578,7 +4578,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     if (it != ggml_cuda_tail_verify_pending().end()) {
                         ggml_cuda_op_tail_verify_cmp(*cuda_ctx, match.dst, it->second.scratch, it->second.tag);
                         static int nl = 0;
-                        if ((++nl & (nl - 1)) == 0) fprintf(stderr, "TAILVERIFY compare launches captured/issued: %d\n", nl);
+                        const int n = ++nl;
+                        if ((n & (n - 1)) == 0) fprintf(stderr, "TAILVERIFY compare launches captured/issued: %d\n", n);
                     }
                 }
                 return match.node_count - 1;
