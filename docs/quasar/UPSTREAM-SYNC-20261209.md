@@ -91,12 +91,19 @@ All builds went through `compile-slot` (-j2) on helios.
     TQ3_1S MMQ instances.
 
   A full `ggml-cuda` link was not done (hours at -j2).
-- **HIP**: not compiled this time.
+- **HIP gfx1201**: all `ggml-hip` objects (233) compile.
+- **ASan + UBSan** (RelWithDebInfo, `GGML_OPENMP=OFF`, `detect_leaks=0`): 105/106. The one failure is
+  `test-llama-mmap`: an ODR report because the test compiles `llama-mmap.cpp` into a binary that also links the shared
+  libllama (upstream's test setup). UBSan findings:
+  - misaligned `uint32_t` loads in the x86 `q1_0`, `pq1_0` and `iq1_s` vec_dots, and a signed shift in `iq3_s`: lines
+    identical to upstream, left as they are;
+  - the same misaligned load in quasar's `tiled.cpp`, now a `memcpy`;
+  - `test-gguf` writes an invalid `gguf_type` on purpose.
 
 **Carried over from earlier sessions:**
 - The `llama-kv-mean-center` rotation-detection bug (thread #40) is fixed by PrismML 09bd58268, now merged.
 - FortressOS `feat/quasar-cache-disk` is FortressOS's to land.
-- The ASan/UBSan run from the 11-25 audit is still not done.
+- The ASan/UBSan run from the 11-25 audit is done (above).
 
 ## Open after this sync
 
