@@ -1288,6 +1288,10 @@ struct llm_graph_context {
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
 
+    // quasar: tag the K that cpy_k() writes as "k_cache_in-<il>" (tools/kv-mean-center) on a copy of it, so the model's
+    // own name for that tensor (e.g. "Kcur-<il>") is kept; built only with an eval callback (see the .cpp)
+    void cb_k_cache_in(ggml_tensor * k, int il) const;
+
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
         return inp_out_ids != nullptr && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);

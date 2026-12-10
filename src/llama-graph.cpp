@@ -1906,6 +1906,18 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     }
 }
 
+void llm_graph_context::cb_k_cache_in(ggml_tensor * k, int il) const {
+    // naming k itself renamed the model's tensor (an eval callback asking for "Kcur-<il>" then saw the pre-RoPE K),
+    // and an extra consumer of k can break a RoPE -> SET_ROWS fusion, so the view exists only when someone reads it
+    if (cparams.cb_eval == nullptr) {
+        return;
+    }
+    // a copy, not a view: the allocator cannot place a view whose source may be written in place into the cache
+    ggml_tensor * k_in = ggml_cont(ctx0, k);
+    cb(k_in, "k_cache_in", il);
+    ggml_build_forward_expand(gf, k_in);
+}
+
 
 
 ggml_tensor * llm_graph_context::build_cvec(
@@ -3853,7 +3865,7 @@ ggml_tensor * llm_graph_context::build_attn(
             // hook point for KV cache calibration tooling (e.g. tools/kv-mean-center): this is
             // exactly the K tensor that cpy_k() writes into the cache, after any RoPE/rotation
             // the architecture applies upstream
-            cb(k_cur, "k_cache_in", il);
+            cb_k_cache_in(k_cur, il);
 
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
