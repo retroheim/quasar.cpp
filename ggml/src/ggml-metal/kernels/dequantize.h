@@ -45,8 +45,74 @@ void dequantize_bf16_t4(device const bfloat4 * src, short il, thread type4 & reg
 }
 #endif
 
+#define QK_F8_E4M3 32
+typedef struct {
+    uint8_t qs[QK_F8_E4M3];
+} block_f8_e4m3;
+
+template <typename type4x4>
+void dequantize_f8_e4m3(device const block_f8_e4m3 * xb, short il, thread type4x4 & reg) {
+    device const uint8_t * q = xb->qs + 16*il;
+
+    half4x4 reg_h;
+
+    for (int i = 0; i < 4; ++i) {
+        reg_h[i] = half4(
+            f8_e4m3_to_fp16(q[4*i + 0]),
+            f8_e4m3_to_fp16(q[4*i + 1]),
+            f8_e4m3_to_fp16(q[4*i + 2]),
+            f8_e4m3_to_fp16(q[4*i + 3]));
+    }
+
+    reg = (type4x4) reg_h;
+}
+
+template <typename type4>
+void dequantize_f8_e4m3_t4(device const block_f8_e4m3 * xb, short il, thread type4 & reg) {
+    device const uint8_t * q = xb->qs + 4*il;
+
+    reg = (type4) half4(
+        f8_e4m3_to_fp16(q[0]),
+        f8_e4m3_to_fp16(q[1]),
+        f8_e4m3_to_fp16(q[2]),
+        f8_e4m3_to_fp16(q[3]));
+}
+
 template <typename type4x4>
 void dequantize_q1_0(device const block_q1_0 * xb, short il, thread type4x4 & reg) {
+    device const uint8_t * qs = xb->qs;
+    const float d = xb->d;
+    const float neg_d = -d;
+
+    const int byte_offset = il * 2;  // il*16 bits = il*2 bytes
+    const uint8_t b0 = qs[byte_offset];
+    const uint8_t b1 = qs[byte_offset + 1];
+
+    float4x4 reg_f;
+
+    reg_f[0][0] = select(neg_d, d, bool(b0 & 0x01));
+    reg_f[0][1] = select(neg_d, d, bool(b0 & 0x02));
+    reg_f[0][2] = select(neg_d, d, bool(b0 & 0x04));
+    reg_f[0][3] = select(neg_d, d, bool(b0 & 0x08));
+    reg_f[1][0] = select(neg_d, d, bool(b0 & 0x10));
+    reg_f[1][1] = select(neg_d, d, bool(b0 & 0x20));
+    reg_f[1][2] = select(neg_d, d, bool(b0 & 0x40));
+    reg_f[1][3] = select(neg_d, d, bool(b0 & 0x80));
+
+    reg_f[2][0] = select(neg_d, d, bool(b1 & 0x01));
+    reg_f[2][1] = select(neg_d, d, bool(b1 & 0x02));
+    reg_f[2][2] = select(neg_d, d, bool(b1 & 0x04));
+    reg_f[2][3] = select(neg_d, d, bool(b1 & 0x08));
+    reg_f[3][0] = select(neg_d, d, bool(b1 & 0x10));
+    reg_f[3][1] = select(neg_d, d, bool(b1 & 0x20));
+    reg_f[3][2] = select(neg_d, d, bool(b1 & 0x40));
+    reg_f[3][3] = select(neg_d, d, bool(b1 & 0x80));
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_pq1_0(device const block_pq1_0 * xb, short il, thread type4x4 & reg) {
     device const uint8_t * qs = xb->qs;
     const float d = xb->d;
     const float neg_d = -d;
