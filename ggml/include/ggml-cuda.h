@@ -45,6 +45,11 @@ GGML_BACKEND_API bool ggml_backend_cuda_phase_arena_set_compute(
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_phase_arena_buffer_type(
     ggml_backend_cuda_phase_arena_t arena);
 
+// device buffer whose buffers keep vram_frac of each of n_parts equal parts in VRAM and the remainder in
+// pinned host memory mapped into the same device address range (CUDA VMM). nullptr without VMM.
+// Buffers of types with the same device and group share VRAM staging buffers: do not use them from two streams at the same time.
+GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_tier_buffer_type(int device, double vram_frac, int n_parts, const char * group, const char * tag);
+
 // conduct allreduce operation between devices
 GGML_BACKEND_API bool ggml_backend_cuda_allreduce_tensor(ggml_backend_t * backends, struct ggml_tensor ** tensors, size_t n_backends);
 

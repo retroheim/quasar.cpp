@@ -96,6 +96,9 @@ typedef sycl::half2 ggml_half2;
 #define QI1_0 (QK1_0 / 32)
 #define QR1_0 1
 
+#define QI_PQ1_0 (QK_PQ1_0 / 32)
+#define QR_PQ1_0 1
+
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
 
@@ -191,6 +194,15 @@ typedef struct {
     uint8_t qs[QK1_0 / 8]; // bits / quants
 } block_q1_0;
 static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
+
+// PQ1_0: Prism-private Q1_0 at group size 64. Same codec as Q1_0 (sign bit per weight, LSB first,
+// one fp16 scale), for weights whose contraction dim is a multiple of 64 but not of 128.
+#define QK_PQ1_0 64
+typedef struct {
+    ggml_half d;                 // delta
+    uint8_t qs[QK_PQ1_0 / 8];    // sign bits
+} block_pq1_0;
+static_assert(sizeof(block_pq1_0) == sizeof(ggml_half) + QK_PQ1_0 / 8, "wrong pq1_0 block size/padding");
 
 #define QK2_0 64
 typedef struct {
@@ -462,6 +474,21 @@ typedef struct {
     uint8_t   qs[QK_TQ4_1S / 2];      // 16 bytes: 4-bit indices nibble-packed
 } block_tq4_1s;                         // 20 bytes total
 static_assert(sizeof(block_tq4_1s) == 20, "wrong tq4_1s block size");
+
+// TQ3_4S: TQ3_1S with cheaper scales. Four consecutive 32-value sub-blocks (128 values) share
+// one fp16 scale d, the largest of their eight half-block scales, and each half-block scale is a
+// 6-bit fraction of it: half h of sub-block b has scale d * q[2*b + h] / 63, q in 0..63. q[j] is bits 6j..6j+5 of sc[] read as a
+// little-endian bit string, so the 8-byte header {d, sc} read as one little-endian 64-bit word
+// holds q[j] at bit 16 + 6j. The 3-bit indices of sub-block b are qs[12*b .. 12*b + 11], packed
+// exactly as in block_tq3_1s, so the TQ3_1S decode applies to each sub-block unchanged.
+// 2 + 6 + 48 = 56 bytes per 128 values = 3.5 bits/value
+#define QK_TQ3_4S 128
+typedef struct {
+    ggml_half d;                        //  2 bytes: super-block scale
+    uint8_t   sc[6];                    //  6 bytes: eight 6-bit half-block scale multiples
+    uint8_t   qs[QK_TQ3_4S * 3 / 8];    // 48 bytes: 3-bit indices, 12 bytes per sub-block
+} block_tq3_4s;                         // 56 bytes total
+static_assert(sizeof(block_tq3_4s) == 56, "wrong tq3_4s block size");
 
 //
 // Super-block quantization structures

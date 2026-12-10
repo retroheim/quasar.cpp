@@ -59,6 +59,7 @@
 #define GGML_CUDA_CC_HOPPER          900
 // While BW spans CC 1000, 1100 & 1200, we are integrating Tensor Core instructions available to 1200 family, see
 // https://docs.nvidia.com/cutlass/media/docs/cpp/blackwell_functionality.html#blackwell-sm120-gemms
+#define GGML_CUDA_CC_BLACKWELL_DC    1000  // B200 / GB200 (sm_100); GGML_CUDA_CC_BLACKWELL is consumer sm_120
 #define GGML_CUDA_CC_BLACKWELL       1200
 #define GGML_CUDA_CC_GB10            1210
 #define GGML_CUDA_CC_DGX_SPARK       GGML_CUDA_CC_GB10 // prism: pre-rename alias (upstream renamed DGX_SPARK -> GB10)
@@ -66,6 +67,27 @@
 #define GGML_CUDA_CC_OFFSET_AMD      0x1000000
 #define GGML_CUDA_CC_OFFSET_MTHREADS 0x0100000
 #define GGML_CUDA_CC_IS_NVIDIA(cc)   (cc < GGML_CUDA_CC_OFFSET_MTHREADS)
+
+// Unset -> -1, "0" -> 0, any other number -> 1.
+static int ggml_cuda_env_tristate(const char * name) {
+    const char * e = getenv(name);
+    return e == nullptr ? -1 : (atoi(e) != 0 ? 1 : 0);
+}
+
+// GGML_CUDA_PREFILL_OPT: the prefill paths that measured faster with byte-identical output
+// (GGML_CUDA_GDN_L8P, GGML_CUDA_PTQ1_J128, GGML_CUDA_FWHT_MMQ with GGML_CUDA_FWHT_MMQ_GLU).
+// Unset: on for the NVIDIA architectures where it was measured (A100 cc 800, Ada cc 890, Hopper cc 900-999,
+// B200 cc 1000, RTX PRO 6000 / RTX 50 cc 1200-1299), off elsewhere (Turing and the other Ampere parts are unmeasured).
+// 0 = all off, 1 = all on where each path supports the GPU.
+// A per-path switch, when set, overrides this for that path.
+static bool ggml_cuda_prefill_opt(const int cc) {
+    static const int env = ggml_cuda_env_tristate("GGML_CUDA_PREFILL_OPT");
+    return env >= 0 ?
+               env == 1 :
+               GGML_CUDA_CC_IS_NVIDIA(cc) && (cc == GGML_CUDA_CC_AMPERE || cc == GGML_CUDA_CC_ADA_LOVELACE ||
+                                              (cc >= GGML_CUDA_CC_HOPPER && cc <= 1000) ||
+                                              (cc >= GGML_CUDA_CC_BLACKWELL && cc < 1300));
+}
 
 // AMD
 // GCN/CDNA, wave size is 64
@@ -156,6 +178,13 @@ static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
     cudaTriggerProgrammaticLaunchCompletion();
 #endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
+
+// PDL and __restrict__ need to be mutually exclusive, see https://github.com/ggml-org/llama.cpp/pull/24030
+# if (defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER)
+# define GGML_CUDA_RESTRICT
+# else
+# define GGML_CUDA_RESTRICT __restrict__
+# endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 
 #ifdef __CUDA_ARCH_LIST__
 constexpr bool ggml_cuda_has_arch_impl(int) {
@@ -428,6 +457,11 @@ static constexpr __host__ __device__ bool ggml_cuda_is_turbo_type(ggml_type t) {
            t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
 }
 
+static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
+    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
+}
+
 static constexpr __device__ int ggml_cuda_get_physical_warp_size() {
 #if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
     return 64;
@@ -528,35 +562,64 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
-template<int width = WARP_SIZE>
+// If only_lane0_is_used is set to true, then the performance can be better but only lane 0 is guaranteed to have the correct result.
+template<typename T, int width, bool only_lane0_is_used = false>
+static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
+#if defined(GGML_USE_HIP)
+    if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
+        static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
+        if constexpr (width >= 4) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_2301>(x);
+        }
+        if constexpr (width >= 8) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_HALF_MIRROR>(x);
+        }
+        if constexpr (width >= 16) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_ROR_8>(x);
+        }
+        if constexpr (width == 64) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
+            if constexpr (only_lane0_is_used) {
+                return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
+            } else {
+                return ggml_cuda_shfl(x, 63, 64);
+            }
+        }
+        if constexpr (width == 32) {
+            return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
+        }
+        return x;
+    } else
+#endif // defined(GGML_USE_HIP)
+    {
+#pragma unroll
+        for (int offset = width/2; offset > 0; offset >>= 1) {
+            x += ggml_cuda_shfl_xor(x, offset, width);
+        }
+        return x;
+    }
+}
+
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
 #else
-#pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        x += ggml_cuda_shfl_xor(x, offset, width);
-    }
-    return x;
+    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
-#pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        x += ggml_cuda_shfl_xor(x, offset, width);
-    }
-    return x;
+    return warp_reduce_sum_impl<float, width, only_lane0_is_used>(x);
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
-#pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        a.x += ggml_cuda_shfl_xor(a.x, offset, width);
-        a.y += ggml_cuda_shfl_xor(a.y, offset, width);
-    }
+    a.x = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.x);
+    a.y = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.y);
     return a;
 }
 
@@ -612,6 +675,33 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 
 template<typename T, int width = WARP_SIZE>
 static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
+    static_assert(width <= ggml_cuda_get_physical_warp_size(), "width must not exceed the physical warp size");
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float> && (width == 32 || width == 64)) {
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_1, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_2, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_4, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_8, 0xf, false>(x);
+
+#if defined(GCN) || defined(CDNA)
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, 0xa, false>(x);
+        if constexpr (width == 64) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, 0xc, false>(x);
+        }
+#else
+        // Propagate the previous 16-lane row sum to rows 1 and 3.
+        const float sum_16 = __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0xffffffffu, 0xffffffffu, false, false));
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xa, false>(sum_16);
+
+        if constexpr (width == 64) {
+            // Propagate the lower 32-lane sum to rows 2 and 3.
+            const float sum_32 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 31));
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xc, false>(sum_32);
+        }
+#endif // defined(GCN) || defined(CDNA)
+        return x;
+    }
+#endif // defined(GGML_USE_HIP)
     const int lane_id = threadIdx.x % width;
 #pragma unroll
     for (int offset = 1; offset < width; offset <<= 1) {
@@ -886,8 +976,10 @@ static __device__ __forceinline__ void ggml_cuda_mad(half2 & acc, const half2 v,
 //     Due to the strict aliasing rule the compiler can do incorrect optimizations if src and dst have different types.
 //     The function is intended for copies between registers and SRAM/VRAM to make the compiler emit the right instructions.
 //     If dst and src point at different address spaces then they are guaranteed to not be aliased.
+// With PDL the source may be written by the previous kernel, __restrict__ would let the compiler hoist the load
+//     above ggml_cuda_pdl_sync() as a read-only (non-coherent) load, see GGML_CUDA_RESTRICT.
 template <int nbytes, int alignment = 0>
-static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ dst, const void * __restrict__ src) {
+static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * GGML_CUDA_RESTRICT dst, const void * GGML_CUDA_RESTRICT src) {
     static_assert(
         nbytes <= ggml_cuda_get_max_cpy_bytes() || alignment == 0,
         "You are misusing the alignment parameter for ggml_cuda_memcpy_1. "
@@ -1147,6 +1239,13 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q1_0> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PQ1_0> {
+    static constexpr int qk = QK_PQ1_0;
+    static constexpr int qr = QR_PQ1_0;
+    static constexpr int qi = QI_PQ1_0;
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
     static constexpr int qk = QK2_0;
     static constexpr int qr = QR2_0;
@@ -1204,6 +1303,7 @@ enum ggml_cuda_q8_1_layout : int {
     GGML_CUDA_Q8_1_PT       = 2, // PTQ1_0, 2-8 columns or MoE ids: planar-transposed (mmvq-ptq1_0.cuh)
     GGML_CUDA_Q8_1_PQ2      = 3, // PQ2_0, 3-8 columns, plain 2D, Ada: permuted qs plus half2 (d, int sum) per block (mmvq-pq2_0.cuh)
     GGML_CUDA_Q8_1_Q1B      = 4, // Q1_0, one column: per 32-block, word j = elements j, 8+j, 16+j, 24+j (bit-serial dot), then half2 (d, exact int sum) per block
+    GGML_CUDA_Q8_1_MMQ_D4   = 5, // MMQ src1 (block_q8_1_mmq, d4 scales), written by the fused prefill rotation (GGML_CUDA_FWHT_MMQ)
 };
 
 // Column-count helper, not the layout decision. 2-8 columns and MoE (ids) take the planar
@@ -1307,6 +1407,25 @@ struct ggml_cuda_type_traits<GGML_TYPE_TQ3_1S> {
     // loader's int8-quad count per block, as for TQ4_1S. Only the MMQ loader reads it.
     static constexpr int qi = QK_TQ3_0 / 4;   // = QK/(4*QR): 8 int8-quads per block
 };
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ3_4S> {
+    static constexpr int qk = QK_TQ3_4S;
+    static constexpr int qr = 1;
+    static constexpr int qi = QK_TQ3_4S / 4;  // 32 int8-quads per super-block
+};
+
+// TQ3_4S: the two half-block scales of 32-value sub-block `sub` (0..3) of a super-block, d*q/63. The
+// 8-byte header {d, sc} is read as one little-endian word, in which q[j] sits at bit 16 + 6j.
+// Super-blocks are 56 bytes and every row is a whole number of them, so the header is always
+// 8-byte aligned.
+static __device__ __forceinline__ float2 tq3_4s_sub_scales(const block_tq3_4s * __restrict__ sb, const int sub) {
+    const uint2    h = *(const uint2 *) sb;
+    const uint64_t w = ((uint64_t) h.y << 32) | h.x;
+    const float    d = __half2float(sb->d) * (1.0f / 63.0f);
+    const int     sh = 16 + 12*sub;
+    return make_float2(d * (float) ((w >> sh) & 63u), d * (float) ((w >> (sh + 6)) & 63u));
+}
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_MXFP4> {
@@ -1448,6 +1567,7 @@ struct ggml_cuda_device_info {
         size_t  smpb;                           // max. shared memory per block
         size_t  smpbo;                          // max. shared memory per block (with opt-in)
         bool    integrated;                     // Device is integrated as opposed to discrete
+        enum ggml_backend_dev_type type;        // GPU or IGPU, from cudaDeviceProp::integrated
         bool    vmm;                            // virtual memory support
         size_t  vmm_granularity;                // granularity of virtual memory
         size_t  total_vram;
@@ -1493,7 +1613,9 @@ static inline int ggml_cuda_pq2_mc_min(int cc) {
     if (env > 0) {
         return env;
     }
-    return cc == GGML_CUDA_CC_HOPPER ? 1 : 3;
+    // A100 (cc 800) and B200 (cc 1000): one-column decode measured +23% / +17%. On B200 the summation order differs
+    // from the generic kernel (KL ~1e-4). RTX PRO 6000 (cc 1200) and RTX 4090 (Ada) were neutral, so they keep 3.
+    return (cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_AMPERE || cc == GGML_CUDA_CC_BLACKWELL_DC) ? 1 : 3;
 }
 
 static inline bool ggml_cuda_pq2_multicol(int ncols_dst) {
@@ -1503,7 +1625,9 @@ static inline bool ggml_cuda_pq2_multicol(int ncols_dst) {
 #else
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     return !ggml_cuda_batch_invariant() && GGML_CUDA_CC_IS_NVIDIA(cc) &&
-        (cc == GGML_CUDA_CC_ADA_LOVELACE || cc == GGML_CUDA_CC_HOPPER) && ncols_dst >= ggml_cuda_pq2_mc_min(cc) && ncols_dst <= 8;
+           (cc == GGML_CUDA_CC_ADA_LOVELACE || cc == GGML_CUDA_CC_HOPPER || cc == GGML_CUDA_CC_AMPERE ||
+            cc == GGML_CUDA_CC_BLACKWELL_DC) &&
+           ncols_dst >= ggml_cuda_pq2_mc_min(cc) && ncols_dst <= 8;
 #endif
 }
 
@@ -1694,6 +1818,9 @@ struct ggml_cuda_fwht_q8_context {
     }
 };
 
+// defined in internal-ops.cuh
+struct ggml_cuda_internal_async;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1788,6 +1915,7 @@ struct ggml_backend_cuda_context {
     ggml_cuda_gdn_gather_context gdn_gather_context;
     ggml_cuda_fwht_q8_context    fwht_q8_context;
     ggml_cuda_gdn_conv_context   gdn_conv_context;
+    std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
     ~ggml_backend_cuda_context();
 
@@ -1945,13 +2073,6 @@ struct ggml_cuda_pdl_config {
 bool ggml_cuda_kernel_can_use_pdl(const void * kernel);
 
 #endif //defined(GGML_CUDA_USE_PDL)
-
-// PDL and __restrict__ need to be mutually exclusive, see https://github.com/ggml-org/llama.cpp/pull/24030
-# if (defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER)
-# define GGML_CUDA_RESTRICT
-# else
-# define GGML_CUDA_RESTRICT __restrict__
-# endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 
 template<typename Kernel, typename... Args>
 static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
