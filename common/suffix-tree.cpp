@@ -226,7 +226,8 @@ static double suffix_elapsed_ms(const std::chrono::steady_clock::time_point & st
 
 bool common_suffix_tree::load_corpus(
         const std::string & path,
-        std::function<std::vector<llama_token>(const std::string &)> tokenize_fn) {
+        std::function<std::vector<llama_token>(const std::string &)> tokenize_fn,
+        int32_t n_vocab) {
 
     const auto load_started = std::chrono::steady_clock::now();
 
@@ -337,6 +338,15 @@ bool common_suffix_tree::load_corpus(
         }
 
         for (size_t i = 0; i < n_read; ++i) {
+            // a corpus made with another vocab: its drafts would be rejected by the target decode, which fails
+            // every slot of that batch, so refuse it here
+            if (n_vocab > 0 && (raw_tokens[i] < 0 || raw_tokens[i] >= n_vocab)) {
+                LOG_ERR("%s: suffix corpus '%s' has token id %d at position %zu, outside the vocab (n_vocab = %d)\n",
+                        __func__, path.c_str(), (int) raw_tokens[i], total_tokens + i, (int) n_vocab);
+                std::fclose(fp);
+                clear();
+                return false;
+            }
             tokens[i] = raw_tokens[i];
         }
 

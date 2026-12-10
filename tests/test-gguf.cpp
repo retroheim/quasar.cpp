@@ -30,6 +30,7 @@ enum handcrafted_file_type {
     HANDCRAFTED_KV_BAD_TYPE                =  20 + offset_has_kv,
     // HANDCRAFTED_KV_BAD_VALUE_SIZE          =  30 + offset_has_kv, // removed because it can result in allocations > 1 TB (default sanitizer limit)
     HANDCRAFTED_KV_DUPLICATE_KEY           =  40 + offset_has_kv,
+    HANDCRAFTED_KV_NUL_KEY                 =  45 + offset_has_kv,
     HANDCRAFTED_KV_BAD_ALIGN               =  50 + offset_has_kv,
     HANDCRAFTED_KV_WRONG_TYPE_ALIGN        =  55 + offset_has_kv,
     HANDCRAFTED_KV_SUCCESS                 = 800 + offset_has_kv,
@@ -44,6 +45,7 @@ enum handcrafted_file_type {
     HANDCRAFTED_TENSORS_BAD_TYPE           =  50 + offset_has_tensors,
     HANDCRAFTED_TENSORS_BAD_OFFSET         =  60 + offset_has_tensors,
     HANDCRAFTED_TENSORS_DUPLICATE_NAME     =  70 + offset_has_tensors,
+    HANDCRAFTED_TENSORS_NUL_NAME           =  72 + offset_has_tensors,
     HANDCRAFTED_TENSORS_BAD_ALIGN          =  75 + offset_has_tensors,
     HANDCRAFTED_TENSORS_INCONSISTENT_ALIGN =  80 + offset_has_tensors,
     HANDCRAFTED_TENSORS_SUCCESS            = 800 + offset_has_tensors,
@@ -72,6 +74,7 @@ static std::string handcrafted_file_type_name(const enum handcrafted_file_type h
         case HANDCRAFTED_KV_EMPTY_KEY:               return "KV_EMPTY_KEY";
         case HANDCRAFTED_KV_BAD_TYPE:                return "KV_BAD_TYPE";
         case HANDCRAFTED_KV_DUPLICATE_KEY:           return "KV_DUPLICATE_KEY";
+        case HANDCRAFTED_KV_NUL_KEY:                 return "KV_NUL_KEY";
         case HANDCRAFTED_KV_BAD_ALIGN:               return "KV_BAD_ALIGN";
         case HANDCRAFTED_KV_WRONG_TYPE_ALIGN:        return "KV_WRONG_TYPE_ALIGN";
         case HANDCRAFTED_KV_SUCCESS:                 return "KV_RANDOM_KV";
@@ -86,6 +89,7 @@ static std::string handcrafted_file_type_name(const enum handcrafted_file_type h
         case HANDCRAFTED_TENSORS_BAD_TYPE:           return "TENSORS_BAD_TYPE";
         case HANDCRAFTED_TENSORS_BAD_OFFSET:         return "TENSORS_BAD_OFFSET";
         case HANDCRAFTED_TENSORS_DUPLICATE_NAME:     return "TENSORS_DUPLICATE_NAME";
+        case HANDCRAFTED_TENSORS_NUL_NAME:           return "TENSORS_NUL_NAME";
         case HANDCRAFTED_TENSORS_BAD_ALIGN:          return "TENSORS_BAD_ALIGN";
         case HANDCRAFTED_TENSORS_INCONSISTENT_ALIGN: return "TENSORS_INCONSISTENT_ALIGN";
         case HANDCRAFTED_TENSORS_SUCCESS:            return "TENSORS_SUCCESS";
@@ -310,9 +314,12 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
         const enum gguf_type type     = gguf_type(hft == HANDCRAFTED_KV_BAD_TYPE ? GGUF_TYPE_COUNT : kv_types[i].first);
         const enum gguf_type type_arr = gguf_type(hft == HANDCRAFTED_KV_BAD_TYPE ? GGUF_TYPE_COUNT : kv_types[i].second);
 
-        const std::string key = hft == HANDCRAFTED_KV_EMPTY_KEY
+        std::string key = hft == HANDCRAFTED_KV_EMPTY_KEY
             ? ""
-            : "my_key_" + std::to_string((hft == HANDCRAFTED_KV_DUPLICATE_KEY ? i/2 : i));
+            : "my_key_" + std::to_string((hft == HANDCRAFTED_KV_DUPLICATE_KEY || hft == HANDCRAFTED_KV_NUL_KEY ? i/2 : i));
+        if (hft == HANDCRAFTED_KV_NUL_KEY && i % 2 == 0) {
+            key += std::string("\0x", 2);
+        }
 
         if (hft == HANDCRAFTED_KV_BAD_KEY_SIZE) {
             const uint64_t n = -1;
@@ -409,6 +416,9 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
         const std::array<int64_t, GGML_MAX_DIMS> shape = tensor_configs[i].second;
 
         std::string name = "my_tensor";
+        if (hft == HANDCRAFTED_TENSORS_NUL_NAME) {
+            name += '\0';
+        }
         if (hft != HANDCRAFTED_TENSORS_DUPLICATE_NAME) {
             name += "_" + std::to_string(i);
         }
@@ -782,6 +792,7 @@ static std::pair<int, int> test_handcrafted_file(const unsigned int seed) {
         HANDCRAFTED_KV_EMPTY_KEY,
         HANDCRAFTED_KV_BAD_TYPE,
         HANDCRAFTED_KV_DUPLICATE_KEY,
+        HANDCRAFTED_KV_NUL_KEY,
         HANDCRAFTED_KV_BAD_ALIGN,
         HANDCRAFTED_KV_WRONG_TYPE_ALIGN,
         HANDCRAFTED_KV_SUCCESS,
@@ -796,6 +807,7 @@ static std::pair<int, int> test_handcrafted_file(const unsigned int seed) {
         HANDCRAFTED_TENSORS_BAD_TYPE,
         HANDCRAFTED_TENSORS_BAD_OFFSET,
         HANDCRAFTED_TENSORS_DUPLICATE_NAME,
+        HANDCRAFTED_TENSORS_NUL_NAME,
         HANDCRAFTED_TENSORS_BAD_ALIGN,
         HANDCRAFTED_TENSORS_INCONSISTENT_ALIGN,
         HANDCRAFTED_TENSORS_SUCCESS,
@@ -1451,6 +1463,72 @@ static void print_usage() {
     printf("  if no seed is unspecified then a random seed is used\n");
 }
 
+// quasar: PrismML numbers PQ1_0 144 (IQ4_KS here). A file with general.file_type 144 (LLAMA_FTYPE_MOSTLY_PQ1_0)
+// loads its type-144 tensors as GGML_TYPE_PQ1_0; without that file type, 144 stays IQ4_KS.
+static std::pair<int, int> test_prism_pq1_0_remap() {
+    int npass = 0;
+    int ntest = 0;
+
+    const auto load_type = [](bool pq1_0_file, int64_t ne0, size_t nbytes) -> int {
+        FILE * f = tmpfile();
+        if (!f) {
+            return -2;
+        }
+        const auto w32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, f); };
+        const auto w64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, f); };
+        const auto wstr = [&](const char * str) { w64(strlen(str)); fwrite(str, 1, strlen(str), f); };
+
+        fwrite("GGUF", 1, 4, f);
+        w32(3);           // version
+        w64(1);           // n_tensors
+        w64(1);           // n_kv
+        wstr("general.file_type");
+        w32(GGUF_TYPE_UINT32);
+        w32(pq1_0_file ? 144 : 145);
+        wstr("w");
+        w32(1);           // n_dims
+        w64(ne0);
+        w32(144);         // on-disk tensor type
+        w64(0);           // offset
+        while (ftell(f) % GGUF_DEFAULT_ALIGNMENT != 0) {
+            fputc(0, f);
+        }
+        for (size_t i = 0; i < nbytes; ++i) {
+            fputc(0, f);
+        }
+        rewind(f);
+
+        struct gguf_init_params params = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+        struct gguf_context * ctx = gguf_init_from_file_ptr(f, params);
+        fclose(f);
+        if (!ctx) {
+            return -1;
+        }
+        const int type = gguf_get_tensor_type(ctx, 0);
+        gguf_free(ctx);
+        return type;
+    };
+
+    // one PQ1_0 block: 64 weights in 10 bytes
+    ntest++;
+    if (load_type(true, 64, 10) == GGML_TYPE_PQ1_0) {
+        npass++;
+    } else {
+        printf("%s: a PQ1_0 file (general.file_type 144) did not load type 144 as PQ1_0\n", __func__);
+    }
+
+    // one IQ4_KS row of 256 weights stays IQ4_KS when the file type is not PQ1_0
+    ntest++;
+    const int t_ks = load_type(false, 256, ggml_row_size(GGML_TYPE_IQ4_KS, 256));
+    if (t_ks == GGML_TYPE_IQ4_KS) {
+        npass++;
+    } else {
+        printf("%s: type 144 in a non-PQ1_0 file loaded as %d, not IQ4_KS\n", __func__, t_ks);
+    }
+
+    return std::make_pair(npass, ntest);
+}
+
 int main(int argc, char ** argv) {
     if (argc > 2) {
         print_usage();
@@ -1501,6 +1579,12 @@ int main(int argc, char ** argv) {
             npass += result.first;
             ntest += result.second;
         }
+    }
+
+    {
+        std::pair<int, int> result = test_prism_pq1_0_remap();
+        npass += result.first;
+        ntest += result.second;
     }
 
     printf("%d/%d tests passed\n", npass, ntest);

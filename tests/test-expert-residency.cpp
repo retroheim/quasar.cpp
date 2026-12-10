@@ -6,6 +6,7 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -186,6 +187,59 @@ static void test_catalog(const model_data & md, const model_data & md_split) {
         }
     }
     CHECK(multi_file);
+}
+
+// a read past the end of the file succeeds when the bytes the caller needs arrived (the aligned tail), and fails
+// with -EIO when the file ends inside them (a truncated model file)
+static void test_io_short_read(const fs::path & dir, llama_expert_io_backend backend) {
+    const fs::path path = dir / "short-read.bin";
+    std::vector<uint8_t> data(5000);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = (uint8_t) (i * 7 + 3);
+    }
+    {
+        FILE * f = fopen(path.string().c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f == nullptr) {
+            return;
+        }
+        fwrite(data.data(), 1, data.size(), f);
+        fclose(f);
+    }
+
+    auto io = llama_expert_io::create(backend, 1, 8);
+    CHECK(io != nullptr);
+    const int fd = llama_expert_io_open(path.string(), false);
+    CHECK(fd >= 0);
+    if (!io || fd < 0) {
+        return;
+    }
+
+    const auto run = [&](size_t nbytes_min) {
+        std::vector<uint8_t> buf(8192, 0);
+        llama_expert_io_read rd;
+        rd.fd         = fd;
+        rd.offset     = 0;
+        rd.nbytes     = buf.size();
+        rd.dst        = buf.data();
+        rd.nbytes_min = nbytes_min;
+        std::atomic<int>  err  { 1 };
+        std::atomic<bool> done { false };
+        io->submit({ rd }, [&](int e) { err = e; done = true; });
+        while (!done) {
+            std::this_thread::yield();
+        }
+        if (err == 0) {
+            CHECK(memcmp(buf.data(), data.data(), data.size()) == 0);
+        }
+        return err.load();
+    };
+
+    CHECK(run(0)    == 0);    // no minimum: as before
+    CHECK(run(5000) == 0);    // every needed byte is in the file
+    CHECK(run(6000) == -EIO); // the file ends inside the data
+
+    llama_expert_io_close(fd);
 }
 
 static void test_cold_and_hot(const model_data & md, llama_expert_io_backend backend) {
@@ -445,6 +499,8 @@ int main() {
 
     for (auto backend : backends) {
         const char * name = backend == LLAMA_EXPERT_IO_URING ? "io_uring" : "pread";
+        printf("short read (%s)\n", name);
+        test_io_short_read(dir, backend);
         printf("cold/hot (%s)\n", name);
         test_cold_and_hot(md, backend);
         test_cold_and_hot(md_split, backend);

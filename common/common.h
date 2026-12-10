@@ -20,6 +20,11 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <new>
+
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -281,6 +286,7 @@ struct common_params_sampling {
     common_grammar                      grammar;          // optional grammar constraint (user / output-format / tool-calls)
     bool                                grammar_lazy = false;
     std::vector<common_grammar_trigger> grammar_triggers; // optional triggers (for lazy grammars)
+    std::string                         json_schema;      // schema the output-format grammar was built from, applied through the chat template
     std::set<llama_token>               preserved_tokens;
 
     std::vector<llama_logit_bias> logit_bias;     // logit biases to apply
@@ -354,16 +360,21 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
-    // stop drafting once the sequence is this long (0 = never). Deep in the context a step is bound
-    // by reading the KV cache, and the draft passes plus the multi-column verify add to that read
-    // without shortening it: on a 4070 with Bonsai 2 27B the draft is +85% at zero depth, breaks
-    // even near 24k tokens and costs 30% at 64k. Past the cutoff the slot decodes one token per step.
+    // stop drafting once the sequence is this long (0 = never). Measured when a deep verify batch ran on the
+    // vector FA kernel and the draft context grew with the conversation (Bonsai 2 27B on a 4070: +85% at zero
+    // depth, even near 24k, -30% at 64k). With quantized-KV decode on the MMA FA kernel and n_window below,
+    // drafting pays at every depth (64k: 48 -> 90 tok/s), so the server default is 0.
     int32_t n_depth_max = 0;
 
     // draft only while at most this many slots are generating (0 = no limit). With several sequences
     // in one batch the GPU is already busy and the multi-column verify costs more than the accepted
     // tokens save: on a 9070 XT with Bonsai 2 9B, MTP+ngram drafting is +23% at 1 slot, -26% at 8.
     int32_t n_max_slots = 0;
+    // draft (MTP) context window (0 = full history): it keeps only the last n_window rows and is sized for
+    // them, so its cells are reused, its cache stays small and on the device, and a draft pass costs the same
+    // at any depth. The MTP head predicts the next few tokens from recent context: 16k rows accept as many
+    // drafts as the full history at 131k.
+    int32_t n_window = 0;
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
@@ -412,6 +423,7 @@ struct common_params_speculative_suffix {
     int32_t     min_match_len = 5;    // minimum context-match length for proposing a draft
     int32_t     n_max         = 16;   // maximum draft tokens per call
     float       p_min         = 0.1f; // minimum branch probability
+    int32_t     max_history   = 8192; // tokens of a request's history the tree indexes (the last ones), 0 = all
     std::string corpus_path;          // optional offline corpus for prewarming the tree (.json or .bin)
 };
 
@@ -659,6 +671,9 @@ struct common_params {
     size_t      expert_vram_size = 0;  // per-device VRAM tier for the hottest experts in bytes, 0 = disabled
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
 
+    // tiered KV cache: cells past this many live in pinned host memory (0 = all in device memory)
+    int32_t n_kv_vram_cells = 0;
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
@@ -704,6 +719,8 @@ struct common_params {
     int32_t checkpoint_every_nt = 0;     // also checkpoint inside a long message every N prompt tokens (0 = off)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
+    int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
 
     // llama-connect params
     bool        server_connect      = false;
@@ -1050,6 +1067,7 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_MINICPM_OCR_JEV, // one score per class, the pooled embeddings output of the last token
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
+    COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
@@ -1171,8 +1189,9 @@ struct common_batch {
         llama_embd   embd; // non-owning view of the data passed to add_embd()/set_embd(), data == NULL if none
         llama_embd   state; // non-owning view of the data passed to set_embd_state(), data == NULL if none
         std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
-        int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
-        int32_t      decision_group = 0; // see llama_batch_ext_set_decision_group()
+        int32_t      span = 0; // see llama_batch_ext_set_pool_span()
+        int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
+        int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
     };
@@ -1383,6 +1402,21 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+
+#if defined(__APPLE__)
+    // libmalloc can keep freed pages in the process footprint, munmap returns them at once
+    T * allocate(size_t n) {
+        void * p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        return (T *) p;
+    }
+
+    void deallocate(T * p, size_t n) {
+        munmap(p, n * sizeof(T));
+    }
+#endif
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()
