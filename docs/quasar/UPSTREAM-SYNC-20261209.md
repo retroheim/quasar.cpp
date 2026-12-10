@@ -69,6 +69,48 @@ per-expert pointer table. The table now lives in `src[GGML_MAX_SRC - 1]`; every 
   head (skipped when the model has a `d2t` map) and takes upstream's d2t assert.
 - **Docs:** `AGENTS.md`, `README.md`, `CONTRIBUTING.md` stay quasar's.
 
+## Validation (CPU and compile checks; nothing ran on a GPU)
+
+All builds went through `compile-slot` (-j2) on helios.
+
+- **CPU** (Release, native, tests on): builds clean. ctest 106/107, excluding the known environment-only tests
+  (test-tokenizers-ggml-vocabs, test-jinja-py, test-conversion-fp8, test-kv-cache-scales). The failure is
+  `test-fp8-kv` (see below). Before that, the build and test runs found and fixed:
+  - PrismML's PTQ1_0 fusion cases using an old test class name;
+  - glm4 MTP with the removed scale arguments;
+  - the pooled ubatch data still clearing `decision_order`;
+  - `metric_item` lost with PR #1's macro;
+  - the trie test using raw codepoints;
+  - a **use-after-free**: PR #1's `format_rerank_template` kept a `string_view` of `get_media_marker()`, which
+    returns a temporary `std::string` since this merge;
+  - the duplicate `test-backend-tensor` registration.
+- **Vulkan** (`ggml-vulkan`, `llama-server`, `test-backend-ops`, all shaders): builds clean.
+- **CUDA sm_86**: these objects compile:
+  - `ggml-cuda`, `fusion`, `fattn`, `fattn-tile`, `internal-ops`, `inkling2`, `mmq`, `mmvq`, `mmvf`, `mmf`,
+    `quantize`, `gated_delta_net`, `concat`, `add-id`, `dsv4-hc`, `norm`, `ssm-conv`;
+  - one instance of every FA/MMQ family, plus the q8_0 native MMA, turbo MMA, D=640 tile, turbo3 vec, PQ2_0 and
+    TQ3_1S MMQ instances.
+
+  A full `ggml-cuda` link was not done (hours at -j2).
+- **HIP**: not compiled this time.
+
+**`test-fp8-kv` (open).** Upstream master built on this machine passes it, so the divergence is quasar's. Per-config
+nmse:
+- quasar and upstream agree (~1e-15) on gemma3 for every config, and on llama-dense with F16 V;
+- llama-dense with F8 V gives 1.03e-5 (scaled=0) and 9.7e-6 (scaled=2) on quasar, against 2e-15 upstream, with and
+  without flash attention.
+
+The fixtures are byte-identical between the two builds. These are equal to upstream for this path:
+`build_attn` and `build_attn_mha` (apart from turbo no-ops), `cpy_v`/`get_v`, the CPU `set_rows`, `div`, `soft_max`
+and F8 traits. `GGML_CPU_TILED_MM=0`, `GGML_CPU_IQK=0`, `GGML_CPU_DISABLE_FUSION=1` and `LLAMA_ATTN_ROT_DISABLE=1`
+do not change it. Next suspects: the scheduler/eval-callback changes in `ggml-backend.cpp`, and the llama-only
+context-shift check that runs after the attention loop. Production uses turbo/q8_0 KV, not F8.
+
+**Carried over from earlier sessions:**
+- The `llama-kv-mean-center` rotation-detection bug (thread #40) is fixed by PrismML 09bd58268, now merged.
+- FortressOS `feat/quasar-cache-disk` is FortressOS's to land.
+- The ASan/UBSan run from the 11-25 audit is still not done.
+
 ## Open after this sync
 
 - **GPU validation** (owner's A4000 window; the owner stops the bonsai unit and its socket first), on top of the
