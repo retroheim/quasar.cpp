@@ -100,9 +100,15 @@ struct llama_context {
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
+    float * get_embeddings_span(int32_t span);
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
+
+    // LLAMA_MTP_PREFILL_LEAN: unmasked nextn rows alternate between two host buffers, so the rows of the previous
+    // decode stay readable (without waiting for the current one) until the next decode
+    int64_t get_embeddings_nextn_gen() const { return nextn_gen; }
+    const float * get_embeddings_nextn_gen_data(int64_t gen);
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
@@ -286,6 +292,9 @@ private:
     uint32_t output_reserve(int32_t n_outputs);
 
     void output_reorder();
+
+    // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
@@ -486,6 +495,9 @@ private:
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
 
+    // span embeddings output, see llama_get_embeddings_pool_span()
+    std::map<int32_t, std::vector<float>> embd_span;
+
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
@@ -646,6 +658,15 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+    // LLAMA_MTP_PREFILL_LEAN double buffer for unmasked nextn rows (see get_embeddings_nextn_gen_data)
+    ggml_backend_buffer_ptr buf_nextn_alt;
+    int64_t   nextn_gen      = 0;        // decodes that produced unmasked nextn rows
+    float   * nextn_cur      = nullptr;  // rows of decode nextn_gen
+    float   * nextn_prev     = nullptr;  // rows of decode nextn_gen - 1 (nullptr: gone)
+    ggml_backend_t       nextn_backend = nullptr;
+    ggml_backend_event_t nextn_ev[2]   = { nullptr, nullptr };
+    bool      nextn_ev_set[2] = { false, false };
+    const void * nextn_buf_seen = nullptr; // buf_output at the previous decode (a reallocation drops the old rows)
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
