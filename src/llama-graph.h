@@ -27,6 +27,7 @@ struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
 
+struct llama_weight_scales;
 
 struct llama_memory_context_i;
 
@@ -330,6 +331,18 @@ public:
 
     const int64_t n_expert;
 };
+
+// max number of spans pooled in one ubatch
+#define LLAMA_MAX_POOL_SPANS 64
+
+// true if the context pools spans instead of sequences
+bool llm_graph_pools_spans(const llama_cparams & cparams);
+
+// number of pooled rows, fixed when pooling spans to avoid a realloc
+int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch);
+
+// the spans to pool, empty if pooling per sequence
+std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cparams, const llama_ubatch & ubatch);
 
 class llm_graph_input_mean : public llm_graph_input_i {
 public:
@@ -941,6 +954,7 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1077,6 +1091,7 @@ public:
     ggml_tensor * get_logits()      const { return t_logits; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
+    ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
@@ -1126,6 +1141,7 @@ public:
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
+    ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     // [n_capture * n_embd, n_outputs] concatenated multi-layer hidden states, set
     // by the per-model graph builder when cparams.n_capture_layers > 0.
     ggml_tensor * t_h_capture   = nullptr;
@@ -1256,6 +1272,7 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1270,6 +1287,10 @@ struct llm_graph_context {
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // quasar: tag the K that cpy_k() writes as "k_cache_in-<il>" (tools/kv-mean-center) on a copy of it, so the model's
+    // own name for that tensor (e.g. "Kcur-<il>") is kept; built only with an eval callback (see the .cpp)
+    void cb_k_cache_in(ggml_tensor * k, int il) const;
 
     // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
@@ -1294,14 +1315,16 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
-    // do mat_mul, while optionally apply lora and per-tensor scale
-    // w_s defaults to the weight scale of w
+    // scale tensor of a weight, nullptr if it has none
+    ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
+    ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
-              ggml_tensor * cur,
-              ggml_tensor * w_s = nullptr) const;
+              ggml_tensor * cur) const;
 
-    // do mat_mul_id, while optionally apply lora and per-expert scale
+    // do mat_mul_id, while optionally apply lora and the weight scale
     // moe is the state of the layer from llama_moe_offload::begin_layer (build_moe_ffn), nullptr elsewhere
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
@@ -1357,13 +1380,10 @@ struct llm_graph_context {
              ggml_tensor * cur,
              ggml_tensor * up,
              ggml_tensor * up_b,
-             ggml_tensor * up_s,
              ggml_tensor * gate,
              ggml_tensor * gate_b,
-             ggml_tensor * gate_s,
              ggml_tensor * down,
              ggml_tensor * down_b,
-             ggml_tensor * down_s,
              ggml_tensor * act_scales,
          llm_ffn_op_type   type_op,
        llm_ffn_gate_type   type_gate,
@@ -1453,14 +1473,17 @@ struct llm_graph_context {
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v,       // [n_embd_head_v, n_head_v, n_tokens] (v_trans = false)
-            ggml_tensor * kq_b,
             ggml_tensor * kq_mask,
             ggml_tensor * kv_rows, // [n_kv, n_stream], k and v are shared by the streams
+            ggml_tensor * bias,    // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
+            ggml_tensor * bias_idxs,
             ggml_tensor * sinks,   // [n_head_q]
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
                     int   il,
+            ggml_tensor * k_scale = nullptr,
+            ggml_tensor * v_scale = nullptr,
     const llm_turbo_wht * turbo_wht = nullptr) const; // TurboQuant WHT constants when V may be turbo
 
     // TurboQuant: rotate x by s2 * (H/sqrt(group)) * s1 (inverse: s1 * (H/sqrt(group)) * s2) per group of
@@ -1480,7 +1503,6 @@ struct llm_graph_context {
             llm_graph_input_attn_no_cache * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1496,7 +1518,6 @@ struct llm_graph_context {
             llm_graph_input_attn_kv * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1512,7 +1533,6 @@ struct llm_graph_context {
             llm_graph_input_attn_k * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1532,7 +1552,6 @@ struct llm_graph_context {
             llm_graph_input_attn_k_dsa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1564,7 +1583,6 @@ struct llm_graph_context {
             llm_graph_input_attn_kv_iswa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] optional
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens] optional
@@ -1582,7 +1600,6 @@ struct llm_graph_context {
             llm_graph_input_attn_k_iswa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] optional
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens] optional
@@ -1598,7 +1615,6 @@ struct llm_graph_context {
             llm_graph_input_attn_cross * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1690,16 +1706,14 @@ struct llm_graph_context {
             uint32_t extent,
             uint32_t extent_swa) const;
 
-    // kq_b is added to the KQ mask, after the KQ scale
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
-            ggml_tensor * kq_b,  // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
+            ggml_tensor * bias, // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il) const;

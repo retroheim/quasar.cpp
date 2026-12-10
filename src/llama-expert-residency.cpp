@@ -96,6 +96,7 @@ struct llama_expert_residency::impl {
             rd.offset = a_off;
             rd.nbytes = a_len;
             rd.dst    = (void *) (uintptr_t) layout.total; // offset for now, rebased onto the entry memory later
+            rd.nbytes_min = (size_t) ((off - a_off) + p.expert_nbytes); // the data, not the aligned tail
             reads.push_back(rd);
 
             layout.total += a_len;

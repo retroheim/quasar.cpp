@@ -131,7 +131,7 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
             cb(Vcur, "Vcur", il);
 
             cur = build_attn(inp_attn,
-                    model.layers[il].wo, NULL, model.layers[il].wo_s,
+                    model.layers[il].wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
         }
         if (il == n_layer - 1 && (has_nextn ? crop_before_nextn(inp_out_ids) : inp_out_ids != nullptr)) {
@@ -154,9 +154,9 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
 
             // MLP
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up, NULL, NULL,
-                    NULL, NULL, NULL,
-                    model.layers[il].ffn_down, NULL, NULL,
+                    model.layers[il].ffn_up, NULL,
+                    NULL, NULL,
+                    model.layers[il].ffn_down, NULL,
                     NULL, LLM_FFN_SWIGLU, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
 
@@ -188,7 +188,7 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
     res->t_embd = cur;
 
     // Output projection
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -261,7 +261,7 @@ llama_model_glm4::graph_mtp::graph_mtp(const llama_model & model, const llm_grap
     ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, 0);
     cb(concat, "mtp_concat", il);
 
-    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat, layer.nextn.eh_proj_s);
+    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat);
     cb(cur, "mtp_eh_proj", il);
 
     ggml_tensor * inpSA = cur;
@@ -298,7 +298,7 @@ llama_model_glm4::graph_mtp::graph_mtp(const llama_model & model, const llm_grap
         cb(Vcur, "mtp_Vcur", il);
 
         cur = build_attn(inp_attn,
-                layer.wo, nullptr, layer.wo_s,
+                layer.wo, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                 1.0f / sqrtf(float(n_embd_head)), il);
         cb(cur, "mtp_attn_out", il);
@@ -317,9 +317,9 @@ llama_model_glm4::graph_mtp::graph_mtp(const llama_model & model, const llm_grap
         cb(cur, "mtp_ffn_norm", il);
 
         cur = build_ffn(cur,
-                layer.ffn_up, nullptr, nullptr,
-                nullptr, nullptr, nullptr,
-                layer.ffn_down, nullptr, nullptr,
+                layer.ffn_up, nullptr,
+                nullptr, nullptr,
+                layer.ffn_down, nullptr,
                 nullptr, LLM_FFN_SWIGLU, LLM_FFN_SEQ, il);
         cb(cur, "mtp_ffn_out", il);
 
@@ -347,12 +347,9 @@ llama_model_glm4::graph_mtp::graph_mtp(const llama_model & model, const llm_grap
     ggml_tensor * head_w = layer.nextn.shared_head_head
             ? layer.nextn.shared_head_head
             : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head
-            ? layer.nextn.shared_head_head_s
-            : model.output_s;
     GGML_ASSERT(head_w && "GLM4 MTP: missing LM head (nextn.shared_head_head or model.output)");
 
-    cur = build_lora_mm(head_w, cur, head_s);
+    cur = build_lora_mm(head_w, cur); // weight scale: get_weight_scale(head_w)
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

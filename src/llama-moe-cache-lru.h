@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace llama_moe_cache_detail {
@@ -28,6 +29,7 @@ namespace llama_moe_cache_detail {
 struct moe_cache_lru {
     static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
     static constexpr float crf_half_life = 128.0f; // tokens
+    static constexpr int   n_decay  = 8192; // the decay of a CRF is 0 for the device from this many tokens on
 
     int32_t n_expert = 0;
     int32_t n_slots  = 0;
@@ -140,20 +142,48 @@ struct moe_cache_lru {
     int32_t key_layer (int32_t key) const { return key / n_expert; }
     int32_t key_expert(int32_t key) const { return key % n_expert; }
 
-    // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
-    int class_of(int32_t key) const {
-        return std::min(n_class - 1, (int) std::log2(crf[key]));
+    // for a CRF >= 1, as after use(): log2 is >= 0 and the cast is the floor
+    static int class_of_crf(float x) {
+        return std::min(n_class - 1, (int) std::log2(x));
     }
 
-    // the CRF of a key, decayed by the time since its last use
-    float decayed_crf(int32_t il, int32_t key) const {
-        return crf[key]*std::exp2(-(clock[il] - last_use[key])/crf_half_life);
+    int class_of(int32_t key) const {
+        return class_of_crf(crf[key]);
+    }
+
+    // the decay of a CRF after d tokens
+    static float decay(int64_t d) {
+        return std::exp2(-d/crf_half_life);
     }
 
     // an unused key gets 1 because crf[key] is 0 prior to first use
+    // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
     void use(int32_t il, int32_t key) {
-        crf[key]      = decayed_crf(il, key) + 1.0f;
+        crf[key]      = std::fma(crf[key], decay(clock[il] - last_use[key]), 1.0f);
         last_use[key] = clock[il];
+    }
+
+    // decay() for d < n_decay, then the least CRF of each class: the device reads them, its exp2 and log2 round differently
+    static std::vector<float> device_tables() {
+        std::vector<float> res(n_decay + n_class);
+        for (int d = 0; d < n_decay; ++d) {
+            res[d] = decay(d);
+        }
+        // log2 rounds up to c for some CRF below 2^c, so search for the least CRF of class c among the floats in [1, 2^n_class]
+        auto bits  = [](float x)    { uint32_t u; memcpy(&u, &x, sizeof(u)); return u; };
+        auto value = [](uint32_t u) { float x;    memcpy(&x, &u, sizeof(x)); return x; };
+        res[n_decay] = 0.0f;
+        for (int c = 1; c < n_class; ++c) {
+            uint32_t lo = bits(1.0f); // class < c
+            uint32_t hi = bits(std::ldexp(1.0f, n_class)); // class >= c
+            while (hi - lo > 1) {
+                const uint32_t mid = lo + (hi - lo)/2;
+                (class_of_crf(value(mid)) >= c ? hi : lo) = mid;
+            }
+            res[n_decay + c] = value(hi);
+        }
+        GGML_ASSERT(std::fma(std::ldexp(1.0f, n_class), decay(n_decay), 1.0f) == 1.0f);
+        return res;
     }
 
     // the experts selected by this plan() must not be evicted, nor the slots this plan() filled already

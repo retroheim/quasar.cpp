@@ -168,6 +168,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q8_CR     = 152, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q5_CR     = 153, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q6_CR     = 154, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_TQ3_4S    = 172, // except 1d tensors (TheTom: 47; ik_llama.cpp uses 135-171)
         // ik_llama.cpp types: ik_llama.cpp's ftype values where they do not collide with the ones above
         // (ik uses 141/142/150/154 for IQ5_K/IQ6_K/IQ5_KS/IQ3_KS, which are taken here: those moved to 160-163)
         LLAMA_FTYPE_MOSTLY_Q6_0     = 135, // except 1d tensors
@@ -187,6 +188,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_IQ2_KT   = 164, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ3_KT   = 165, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ4_KT   = 166, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PQ1_0     = 144, // except 1d tensors (Prism group-64 binary, 1.25 bpw; same value as PrismML)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -503,6 +505,13 @@ extern "C" {
         // ser_min_experts and every other one whose router score is >= ser_thresh * the top score; ser_min_experts < 0 = off
         int32_t ser_min_experts;
         float   ser_thresh;
+
+        // tiered KV cache [EXPERIMENTAL]: keep only the first n_kv_vram_cells cells of each K/V tensor in
+        // device memory and the rest in pinned host memory mapped into the same device range (CUDA VMM), so
+        // the context can be larger than what fits in VRAM. Positions past the line are read over PCIe, only
+        // once a sequence is that deep. Output is identical to an all-device cache. 0 = all in device memory.
+        // Needs flash attention, the same type for K and V, one stream and all offloaded layers on one device.
+        uint32_t n_kv_vram_cells;
     };
 
     struct llama_model_tensor_override {
@@ -534,6 +543,15 @@ extern "C" {
         const int32_t * prune_layers;                               // pointer to layer indices to prune
         size_t max_buf_size;                                        // max bytes of tensor rows kept in memory at once, 0 = default (8 GiB)
         bool estimate_imatrix;                                      // derive an importance estimate from the weights (ik_llama.cpp PR 2862), combined with `imatrix` if given
+        const struct llama_model_imatrix_data * activations;        // pointer to activations data
+        const struct llama_model_imatrix_data * statistics;         // pointer to statistics data
+        const char * const * stats_schema;                          // pointer to statistics schema names
+        float target_bpw;                                           // target bits per weight (bpw)
+        int64_t target_size;                                        // target file size in bytes
+        const char * state_file;                                    // pointer to bpw state file
+        const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
+        ggml_abort_callback abort_callback;                         // callback to abort quantization
+        void * abort_callback_data;                                 // pointer to user data for abort_callback
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -674,6 +692,7 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1421,6 +1440,7 @@ extern "C" {
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
     /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns INT32_MIN on overflow (e.g., detokenization result size exceeds int32_t limit)
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(
