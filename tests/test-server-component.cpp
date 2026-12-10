@@ -3316,7 +3316,8 @@ static void test_trie_insertion(testing & t) {
     const std::string word = "ab\xC3\xA9";
     const int32_t first = trie.insert(word);
     t.assert_true("UTF-8 and raw codepoints share a terminal", first == 0 &&
-            trie.insert(std::vector<uint32_t>{'a', 'b', 0xE9}) == first);
+            trie.insert(std::vector<common_trie::symbol>{
+                common_trie::symbol::codepoint('a'), common_trie::symbol::codepoint('b'), common_trie::symbol::codepoint(0xE9)}) == first);
     t.assert_true("a shorter prefix is partial until inserted", trie.check_at("ab", 0) == common_trie::PARTIAL_MATCH);
     t.assert_true("incomplete sequence keeps the valid prefix", trie.insert("ab\xE2\x82") == 1 &&
             trie.check_at("-ab", 1) == common_trie::COMPLETE_MATCH && trie.insert("ab") == 1);
