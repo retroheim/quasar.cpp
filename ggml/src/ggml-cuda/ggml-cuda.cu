@@ -1445,7 +1445,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
             ggml_backend_cuda_buffer_types[i] = {
                 /* .iface    = */ ggml_backend_cuda_buffer_type_interface,
                 /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
-                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i)},
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i), 1.0, 1, ""},
             };
         }
         ggml_backend_cuda_buffer_type_initialized = true;
@@ -1959,10 +1959,8 @@ ggml_backend_buffer_type_t ggml_backend_cuda_tier_buffer_type(int device, double
     if (it != cache.end()) {
         return it->second;
     }
-    auto * ctx = new ggml_backend_cuda_buffer_type_context{device, name};
-    ctx->vram_frac = std::max(0.0, std::min(1.0, vram_frac));
-    ctx->n_parts   = std::max(1, n_parts);
-    ctx->group     = group ? group : "";
+    auto * ctx = new ggml_backend_cuda_buffer_type_context{device, name, std::max(0.0, std::min(1.0, vram_frac)),
+                                                           std::max(1, n_parts), group ? group : ""};
     auto * buft = new ggml_backend_buffer_type{
         /* .iface    = */ ggml_backend_cuda_buffer_type_interface,
         /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
@@ -5118,8 +5116,6 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             // read src[0] only here: source-less nodes (ARANGE, ...) have src[0] == NULL
-            const bool is_tq_w = (node->src[0]->type == GGML_TYPE_TQ4_1S || node->src[0]->type == GGML_TYPE_TQ3_1S ||
-                                  node->src[0]->type == GGML_TYPE_TQ3_4S);
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs

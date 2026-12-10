@@ -3874,9 +3874,6 @@ static void ggml_cuda_flash_attn_ext_pad72(ggml_backend_cuda_context & ctx, ggml
     CUDA_CHECK(cudaGetLastError());
 }
 
-// ggml-cuda.cu: host-tail staging of tiered buffers (ggml_backend_cuda_tier_buffer_type)
-void * ggml_cuda_tier_stage(int device, const void * ptr, size_t nbytes, cudaStream_t stream);
-
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     const int device = ggml_cuda_get_device();

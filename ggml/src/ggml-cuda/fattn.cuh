@@ -117,3 +117,6 @@ void ggml_cuda_flash_attn_ext_streamed(
     ggml_tensor * dst,
     ggml_cuda_kv_stream_transfer_ring * transfer_ring,
     ggml_cuda_kv_stream_resident_cache * resident_cache);
+
+// ggml-cuda.cu: host-tail staging of tiered buffers (ggml_backend_cuda_tier_buffer_type)
+void * ggml_cuda_tier_stage(int device, const void * ptr, size_t nbytes, cudaStream_t stream);
