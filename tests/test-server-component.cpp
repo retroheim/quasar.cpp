@@ -2722,9 +2722,10 @@ static void test_prometheus_metrics(testing & t) {
     auto fixture = make_metrics_fixture(2);
     fixture.metrics.n_accepted_per_pos[0] = 0;
     const auto text = fixture.to_metrics();
-    t.assert_true("counter help, type and scientific notation preserved", string_starts_with(text,
+    // whole numbers are printed in full (metric_value_str), not rounded to 6 digits by the default stream precision
+    t.assert_true("counter help, type and whole value preserved", string_starts_with(text,
             "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed, excluding cached tokens\n"
-            "# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total 1.23457e+07\n"));
+            "# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total 12345678\n"));
     t.assert_true("seconds and fractional gauges retain their formatting", text.find("\nllamacpp:prompt_seconds_total 0.125\n") != std::string::npos &&
             text.find("\nllamacpp:prompt_tokens_seconds 12\n") != std::string::npos &&
             text.find("\nllamacpp:n_busy_slots_per_decode 1.75\n") != std::string::npos);

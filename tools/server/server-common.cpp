@@ -2464,7 +2464,8 @@ std::string format_rerank_template(
         size_t doc_media) {
     constexpr std::string_view query_tag = "{query}";
     constexpr std::string_view doc_tag = "{document}";
-    const std::string_view marker = query_media || doc_media ? std::string_view(get_media_marker()) : std::string_view();
+    // get_media_marker() returns a std::string by value now: keep the copy, a view of the temporary would dangle
+    const std::string marker = query_media || doc_media ? get_media_marker() : std::string();
     const auto visit = [&](auto emit) {
         for (size_t pos = tmpl.find('{'); pos != std::string_view::npos; pos = tmpl.find('{', pos + 1)) {
             if (tmpl.compare(pos, query_tag.size(), query_tag) == 0) {
