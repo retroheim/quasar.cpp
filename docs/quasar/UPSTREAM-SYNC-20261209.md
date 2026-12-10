@@ -83,6 +83,14 @@ All builds went through `compile-slot` (-j2) on helios.
   - **renamed K**: quasar's kv-mean-center hook named the K that `cpy_k()` writes `k_cache_in-<il>`, renaming the
     model's own post-RoPE `Kcur-<il>` whenever K had no scale, so eval callbacks (upstream's new unscaled-K cases in
     `test-fp8-kv`) read the pre-RoPE K. The tag now sits on a `ggml_cont` copy, built only with an eval callback.
+- **CPU server smoke** on the production flags with Ternary-Bonsai-2-4B-PQ2_0-MTP (qwen35 hybrid, so it runs the kept
+  GDN snapshots and MTP rollback): `-np 2 --kv-unified`, turbo3 K/V for target and draft, `draft-mtp,ngram-mod`,
+  `--spec-draft-n-max 2`, temperature 0. Results:
+  - correct code answers;
+  - draft acceptance 51/56 and 53/64;
+  - the follow-up turn reused 14 cached prompt tokens;
+  - a tool call came back as `get_weather({"city":"Paris"})` with `finish_reason: tool_calls`;
+  - no errors in the server log.
 - **Vulkan** (`ggml-vulkan`, `llama-server`, `test-backend-ops`, all shaders): builds clean.
 - **CUDA sm_86**: these objects compile:
   - `ggml-cuda`, `fusion`, `fattn`, `fattn-tile`, `internal-ops`, `inkling2`, `mmq`, `mmvq`, `mmvf`, `mmf`,
