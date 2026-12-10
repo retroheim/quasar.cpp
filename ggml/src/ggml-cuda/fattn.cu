@@ -3464,9 +3464,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // D=640 (turbo KV padded for GLM-4.7 Flash) only has tile kernels: the PrismML/upstream MMA kernel has no
     // 640 config, and HIP has no 640 tile kernel either (returned NONE above).
-    // The tile path for 640 takes no indexed bias and no kv_rows (the bias and kv_rows paths below have no 640 kernel).
+    // The tile path for 640 takes no indexed bias and no kv_rows (the bias and kv_rows paths below have no 640 kernel),
+    // and like 576 it only has the ncols2 = 4 and 16 variants.
     if (K->ne[0] == 640) {
-        return ggml_flash_attn_ext_bias_is_indexed(dst) || kv_rows ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
+        return ggml_flash_attn_ext_bias_is_indexed(dst) || kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
     // turbo VEC/MMA kernels are instantiated for head dims that are multiples of 64
