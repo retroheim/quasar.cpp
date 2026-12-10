@@ -6,9 +6,11 @@
 extern "C" {
 #endif
 
-#define RPC_PROTO_MAJOR_VERSION    10
+#define RPC_PROTO_MAJOR_VERSION    11
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    5
+// quasar: 1 = upstream 11.0.0 + fork ggml_type ids (TQ3_4S 53, PQ1_0 95, PQ2_0M 96, TURBO2_0 132, ...) and op count 102
+// (fork patch history under major 10: 6: ggml_type 53 is TQ3_4S, TURBO2_0 moved to 132; 7: PQ2_0M 159 -> 96, PQ1_0 = 95)
+#define RPC_PROTO_PATCH_VERSION    1
 
 #ifdef  __cplusplus
 // 102 = upstream 101 + PrismML GATED_DELTA_NET_REPLAY (TheTom TURBO_WHT is expressed with upstream FWHT ops since patch 4)

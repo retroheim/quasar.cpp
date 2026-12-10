@@ -269,7 +269,10 @@ extern "C" {
         GGML_TYPE_Q6_CR   = 50, // Q6_K blocks of a ConvRot-rotated tensor
         GGML_TYPE_TURBO5_0 = 51, // TurboQuant 5-bit KV cache: WHT + 5-bit PolarQuant (runtime-only KV type)
         GGML_TYPE_TURBO6_0 = 52, // TurboQuant 6-bit KV cache: WHT + 6-bit PolarQuant (runtime-only KV type)
-        GGML_TYPE_TURBO2_0 = 53, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant (runtime-only KV type; moved off 43)
+        GGML_TYPE_TQ3_4S  = 53, // TQ3_1S indices, 6-bit half-block scales under one fp16 scale, block_size=128
+        // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant (runtime-only KV type). TheTom numbers it 43, which is
+        // upstream F8_E4M3; 53 is TheTom TQ3_4S (a weight type in GGUFs). 132 is free in every parent.
+        GGML_TYPE_TURBO2_0 = 132,
         // ik_llama.cpp types, at ik_llama.cpp's ids so its GGUFs load unchanged
         // (types with a row scale store row_meta_size bytes in front of each row, see ggml_row_meta_size)
         GGML_TYPE_Q6_0    = 133, // 6.5 bpw, 32-block legacy-style
@@ -293,10 +296,18 @@ extern "C" {
         GGML_TYPE_IQ3_KS  = 156, // 3.1875 bpw, row scale (f16)
         GGML_TYPE_IQ2_KL  = 157, // 2.6875 bpw, row scale (f16)
         GGML_TYPE_IQ1_KT  = 158, // trellis 1-bit, 1.75 bpw, row scale (f32)
-        // Prism min/max (range-scale) Q2_0, group 128, KV-only (PrismML #428). PrismML numbers it 145, which is
-        // ik_llama.cpp IQ2_KS here (a weight type in GGUFs); as a KV-only type its id is never stored in a model file.
-        GGML_TYPE_PQ2_0M  = 159,
-        GGML_TYPE_COUNT   = 160,
+        // 159-161: ik_llama.cpp row-interleaved repacks (Q1_0_G128_R8, PQ2_0_R8, PTQ1_0_R8), refused at load
+
+        // PrismML numbers its newer types 144-145, which are ik_llama.cpp weight types here (IQ4_KS, IQ2_KS).
+        // They take 95-96: below ik_llama.cpp's 97-99, well above upstream's ids (43) and TheTom's (44-53).
+        // Prism Q1_0 binary codec, group 64, a weight type: gguf.cpp maps type 144 in a file whose
+        // general.file_type is PQ1_0 (144 on both sides) to this id.
+        GGML_TYPE_PQ1_0   = 95,
+        // Prism min/max (range-scale) Q2_0, group 128, KV-only (PrismML #428); 159 until 2026-11-25, which is
+        // ik_llama.cpp Q1_0_G128_R8.
+        GGML_TYPE_PQ2_0M  = 96,
+
+        GGML_TYPE_COUNT   = 159,
     };
 
     // [TAG_GGML_PREC]
@@ -358,6 +369,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q8_CR   = 130, // except 1d tensors (29 reserved for upstream F8_E4M3)
         GGML_FTYPE_MOSTLY_Q5_CR   = 131, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q6_CR   = 132, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PQ1_0   = 133, // except 1d tensors (Prism group-64 binary; PrismML: 130 = Q8_CR here)
     };
 
     // available tensor operations:
@@ -650,6 +662,7 @@ extern "C" {
     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
+    GGML_API bool    ggml_needs_scale(enum ggml_type type);
     // TurboQuant KV cache types (TURBO2_0 .. TURBO6_0): runtime-only, WHT-rotated
     GGML_API bool    ggml_is_turbo_type(enum ggml_type type);
     // TurboQuant WHT sign vectors (128 entries; which = 0: s1, 1: s2)
@@ -938,6 +951,7 @@ extern "C" {
             struct ggml_tensor  * a);
 
     // argmax along rows
+    // note: on ties the returned index is implementation-dependent
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
@@ -1369,6 +1383,17 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // matrix multiplication with optional quantization scales
+    // scale_a is F32, either a scalar or one value per output channel.
+    // scale_b is an optional F32 scalar, the quantization scale of b.
+    // Divide b by the scale before quantization, then multiply the matmul result by the scale.
+    GGML_API struct ggml_tensor * ggml_mul_mat_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * scale_a,
+            struct ggml_tensor  * scale_b);
+
     // change the hint of a matrix multiplication
     GGML_API void ggml_mul_mat_set_hint(
             struct ggml_tensor * a,
@@ -1382,6 +1407,17 @@ extern "C" {
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
 
+    // indirect matrix multiplication with optional quantization scales
+    // scale_as: F32, [1], [n_as] or [n_out, n_as], selected by ids
+    // scale_b:  F32, [1] or [n_as], selected by ids
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * scale_as,
+            struct ggml_tensor  * scale_b);
+
     // optional per-expert pointer table for a GGML_OP_MUL_MAT_ID node [EXPERIMENTAL]
     //
     // table: GGML_TYPE_I64 [n_expert] with n_expert == as->ne[2]; entry e is the address of expert e's matrix, laid out
@@ -1393,7 +1429,7 @@ extern "C" {
     // device address space (pinned memory with unified addressing). Entries of experts that no id selects are not read.
     // CPU: a NULL (0) entry means the expert is computed elsewhere, and its output rows are zero; other backends need a
     // valid address for every selected expert (e.g. a matrix of zeros, which gives the same zero rows).
-    // Backends that do not support tables report the op as unsupported. The table is stored as src[3].
+    // Backends that do not support tables report the op as unsupported. The table is stored as src[GGML_MAX_SRC - 1].
     GGML_API void ggml_mul_mat_id_set_expert_table(
             struct ggml_tensor * a,
             struct ggml_tensor * table);
@@ -2355,9 +2391,32 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
-    GGML_API void ggml_flash_attn_ext_add_sinks(
+    GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_sinks(
+            struct ggml_tensor * a,
+            struct ggml_tensor * sinks),
+            "use ggml_flash_attn_ext_set_sinks instead");
+
+    // Add bias[bias_idxs[key, query], head, query] to the mask, in F32.
+    // The bias is added after the KQ scaling.
+    // Queries from all streams are flattened in stream order. Indices must be in [0, bias->ne[0]).
+    // If bias_idxs is NULL, bias is a dense K*Q bias with shape [n_kv, n_batch, n_head_kv, n_stream].
+    GGML_API void ggml_flash_attn_ext_set_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs);
+
+    GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
+            "use ggml_flash_attn_ext_bias_is_indexed instead");
+
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs),
+            "use ggml_flash_attn_ext_set_bias instead");
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
@@ -2704,6 +2763,17 @@ extern "C" {
 
     typedef void (*ggml_custom_op_t)(struct ggml_tensor * dst, int ith, int nth, void * userdata);
 
+    // Internal ops
+    //
+    // With fun == NULL the node is an internal op: userdata must point to a null-terminated string that identifies
+    // an op implemented in the backends (e.g. "ggml_internal_saxpy"). The string must outlive the graph.
+    //
+    // Internal ops work like the regular ops: the CPU backend implements all of them, the other backends report
+    // the ones they implement in supports_op. They are not part of the API and can change or be removed at any time.
+
+#define GGML_INTERNAL_OP_PARAMS 8
+    // the params of an internal op are stored in the op_params of the node, starting at this index
+
     GGML_API struct ggml_tensor * ggml_custom_4d(
             struct ggml_context * ctx,
             enum ggml_type        type,
@@ -2898,12 +2968,14 @@ extern "C" {
     typedef void (*ggml_to_float_t)  (const void  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
     typedef void (*ggml_from_float_t)(const float * GGML_RESTRICT x, void  * GGML_RESTRICT y, int64_t k);
 
+    // TODO: deprecate struct definition from the public API, replace with functions [TAG_GGML_AVOID_PUBLIC_STRUCTS]
     struct ggml_type_traits {
         const char             * type_name;
         int64_t                  blck_size;
         int64_t                  blck_size_interleave; // interleave elements in blocks
         size_t                   type_size;
-        bool                     is_quantized;
+        bool                     is_quantized; // whether it's a block-quantized data-type
+        //bool                     needs_scale; // add this flag in the next update [TAG_GGML_VERSION_MAJOR_UPDATE]
         ggml_to_float_t          to_float;
         ggml_from_float_t        from_float_ref;
         size_t                   row_meta_size; // bytes in front of each row (ik_llama.cpp row-scaled types)
@@ -2926,6 +2998,7 @@ extern "C" {
 
     // threadpool params
     // Use ggml_threadpool_params_default() or ggml_threadpool_params_init() to populate the defaults
+    // TODO: deprecate struct definition from the public API, replace with functions [TAG_GGML_AVOID_PUBLIC_STRUCTS]
     struct ggml_threadpool_params {
         bool                cpumask[GGML_MAX_N_THREADS]; // mask of cpu cores (all-zeros means use default affinity settings)
         int                 n_threads;                   // number of threads

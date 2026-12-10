@@ -647,6 +647,10 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 GGML_LOG_ERROR("%s: key %" PRIi64 " is empty\n", __func__, i);
                 ok = false;
             }
+            if (ok && key.find('\0') != std::string::npos) {
+                GGML_LOG_ERROR("%s: key %" PRIi64 " contains a NUL byte\n", __func__, i);
+                ok = false;
+            }
             if (ok && !seen_keys.insert(key).second) {
                 GGML_LOG_ERROR("%s: duplicate key '%s' for KV pair %" PRIi64 "\n", __func__, key.c_str(), i);
                 ok = false;
@@ -726,6 +730,17 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     // silently decoding them as the wrong type.
     const bool agention_trellis = gguf_find_key(ctx, "agention.trellis.state_bits") != -1;
 
+    // PrismML numbers its PQ1_0 weight type 144, which is ik_llama.cpp IQ4_KS here (GGML_TYPE_PQ1_0 = 95).
+    // Both sides write general.file_type = 144 (LLAMA_FTYPE_MOSTLY_PQ1_0) for a PQ1_0 model, an IQ4_KS model
+    // says 145, so in such a file tensor type 144 is PQ1_0.
+    bool prism_pq1_0 = false;
+    {
+        const int64_t ftype_idx = gguf_find_key(ctx, "general.file_type");
+        if (ftype_idx != -1 && gguf_get_kv_type(ctx, ftype_idx) == GGUF_TYPE_UINT32) {
+            prism_pq1_0 = gguf_get_val_u32(ctx, ftype_idx) == 144;
+        }
+    }
+
     // read the tensor info
     std::unordered_set<std::string> seen_tensor_names;
 
@@ -743,6 +758,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             } catch (std::bad_alloc &) {
                 GGML_LOG_ERROR("%s: encountered bad_alloc error while reading tensor name %" PRIi64 "\n", __func__, i);
                 ok = false;
+            }
+            if (ok && name.find('\0') != std::string::npos) {
+                GGML_LOG_ERROR("%s: tensor name %" PRIi64 " contains a NUL byte\n", __func__, i);
+                ok = false;
+                break;
             }
             if (name.length() >= GGML_MAX_NAME) {
                 GGML_LOG_ERROR("%s: tensor name %" PRIi64 " is too long: %zu >= %d\n", __func__, i, name.length(), GGML_MAX_NAME);
@@ -827,6 +847,9 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 break;
             }
             type_id = gguf_remap_type(quant_dialect, type_id);
+            if (prism_pq1_0 && type_id == 144) {
+                type_id = GGML_TYPE_PQ1_0;
+            }
 
             // check that tensor type is defined and implemented by this build
             if (!gguf_type_is_implemented(type_id)) {
