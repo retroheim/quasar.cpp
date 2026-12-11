@@ -5108,6 +5108,15 @@ inline void kt_values(uint32_t idx, float * y, float scale, int ngroup, bool is_
     }
 }
 
+// without AVX2 these entry points only abort; the compilers then suggest noreturn for each of them
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-noreturn"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=noreturn"
+#endif
+
 #if defined(GGML_KT_PRAGMA)
 // cpuid instead of __builtin_cpu_supports: the latter needs libgcc's __cpu_model, which clang on Windows does not link
 static bool iqk_kt_cpu_ok() {
@@ -5184,6 +5193,12 @@ size_t quantize_iq4_kt(const float * src, void * dst, int64_t nrows, int64_t n_p
         quantize_row_iq4_kt_impl(x, y, n_per_row, imatrix, scales.data(), weights.data());
     });
 }
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 void quantize_row_iq1_kt_ref(const float * GGML_RESTRICT x, block_iq1_kt * GGML_RESTRICT y, int64_t k) {
     quantize_iq1_kt(x, y, 1, k, nullptr);

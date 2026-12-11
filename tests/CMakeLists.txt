@@ -328,7 +328,10 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
-llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
+# calls llama_kv_cache members that are not exported from the Windows DLL
+if (NOT WIN32)
+    llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
+endif()
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
