@@ -539,7 +539,8 @@ if (TARGET gguf-model-data)
 endif()
 
 # tiered expert residency (host tiers)
-llama_build_and_test(test-expert-residency.cpp)
+# the RAM cache is not exported from the llama DLL on Windows, so build it into the test
+llama_build_and_test(test-expert-residency.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-cache.cpp)
 llama_build_and_test(test-mul-mat-id-table.cpp LINK ggml)
 llama_build_and_test(test-ser.cpp ${PROJECT_SOURCE_DIR}/src/llama-ser.cpp LINK ggml)
 target_include_directories(test-ser PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)

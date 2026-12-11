@@ -19,6 +19,10 @@
 #include <thread>
 #include <vector>
 
+// llama-expert-cache.cpp is compiled into this test and logs through llama_log_internal, which libllama does not export on Windows
+void llama_log_internal(ggml_log_level, const char *, ...);
+void llama_log_internal(ggml_log_level, const char *, ...) {}
+
 #if !defined(_WIN32)
 #   include <unistd.h>
 #endif
