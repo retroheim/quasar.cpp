@@ -249,3 +249,6 @@ if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)
 endif()
+
+# speculative.cpp is still on the old llama_batch API (deprecated upstream); migrate to llama_batch_ext, then drop this
+set_source_files_properties(speculative.cpp PROPERTIES COMPILE_OPTIONS -Wno-deprecated-declarations)
