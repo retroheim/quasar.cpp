@@ -509,7 +509,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         model.layers[il].ssm_dt && model.layers[il].ssm_dt->type == GGML_TYPE_F32 &&
         model.layers[il].ssm_a  && model.layers[il].ssm_a->type  == GGML_TYPE_F32) {
         gdn_raw_beta    = beta_raw;
-        gdn_raw_alpha   = ggml_reshape_4d(ctx0, alpha, 1, num_v_heads, n_seq_tokens, n_seqs);
+        // alpha is a strided view of the fused beta/alpha projection, which a reshape cannot take
+        gdn_raw_alpha   = ggml_is_contiguous(alpha)
+            ? ggml_reshape_4d(ctx0, alpha, 1, num_v_heads, n_seq_tokens, n_seqs)
+            : ggml_view_4d(ctx0, alpha, 1, num_v_heads, n_seq_tokens, n_seqs,
+                    alpha->nb[0], alpha->nb[1], alpha->nb[2], 0);
         gdn_raw_dt_bias = model.layers[il].ssm_dt;
         gdn_raw_a       = model.layers[il].ssm_a;
     } else {
