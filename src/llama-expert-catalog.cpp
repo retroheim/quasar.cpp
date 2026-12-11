@@ -159,7 +159,7 @@ std::vector<std::string> llama_expert_catalog::split_paths(const std::string & p
         return { path };
     }
 
-    std::vector<char> buf(PATH_MAX + 64, 0);
+    std::vector<char> buf(path.size() + 64, 0);
     const int32_t n = llama_split_prefix(buf.data(), buf.size(), path.c_str(), 0, n_split);
     if (n <= 0) {
         throw std::runtime_error(format("expert catalog: %s is not the first split of %d", path.c_str(), n_split));
