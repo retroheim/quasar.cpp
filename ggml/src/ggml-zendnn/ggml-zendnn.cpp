@@ -64,7 +64,8 @@ template <> struct ggml_zendnn_block_size<block_q4_0> { static constexpr int64_t
 
 // true when src0 is in a CPU_REPACK layout that ZenDNN reads directly
 static bool ggml_zendnn_is_cpu_repacked(const ggml_tensor * src0) {
-    return src0->buffer != nullptr &&
+    // a null extra means the repack buffer holds ordinary Q4_0 bytes, not a repacked superblock layout
+    return src0->buffer != nullptr && src0->extra != nullptr &&
            ggml_zendnn_buft_is_cpu_repack(src0->buffer->buft) &&
            ggml_zendnn_supports_cpu_repack(src0->type);
 }

@@ -1206,13 +1206,21 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             }
 
             ggml_tensor * Kcur = build_lora_mm(layer.wk, ctx_il);
+            if (layer.wk_b) {
+                Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+            }
             const bool shared_kv = layer.wv == nullptr;
             ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, ctx_il);
+            if (!shared_kv && layer.wv_b) {
+                Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+            }
 
             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+            if (layer.attn_k_norm) {
+                Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+            }
             if (shared_kv) {
                 Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
             }

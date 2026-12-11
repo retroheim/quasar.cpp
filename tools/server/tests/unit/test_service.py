@@ -19,6 +19,9 @@ def create_server():
     global server
     server = ServerPreset.router()
     port = server.server_port
+    # the service refuses a socket in a directory that others can enter
+    os.makedirs("tmp", exist_ok=True)
+    os.chmod("tmp", 0o700)
     server.service_sock = f"tmp/service-{port}.sock"
     server.config_dir = f"tmp/config-{port}"
 
@@ -62,9 +65,25 @@ def _lock_path() -> str:
     return os.path.join(server.config_dir, "llama.cpp", "service.json")
 
 
+def _wait_for_lock(timeout: int = 10) -> dict:
+    # /health answers before the router writes service.json
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with open(_lock_path()) as f:
+                lock = json.load(f)
+            if lock.get("pid") == server.process.pid:
+                return lock
+        except (FileNotFoundError, ValueError):
+            pass
+        time.sleep(0.1)
+    raise AssertionError("service.json was not written")
+
+
 def test_service_status_and_lock():
     global server
     server.start()
+    _wait_for_lock()
     res = server.make_sock_request("GET", "/service/status")
     assert res.status_code == 200
     assert res.body["pid"] == server.process.pid
@@ -89,6 +108,7 @@ def test_service_second_router_is_refused():
     server.start()
     # a second router on the same config dir must not take over the socket, even when it
     # finds no service.json, as in the window between the first one's bind and its lock write
+    _wait_for_lock()
     os.remove(_lock_path())
     other = ServerPreset.router()
     other.server_port = server.server_port + 1
@@ -296,8 +316,14 @@ def test_service_logs():
     assert res.status_code == 200
     _wait_for_status(MODEL, {"loaded"})
 
-    res = server.make_sock_request("GET", f"/service/logs?model={MODEL}")
-    assert res.status_code == 200
+    # loaded does not mean the logger delivered the line yet
+    deadline = time.time() + 10
+    while True:
+        res = server.make_sock_request("GET", f"/service/logs?model={MODEL}")
+        assert res.status_code == 200
+        if "model loaded" in res.body or time.time() > deadline:
+            break
+        time.sleep(0.2)
     assert "model loaded" in res.body
 
     res = server.make_sock_request("GET", "/service/logs")

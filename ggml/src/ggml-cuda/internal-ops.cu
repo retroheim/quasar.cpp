@@ -650,7 +650,9 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+    // the launcher stages the picks in dynamic shared memory without opting in above the 48 KiB default
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
+        op->src[0]->ne[0]*sizeof(int32_t) <= 48*1024 &&
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 

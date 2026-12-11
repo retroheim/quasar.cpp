@@ -314,11 +314,10 @@ and internal `FP32` activation tensors within each HTP subgraph are automaticall
 (`--hex-oplower 1`). If a particular model or workload exhibits accuracy degradation (for example due to large activation
 outliers or `FP16` residual overflow), try stepping down to higher-precision configurations in the following order:
 
-1. `--hex-mm-select 4 --hex-oplower 1`: pure `W8A8` INT HMX everywhere + internal `FP16` lowering (maximum prefill speed)
-2. `--hex-mm-select 3 --hex-oplower 1` (default): hybrid `W8A8` INT HMX (FP16 HMX on post-GLU / `GGML_PREC_F32` projections) + internal `FP16` lowering
-3. `--hex-mm-select 3 --hex-oplower 0`: hybrid `W8A8` INT HMX + `FP32` intermediate activations
-4. `--hex-mm-select 2 --hex-oplower 1`: `FP16` HMX everywhere + internal `FP16` lowering
-5. `--hex-mm-select 2 --hex-oplower 0`: `FP16` HMX everywhere + `FP32` intermediate activations
+1. `--hex-mm-select 3 --hex-oplower 1` (default): hybrid `W8A8` INT HMX (FP16 HMX on post-GLU / `GGML_PREC_F32` projections) + internal `FP16` lowering
+2. `--hex-mm-select 3 --hex-oplower 0`: hybrid `W8A8` INT HMX + `FP32` intermediate activations
+3. `--hex-mm-select 2 --hex-oplower 1`: `FP16` HMX everywhere + internal `FP16` lowering
+4. `--hex-mm-select 2 --hex-oplower 0`: `FP16` HMX everywhere + `FP32` intermediate activations
 
 ## Environment variables
 
@@ -428,7 +427,7 @@ outliers or `FP16` residual overflow), try stepping down to higher-precision con
   - `1`: HVX vector kernels only
   - `2`: FP16 HMX matrix engine (`M > 4`) with HVX decode (`M <= 4`)
   - `3`: Hybrid INT HMX `W8A8` (`uint8` activations x `int8` weights) with FP16 HMX fallback on post-GLU / `GGML_PREC_F32` projections and HVX decode (`M <= 4`) (default; automatically defaults to 2 on multi-session v73 hardware unless overridden)
-  - `4`: Pure INT HMX `W8A8` everywhere (`M > 4`) with HVX decode (`M <= 4`)
+  - `4`: Same selection as `3` (the backend gates both on `>= 3`)
 
 - `GGML_HEXAGON_OPPOLL=N`
   Controls host polling while waiting for HTP opbatch completion (configurable via `--hex-oppoll` in `run.py`):

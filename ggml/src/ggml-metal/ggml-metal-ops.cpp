@@ -4394,6 +4394,11 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
         }
     }
 
+    // the vec kernels do not read K/V row lists; the dense kernels gather the referenced rows
+    if (op->src[5] != nullptr) {
+        return false;
+    }
+
     // use vec kernel if the batch size is small and if the head size is supported
     return (ne01 < 20) && (ne00 % 32 == 0);
 }

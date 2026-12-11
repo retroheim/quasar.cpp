@@ -116,11 +116,6 @@ class Spark2_5DSparkModel(DSparkModel):
                 yield self.format_tensor_name(tensor, bid), value
             return
 
-        if name == "model.embed_tokens.weight":
-            # the block slots after the anchor use the mask token embedding
-            # mask_embd also makes all queries of the block use the SWA window of the anchor
-            n_slots = self.hparams["dflash_config"]["block_size"] - 1
-            mask = data_torch[self.hparams["mask_token_id"]]
-            yield self.format_tensor_name(gguf.MODEL_TENSOR.DSPARK_MASK_EMBD), mask.unsqueeze(0).expand(n_slots, -1).contiguous()
-
+        # shortcut: no mask_embd.weight is emitted, the dflash loader has no runtime support for the mask-slot
+        # embeddings and an unrequested tensor fails the load ("wrong number of tensors"); add both together later
         yield from super().modify_tensors(data_torch, name, bid)

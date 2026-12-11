@@ -324,12 +324,12 @@ void ggml_zdnn_flash_attn_ext(ggml_backend_zdnn_context * ctx, ggml_tensor * dst
         ggml_zdnn_pool_alloc<float> t_host_alloc(ctx->pool, n_rows*d_v);
         ggml_zdnn_pool_alloc<float> m_host_alloc(ctx->pool, n_rows);
         ggml_zdnn_pool_alloc<float> p_host_alloc(ctx->pool, n_rows);
-        ggml_zdnn_pool_alloc<float> l_host_alloc(ctx->pool, n_rows);
+        ggml_zdnn_pool_alloc<double> l_host_alloc(ctx->pool, n_rows); // double: a float loses the log(2) step at large scores
 
         float * t_host = t_host_alloc.get();
         float * m_host = m_host_alloc.get();
         float * p_host = p_host_alloc.get();
-        float * l_host = l_host_alloc.get();
+        double * l_host = l_host_alloc.get();
 
         for (int64_t it = 0; it < n_tiles; it++) {
             const int64_t k0 = it*n_kv_tile;
@@ -339,15 +339,15 @@ void ggml_zdnn_flash_attn_ext(ggml_backend_zdnn_context * ctx, ggml_tensor * dst
             ggml_zdnn_fattn_tile(ctx, dst, q_ztensor, k0, nk, out, m_host, p_host);
 
             for (int64_t r = 0; r < n_rows; r++) {
-                const float l = m_host[r] - logf(p_host[r]);
+                const double l = (double) m_host[r] - log((double) p_host[r]);
                 if (it == 0) {
                     l_host[r] = l;
                     continue;
                 }
 
-                const float l_new = std::max(l_host[r], l) + log1pf(expf(-fabsf(l_host[r] - l)));
-                const float s_old = expf(l_host[r] - l_new);
-                const float s_new = expf(l - l_new);
+                const double l_new = std::max(l_host[r], l) + log1p(exp(-fabs(l_host[r] - l)));
+                const float  s_old = (float) exp(l_host[r] - l_new);
+                const float  s_new = (float) exp(l - l_new);
 
                 float       * o_row = o_host + r*d_v;
                 const float * t_row = t_host + r*d_v;

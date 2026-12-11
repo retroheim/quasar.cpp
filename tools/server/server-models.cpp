@@ -1331,6 +1331,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
                 it->second.subproc->terminate(); // force kill
             }
             inst.shadow = std::move(it->second.shadow);
+            inst.spawning = it->second.spawning;
         }
     }
 
@@ -1366,6 +1367,7 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
         sched->on_measure_exit(name, proc, exit_code);
         return;
     }
+    bool restored = false;
     {
         std::lock_guard<std::mutex> lk(mutex);
         auto it = mapping.find(name);
@@ -1385,7 +1387,12 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
                 name.c_str(), server_model_source_to_string(inst.shadow->source).c_str());
             inst.meta = std::move(*inst.shadow);
             inst.shadow.reset();
+            restored = true;
         }
+    }
+    if (restored) {
+        // the restored entry may have other aliases and capabilities than the spawned one
+        notify_sse("models_reload", "*");
     }
     if (role == SERVER_ROLE_DOWNLOAD) {
         // instance will be cleaned up on next load_models() call
@@ -1469,9 +1476,10 @@ std::string server_models::spawn(const spawn_options & opts) {
     std::string name = opts.name;
     if (name.empty()) {
         common_params p;
-        preset.apply_to_params(p, { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_DOCKER_REPO" });
+        preset.apply_to_params(p, { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_HF_REPO", "LLAMA_ARG_HF_FILE", "LLAMA_ARG_DOCKER_REPO" });
         if (!p.model.hf_repo.empty() && common_download_split_repo_tag(p.model.hf_repo).second.empty()) {
-            // -hf without a tag: add the tag of the file the child will load, so the name matches the cache entry
+            // -hf without a tag: add the tag of the file the child will load, so the name matches the cache entry.
+            // only the name gets it, the child keeps the request's own model selection
             common_download_opts dl_opts;
             dl_opts.bearer_token = base_params.hf_token;
             if (auto it = opts.env.find("HF_TOKEN"); it != opts.env.end()) {
@@ -1482,7 +1490,6 @@ std::string server_models::spawn(const spawn_options & opts) {
                 const std::string tag = plan.primary.path.empty() ? "" : common_download_get_tag(plan.primary.path);
                 if (!tag.empty()) {
                     p.model.hf_repo += ":" + tag;
-                    preset.set_option(ctx_preset, "LLAMA_ARG_HF_REPO", p.model.hf_repo);
                 }
             } catch (const std::exception & e) {
                 SRV_WRN("spawn: cannot resolve the tag of %s: %s\n", p.model.hf_repo.c_str(), e.what());
@@ -1491,6 +1498,10 @@ std::string server_models::spawn(const spawn_options & opts) {
         name = p.model.get_name();
         if (p.model.hf_repo.empty() && p.model.docker_repo.empty() && !p.model.path.empty()) {
             name = std::filesystem::u8path(p.model.path).stem().string();
+        } else if (name.empty() && !p.model.url.empty()) {
+            // -mu: the file name of the URL, without the query
+            std::string url = p.model.url.substr(0, p.model.url.find_first_of("?#"));
+            name = std::filesystem::u8path(url.substr(url.find_last_of('/') + 1)).stem().string();
         }
         if (name.empty()) {
             throw std::invalid_argument("no model specified, use -m or -hf");
@@ -1518,6 +1529,9 @@ std::string server_models::spawn(const spawn_options & opts) {
         return m.is_running() || m.status == SERVER_MODEL_STATUS_DOWNLOADING;
     };
     auto it = mapping.find(name);
+    if (it != mapping.end() && it->second.spawning) {
+        throw std::invalid_argument("model '" + name + "' is already being spawned");
+    }
     if (it != mapping.end() && busy(it->second.meta)) {
         if (!opts.replace) {
             throw std::invalid_argument("model '" + name + "' is already running");
@@ -1528,6 +1542,9 @@ std::string server_models::spawn(const spawn_options & opts) {
         lk.lock();
         wait(lk, name, [&](const server_model_meta & m) { return !busy(m); });
         it = mapping.find(name);
+    }
+    if (it != mapping.end() && it->second.spawning) {
+        throw std::invalid_argument("model '" + name + "' is already being spawned");
     }
 
     // a spawned model that took the name of a listed one gives it back when it exits
@@ -1559,6 +1576,7 @@ std::string server_models::spawn(const spawn_options & opts) {
     inst.subproc = std::make_shared<server_subproc>();
     inst.meta    = std::move(meta);
     inst.shadow  = std::move(shadow);
+    inst.spawning = true;
     mapping[name] = std::move(inst);
     lk.unlock();
 
@@ -1566,18 +1584,28 @@ std::string server_models::spawn(const spawn_options & opts) {
     try {
         load(name);
     } catch (...) {
-        // nothing started: give the name back
+        // nothing started: give the name back; no other spawn can hold the name while this entry is spawning
         std::lock_guard<std::mutex> lk_err(mutex);
         auto it_err = mapping.find(name);
-        if (it_err != mapping.end() && it_err->second.meta.is_spawned() && !it_err->second.meta.is_running()) {
+        if (it_err != mapping.end() && it_err->second.spawning && it_err->second.meta.is_spawned() && !it_err->second.meta.is_running()) {
             if (it_err->second.shadow.has_value()) {
                 it_err->second.meta = std::move(*it_err->second.shadow);
                 it_err->second.shadow.reset();
+                it_err->second.spawning = false;
             } else {
                 mapping.erase(it_err);
             }
+        } else if (it_err != mapping.end()) {
+            it_err->second.spawning = false;
         }
         throw;
+    }
+    {
+        std::lock_guard<std::mutex> lk_ok(mutex);
+        auto it_ok = mapping.find(name);
+        if (it_ok != mapping.end()) {
+            it_ok->second.spawning = false;
+        }
     }
     return name;
 }

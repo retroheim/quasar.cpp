@@ -3,6 +3,7 @@
 #include "binbcast.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 // mul_mat(gate) + mul_mat(up) + GLU: graph shape and tensor properties only. Backend state
 // (weight layout, split buffers, DMMV) is checked by ggml_sycl_op_mul_mat_glu_fused().
@@ -383,6 +384,13 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         }
         // the fused kernel reads/writes rows flat like the unfused pair
         if (!ggml_is_contiguous_rows(rms_norm) || !ggml_is_contiguous_rows(scale)) {
+            return false;
+        }
+        // the fused kernel applies only a non-negative factor, no bias
+        float scale_mul, scale_bias;
+        memcpy(&scale_mul,  (const float *) scale->op_params + 0, sizeof(float));
+        memcpy(&scale_bias, (const float *) scale->op_params + 1, sizeof(float));
+        if (scale_mul < 0.0f || scale_bias != 0.0f) {
             return false;
         }
         return true;

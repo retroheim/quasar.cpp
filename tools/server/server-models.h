@@ -245,6 +245,7 @@ private:
         server_model_meta meta;
         int req_count = 0; // number of active proxy requests
         bool download_stop_requested = false; // a client asked the download to stop (pause or cancel)
+        bool spawning = false; // a spawn request registered this entry and has not finished loading it
 
         // the entry a spawned model took the name of, put back when it exits
         std::optional<server_model_meta> shadow = std::nullopt;

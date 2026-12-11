@@ -2284,8 +2284,13 @@ static __attribute__((noinline)) void fa_build_d_diag_inv_l(struct hmx_fa_contex
     HVX_Vector v_content = Q6_V_vzero();
     for (size_t i = 0; i < n_row_tiles; ++i) {
         if ((i % 2) == 0) {
-            HVX_Vector inv_lo = HVX_OP_MUL_F32(one, hvx_vec_inverse_f32(factx->vtcm_l_vec[i]));
-            HVX_Vector inv_hi = (i + 1 < n_row_tiles) ? HVX_OP_MUL_F32(one, hvx_vec_inverse_f32(factx->vtcm_l_vec[i + 1])) : Q6_V_vzero();
+            HVX_Vector l_lo   = factx->vtcm_l_vec[i];
+            HVX_Vector inv_lo = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(l_lo, Q6_V_vzero()), HVX_OP_MUL_F32(one, hvx_vec_inverse_f32(l_lo)), Q6_V_vzero());
+            HVX_Vector inv_hi = Q6_V_vzero();
+            if (i + 1 < n_row_tiles) {
+                HVX_Vector l_hi = factx->vtcm_l_vec[i + 1];
+                inv_hi          = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(l_hi, Q6_V_vzero()), HVX_OP_MUL_F32(one, hvx_vec_inverse_f32(l_hi)), Q6_V_vzero());
+            }
             v_content = hvx_vec_f32_to_f16(inv_lo, inv_hi);
         } else {
             v_content = Q6_V_vror_VR(v_content, 64);

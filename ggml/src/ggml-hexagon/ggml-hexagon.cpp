@@ -1586,14 +1586,14 @@ struct ggml_hexagon_opbatch {
     }
 
     // caller must ensure the op fits
-    void add_op(const htp_opnode & node, bool save_op = true) {
+    void add_op(const htp_opnode & node, bool save_op = true, bool fusable = true) {
         unsigned int n = n_ops++;
         GGML_ASSERT(n_ops <= n_ops_max);
 
         if (save_op) {
             ops[n] = node;
         }
-        last_op_fusable = save_op;
+        last_op_fusable = save_op && fusable;
         h_ops[n].flags = 0;
 
         if (opt_verbose) {
@@ -2015,7 +2015,8 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) 
         }
     }
 
-    op_batch->add_op(node, opt_profile || (opt_opfusion && allow_fuse));
+    const bool mark_fusable = opt_opfusion && allow_fuse;
+    op_batch->add_op(node, opt_profile || mark_fusable, mark_fusable);
 }
 
 void ggml_hexagon_session::enqueue_mdev_group() {

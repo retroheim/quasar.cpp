@@ -12,12 +12,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <thread>
 
 #if defined(_WIN32)
 #include <windows.h>
 #else
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -83,6 +85,8 @@ std::optional<server_service_lock> server_service_lock::read() {
         lock.port  = json_value(data, "port",  0);
         lock.sock  = json_value(data, "sock",  std::string());
         lock.build = json_value(data, "build", std::string());
+        lock.id    = json_value(data, "id",    std::string());
+        lock.auth  = json_value(data, "auth",  false);
         lock.args  = json_value(data, "args",  std::vector<std::string>());
         return lock;
     } catch (const std::exception & e) {
@@ -100,20 +104,28 @@ void server_service_lock::write() const {
         {"port",  port},
         {"sock",  sock},
         {"build", build},
+        {"id",    id},
+        {"auth",  auth},
         {"args",  args},
     };
     fs_write_atomic(server_service_lock_path(), data.dump(2));
+#if !defined(_WIN32)
+    // the directory is owner-only too, see server_service::init
+    chmod(server_service_lock_path().c_str(), S_IRUSR | S_IWUSR);
+#endif
 }
 
-void server_service_lock::remove(bool force) {
-    if (!force) {
-        auto lock = read();
-        if (!lock.has_value() || lock->pid != server_service_current_pid()) {
-            return;
-        }
+void server_service_lock::remove_pid(int pid) {
+    auto lock = read();
+    if (!lock.has_value() || lock->pid != pid) {
+        return;
     }
     std::error_code ec;
     std::filesystem::remove(server_service_lock_path(), ec);
+}
+
+void server_service_lock::remove() {
+    remove_pid(server_service_current_pid());
 }
 
 server_service_response server_service_request(const std::string & sock, const std::string & method, const std::string & path, const std::string & body) {
@@ -152,6 +164,21 @@ static void res_err(std::unique_ptr<server_http_res> & res, const json & error_d
     res->data = safe_json_to_str({{ "error", error_data }});
 }
 
+#if !defined(_WIN32)
+// the service socket has no API key: whoever can reach it controls the router, so only this user may.
+// fix: tighten the mode of a directory this user owns
+static bool server_service_dir_private(const std::filesystem::path & dir, bool fix) {
+    struct stat st;
+    if (stat(dir.c_str(), &st) != 0 || st.st_uid != geteuid()) {
+        return false;
+    }
+    if ((st.st_mode & (S_IRWXG | S_IRWXO)) == 0) {
+        return true;
+    }
+    return fix && chmod(dir.c_str(), st.st_mode & ~(S_IRWXG | S_IRWXO)) == 0;
+}
+#endif
+
 bool server_service::init(const common_params & params,
                           server_models_routes & models_routes,
                           const std::function<void(server_http_context &)> & register_routes,
@@ -166,6 +193,22 @@ bool server_service::init(const common_params & params,
         return false;
     }
 
+#if !defined(_WIN32)
+    {
+        std::error_code ec_dir;
+        common_create_directories(server_service_dir(), ec_dir);
+        std::filesystem::path sock_dir = std::filesystem::u8path(sock).parent_path();
+        if (sock_dir.empty()) {
+            sock_dir = ".";
+        }
+        const bool own_dir = std::filesystem::equivalent(sock_dir, server_service_dir(), ec_dir);
+        if (!server_service_dir_private(server_service_dir(), true) || (!own_dir && !server_service_dir_private(sock_dir, false))) {
+            SRV_ERR("the service socket has no API key, its directory must be owned by this user and closed to others: %s\n", (own_dir ? server_service_dir() : sock_dir).string().c_str());
+            return false;
+        }
+    }
+#endif
+
     // the mutex makes this process the only service of the config directory before anything binds
     mutex = std::make_unique<common_file_lock>(server_service_mutex_path().string());
     if (!mutex->acquire([]() { return false; })) {
@@ -176,6 +219,11 @@ bool server_service::init(const common_params & params,
     std::error_code ec;
     std::filesystem::remove(std::filesystem::u8path(sock), ec); // left by a service that died
 
+    auth = !params.api_keys.empty();
+    {
+        std::random_device rd;
+        id = std::to_string(((uint64_t) rd() << 32) | rd());
+    }
     params_service = params;
     params_service.hostnames = { sock };
     params_service.api_keys.clear();
@@ -190,7 +238,7 @@ bool server_service::init(const common_params & params,
 
     server_models & models = models_routes.models;
 
-    this->get_status = [&models, &models_routes](const server_http_req &) {
+    this->get_status = [this, &models, &models_routes](const server_http_req &) {
         auto res = std::make_unique<server_http_res>();
         json running = json::array();
         for (const auto & meta : models.get_all_meta()) {
@@ -200,6 +248,8 @@ bool server_service::init(const common_params & params,
         }
         res_ok(res, {
             {"pid",     server_service_current_pid()},
+            {"id",      id},
+            {"auth",    auth},
             {"host",    models_routes.params.hostnames[0]},
             {"port",    models_routes.params.port},
             {"sock",    models_routes.params.service_sock},
@@ -297,6 +347,9 @@ bool server_service::start() {
         SRV_ERR("%s", "failed to start the service socket\n");
         return false;
     }
+#if !defined(_WIN32)
+    chmod(sock.c_str(), S_IRUSR | S_IWUSR);
+#endif
     ctx->is_ready.store(true);
     return true;
 }
@@ -312,8 +365,16 @@ void server_service::write_lock(int port, int argc, char ** argv) {
     lock.port  = port;
     lock.sock  = sock;
     lock.build = llama_build_info();
+    lock.id    = id;
+    lock.auth  = auth;
+    // the record is for a restart: an inline key is not kept, restart needs it again (--api-key-file, LLAMA_API_KEY)
     for (int i = 1; i < argc; i++) {
-        lock.args.push_back(argv[i]);
+        const std::string a = argv[i];
+        if (a == "--api-key") {
+            i++;
+        } else if (!string_starts_with(a, "--api-key=")) {
+            lock.args.push_back(a);
+        }
     }
     lock.write();
     SRV_INF("service listening on unix://%s\n", sock.c_str());

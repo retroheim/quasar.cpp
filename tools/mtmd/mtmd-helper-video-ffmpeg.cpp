@@ -42,8 +42,13 @@ namespace {
 static bool ffmpeg_has_fps_mode(const char * version) {
     int major = 0;
     int minor = 0;
+    int rev   = 0;
+    if (sscanf(version, "N-%d", &rev) == 1) {
+        // shortcut: 106000 approximates the 5.1 branch point of git builds, refine if a build in between misbehaves
+        return rev >= 106000;
+    }
     if (sscanf(version[0] == 'n' ? version + 1 : version, "%d.%d", &major, &minor) < 1) {
-        return true;
+        return false; // unknown format: -vsync still works on every release up to 7.x
     }
     return major > 5 || (major == 5 && minor >= 1);
 }

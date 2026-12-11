@@ -17169,9 +17169,10 @@ uint32_t ggml_vk_fuse_multi_add(ggml_backend_vk_context * ctx, const struct ggml
     }
 
     // The shader currently requires same shapes (but different strides are allowed),
-    // one float type for everything (f32 or bf16), and no misalignment
+    // f32 for everything, and no misalignment. bf16 chains stay unfused: multi_add.comp accumulates in f32
+    // and rounds once, while separate bf16 ADDs round after every add
     const ggml_type t = first_node->type;
-    if (t != GGML_TYPE_F32 && t != GGML_TYPE_BF16) {
+    if (t != GGML_TYPE_F32) {
         num_adds = 0;
     }
     for (int32_t i = 0; i < num_adds; ++i) {

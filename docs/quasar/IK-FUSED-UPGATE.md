@@ -127,9 +127,9 @@ scale loaders). Directory `$EVAL` holds `Qwen3-1.7B-BF16.gguf`, `imat.gguf` and 
 (`<models-dir>/eval`).
 
 ```sh
-EVAL=<models-dir>/eval
+EVAL=/path/to/models/eval   # example; any directory, quote it below if it has spaces
 for Q in IQ4_KS IQ3_K; do
-  ./build-cuda/bin/llama-quantize --imatrix $EVAL/imat.gguf $EVAL/Qwen3-1.7B-BF16.gguf /tmp/q17-$Q.gguf $Q 8
+  ./build-cuda/bin/llama-quantize --imatrix "$EVAL"/imat.gguf "$EVAL"/Qwen3-1.7B-BF16.gguf /tmp/q17-$Q.gguf $Q 8
 done
 
 # A/B, interleaved so clock drift hits both sides; GGML_CUDA_IQK_FUSION touches only the iqk fused paths
@@ -162,10 +162,10 @@ for Q in IQ4_KS IQ3_K; do
   for F in 0 1; do
     echo "== $Q fusion=$F  (default batch: fused MMQ path)"
     GGML_CUDA_IQK_FUSION=$F ./build-cuda/bin/llama-perplexity -m /tmp/q17-$Q.gguf -ngl 99 \
-        --kl-divergence-base $EVAL/ref.kld --kl-divergence -c 512 --chunks 8
+        --kl-divergence-base "$EVAL"/ref.kld --kl-divergence -c 512 --chunks 8
     echo "== $Q fusion=$F  (-b 8 -ub 8: fused mat-vec path)"
     GGML_CUDA_IQK_FUSION=$F ./build-cuda/bin/llama-perplexity -m /tmp/q17-$Q.gguf -ngl 99 \
-        --kl-divergence-base $EVAL/ref.kld --kl-divergence -c 512 --chunks 8 -b 8 -ub 8
+        --kl-divergence-base "$EVAL"/ref.kld --kl-divergence -c 512 --chunks 8 -b 8 -ub 8
   done
 done
 ```
@@ -175,9 +175,9 @@ far the quant is from BF16):
 
 ```sh
 W=wiki.test.raw   # wikitext-2-raw/wiki.test.raw from $EVAL
-GGML_CUDA_IQK_FUSION=0 ./build-cuda/bin/llama-perplexity -m /tmp/q17-IQ4_KS.gguf -ngl 99 -f $EVAL/wikitext-2-raw/$W \
+GGML_CUDA_IQK_FUSION=0 ./build-cuda/bin/llama-perplexity -m /tmp/q17-IQ4_KS.gguf -ngl 99 -f "$EVAL"/wikitext-2-raw/$W \
     -c 512 --chunks 8 --kl-divergence-base /tmp/unfused.kld
-GGML_CUDA_IQK_FUSION=1 ./build-cuda/bin/llama-perplexity -m /tmp/q17-IQ4_KS.gguf -ngl 99 -f $EVAL/wikitext-2-raw/$W \
+GGML_CUDA_IQK_FUSION=1 ./build-cuda/bin/llama-perplexity -m /tmp/q17-IQ4_KS.gguf -ngl 99 -f "$EVAL"/wikitext-2-raw/$W \
     -c 512 --chunks 8 --kl-divergence-base /tmp/unfused.kld --kl-divergence
 ```
 

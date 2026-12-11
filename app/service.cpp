@@ -92,7 +92,8 @@ static int service_run(std::vector<std::string> args, bool detached) {
         setvbuf(stderr, nullptr, _IONBF, 0);
     }
 
-    if (!has_arg(args, "--service-sock")) {
+    // the environment is applied before the arguments, so a default here would override it
+    if (!has_arg(args, "--service-sock") && getenv("LLAMA_ARG_SERVICE_SOCK") == nullptr) {
         args.push_back("--service-sock");
         args.push_back(server_service_default_sock().string());
     }
@@ -117,7 +118,8 @@ static bool check_no_model_args(const std::vector<std::string> & args) {
     return true;
 }
 
-static int service_start(const std::vector<std::string> & args) {
+// expect_auth: the service had an API key on its TCP listener before, a restart must not drop it
+static int service_start(const std::vector<std::string> & args, bool expect_auth = false) {
     if (!check_no_model_args(args)) {
         return 1;
     }
@@ -153,6 +155,11 @@ static int service_start(const std::vector<std::string> & args) {
             try {
                 auto res = server_service_request(lock->sock, "GET", "/service/status");
                 if (res.status == 200) {
+                    if (expect_auth && !json_value(json::parse(res.body), "auth", false)) {
+                        fprintf(stderr, "error: the restarted service has no API key, stopping it\n");
+                        server_service_request(lock->sock, "POST", "/service/stop", "{}");
+                        return 1;
+                    }
                     printf("service started (pid %d), listening on http://%s:%d\n", lock->pid, lock->host.c_str(), lock->port);
                     return 0;
                 }
@@ -172,24 +179,39 @@ static int service_stop() {
     auto lock = server_service_lock::read();
     if (!lock.has_value() || !server_service_running()) {
         printf("service is not running\n");
-        server_service_lock::remove(/* force */ true);
+        if (lock.has_value() && !server_service_running()) {
+            server_service_lock::remove_pid(lock->pid); // left by a service that died
+        }
         return 0;
     }
 
+    // the record and the process holding the lock must be the same service
+    auto is_same = [&lock]() {
+        auto cur = server_service_lock::read();
+        return cur.has_value() && cur->pid == lock->pid && cur->id == lock->id;
+    };
+
     try {
+        auto res = server_service_request(lock->sock, "GET", "/service/status");
+        json status = json::parse(res.body);
+        if (res.status != 200 || json_value(status, "pid", 0) != lock->pid || json_value(status, "id", std::string()) != lock->id) {
+            fprintf(stderr, "error: the service at %s is not the one in the record, not stopping it\n", lock->sock.c_str());
+            return 1;
+        }
         server_service_request(lock->sock, "POST", "/service/stop", "{}");
     } catch (const std::exception & e) {
         fprintf(stderr, "warning: %s\n", e.what());
     }
 
-    for (int i = 0; i < 300 && server_service_running(); i++) {
+    // a successor that took over the lock is not ours to wait for
+    for (int i = 0; i < 300 && server_service_running() && (is_same() || !server_service_lock::read().has_value()); i++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    if (server_service_running()) {
+    if (server_service_running() && is_same()) {
         fprintf(stderr, "service did not stop in time, killing pid %d\n", lock->pid);
         server_service_pid_kill(lock->pid);
     }
-    server_service_lock::remove(/* force */ true);
+    server_service_lock::remove_pid(lock->pid);
     printf("service stopped\n");
     return 0;
 }
@@ -234,11 +256,18 @@ int llama_service(int argc, char ** argv) {
     }
     if (cmd == "restart") {
         auto lock = server_service_lock::read();
+        const bool expect_auth = lock.has_value() && lock->auth && server_service_running();
         if (args.empty() && lock.has_value()) {
             args = lock->args;
         }
-        service_stop();
-        return service_start(args);
+        if (expect_auth && !has_arg(args, "--api-key") && !has_arg(args, "--api-key-file") && getenv("LLAMA_API_KEY") == nullptr && getenv("LLAMA_ARG_API_KEY_FILE") == nullptr) {
+            fprintf(stderr, "error: the service uses an API key and the record does not keep it, pass --api-key-file (or set LLAMA_API_KEY) to restart\n");
+            return 1;
+        }
+        if (service_stop() != 0) {
+            return 1;
+        }
+        return service_start(args, expect_auth);
     }
     if (cmd == "status") {
         return service_status();

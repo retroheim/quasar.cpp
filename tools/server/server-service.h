@@ -31,13 +31,18 @@ struct server_service_lock {
     int         port = 0;
     std::string sock;
     std::string build;
-    std::vector<std::string> args; // the service was started with these, for a restart
+    std::string id;    // one per service start, tells a service from the one that replaced it at the same pid
+    bool        auth = false; // the TCP listener requires an API key
+    // the service was started with these, for a restart; an inline --api-key is never kept
+    std::vector<std::string> args;
 
     // nullopt when there is no lock file or it is unreadable
     static std::optional<server_service_lock> read();
     void write() const;
-    // only when the lock names this process, or force is set
-    static void remove(bool force = false);
+    // only when the lock names this process
+    static void remove();
+    // only when the lock names this pid
+    static void remove_pid(int pid);
 };
 
 // true while a process holds the service mutex
@@ -75,6 +80,8 @@ private:
     std::unique_ptr<common_file_lock> mutex; // held until the process exits
     std::string host; // of the TCP listener, for the lock file
     std::string sock;
+    std::string id;   // of this start, in the lock file and the status
+    bool        auth = false; // the TCP listener has an API key
     std::optional<server_http_context> ctx;
 
     server_http_context::handler_t get_status;

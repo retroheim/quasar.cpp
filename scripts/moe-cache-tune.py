@@ -423,6 +423,8 @@ def model_files(path, shards=()):
         if s == path:
             continue
         j = by_name.get(os.path.basename(s))
+        if j == 0:
+            continue  # the server loads the first file from -m, a shard cannot replace it
         if j is not None:
             backbone[j] = s
         else:

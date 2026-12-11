@@ -13,6 +13,7 @@ void llama_log_internal(ggml_log_level, const char *, ...) {}
 
 #ifdef _WIN32
 #include <io.h>
+#include <process.h>
 #define test_setenv(k, v)  _putenv_s(k, v)
 #define test_unsetenv(k)   _putenv_s(k, "")
 #else
@@ -114,9 +115,16 @@ static void test_decisions() {
 
 static void test_cache_file() {
 #ifdef _WIN32
-    char tmpl[L_tmpnam];
-    CHECK(tmpnam(tmpl) != nullptr);
-    fclose(fopen(tmpl, "w"));
+    // tmpnam can return a drive-root path an ordinary user cannot write, so build the name under TEMP
+    const char * tmp_dir = getenv("TEMP");
+    char tmpl[512];
+    snprintf(tmpl, sizeof(tmpl), "%s\\llama-expert-cost-%d.tmp", tmp_dir ? tmp_dir : ".", (int) _getpid());
+    FILE * tmp_file = fopen(tmpl, "w");
+    CHECK(tmp_file != nullptr);
+    if (tmp_file == nullptr) {
+        return;
+    }
+    fclose(tmp_file);
 #else
     char tmpl[] = "/tmp/llama-expert-cost-XXXXXX";
     const int fd = mkstemp(tmpl);

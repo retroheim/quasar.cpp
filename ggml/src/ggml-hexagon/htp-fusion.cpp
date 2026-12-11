@@ -869,7 +869,7 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
 
 bool htp_fusion_try_fuse(const struct ggml_hexagon_session * sess, struct htp_opnode & prev, const struct htp_opnode & cur) {
     if (!opt_opfusion) return false;
-    if (!cur.fused.empty()) return false;
+    if (!cur.fused.empty() || prev.fused.size() >= HTP_OP_MAX_FUSED) return false;
 
     switch (cur.opcode) {
         case HTP_OP_ADD:
