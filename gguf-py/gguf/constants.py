@@ -223,6 +223,7 @@ class Keys:
         REL_BUCKETS_COUNT            = "{arch}.attention.relative_buckets_count"
         SLIDING_WINDOW               = "{arch}.attention.sliding_window"
         SCALE                        = "{arch}.attention.scale"
+        VALUE_SCALE                  = "{arch}.attention.value_scale"
         OUTPUT_GROUP_COUNT           = "{arch}.attention.output_group_count"
         OUTPUT_LORA_RANK             = "{arch}.attention.output_lora_rank"
         OUTPUT_SCALE                 = "{arch}.attention.output_scale"
@@ -471,6 +472,7 @@ class Keys:
         PROJECTOR_TYPE        = "clip.projector_type"
         HAS_VISION_ENCODER    = "clip.has_vision_encoder"
         HAS_AUDIO_ENCODER     = "clip.has_audio_encoder"
+        HAS_GEN_AUDIO_ENCODER = "clip.has_gen_audio_encoder"
         HAS_LLAVA_PROJECTOR   = "clip.has_llava_projector"
 
     class ClipVision:
@@ -478,6 +480,7 @@ class Keys:
         IMAGE_SIZE            = "clip.vision.image_size"
         IMAGE_MIN_PIXELS      = "clip.vision.image_min_pixels"
         IMAGE_MAX_PIXELS      = "clip.vision.image_max_pixels"
+        IMAGE_INPUT_MAX_PIXELS = "clip.vision.image_input_max_pixels"  # a larger input image is first downscaled to this many pixels
         PREPROC_MIN_TILES     = "clip.vision.preproc_min_tiles"
         PREPROC_MAX_TILES     = "clip.vision.preproc_max_tiles"
         PREPROC_IMAGE_SIZE    = "clip.vision.preproc_image_size"
@@ -799,7 +802,7 @@ class MODEL_ARCH(IntEnum):
     KOKORO           = auto()
     TINY_VOCA        = auto()
     K2HORIZON        = auto()
-    KOLIBRI1         = auto()
+    BIENENELFE1      = auto()
     LIMITE           = auto()
     INKLING2         = auto()
     INKLING2_LOOP    = auto()
@@ -1557,6 +1560,7 @@ class MODEL_TENSOR(IntEnum):
     DSPARK_MARKOV_HEAD_A   = auto()
     DSPARK_MARKOV_HEAD_B   = auto()
     DSPARK_CONFIDENCE_HEAD = auto()
+    FC_NORM                = auto()  # per-feature normalization before fusion
     DSPARK_MARKOV_W1       = auto()  # markov head: prev-token embed
     DSPARK_MARKOV_W2       = auto()  # markov head: bias projection
     DSPARK_CONF_PROJ       = auto()  # confidence head
@@ -1850,7 +1854,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.KOKORO:           "kokoro",
     MODEL_ARCH.TINY_VOCA:        "tiny-voca",
     MODEL_ARCH.K2HORIZON:        "k2-horizon",
-    MODEL_ARCH.KOLIBRI1:         "kolibri1",
+    MODEL_ARCH.BIENENELFE1:      "bienenelfe1",
     MODEL_ARCH.LIMITE:           "limite",
     MODEL_ARCH.INKLING2:         "inkling2",
     MODEL_ARCH.INKLING2_LOOP:    "inkling2_loop",
@@ -2646,6 +2650,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DSPARK_MARKOV_HEAD_A:      "dspark.markov_head_a",
     MODEL_TENSOR.DSPARK_MARKOV_HEAD_B:      "dspark.markov_head_b",
     MODEL_TENSOR.DSPARK_CONFIDENCE_HEAD:    "dspark.confidence_head",
+    MODEL_TENSOR.FC_NORM:                   "fc_norm",
     MODEL_TENSOR.DSPARK_MARKOV_W1:          "markov_w1",
     MODEL_TENSOR.DFLY_LAYER_FUSION:         "layer_fusion",
     MODEL_TENSOR.DFLY_CTX_NORM:             "context_norm",
@@ -6726,6 +6731,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.ATTN_K,
         MODEL_TENSOR.ATTN_V,
         MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GATE,
         MODEL_TENSOR.ATTN_Q_NORM,
         MODEL_TENSOR.ATTN_K_NORM,
         MODEL_TENSOR.ATTN_GATE,
@@ -6768,6 +6774,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.ENC_OUTPUT_NORM,
         MODEL_TENSOR.D2T,
         # optional DSpark heads
+        MODEL_TENSOR.FC_NORM,
         MODEL_TENSOR.DSPARK_MARKOV_W1,
         MODEL_TENSOR.DFLY_LAYER_FUSION,
         MODEL_TENSOR.DFLY_CTX_NORM,
@@ -7386,7 +7393,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_UP_SHEXP,
         MODEL_TENSOR.FFN_DOWN_SHEXP,
     ],
-    MODEL_ARCH.KOLIBRI1: [
+    MODEL_ARCH.BIENENELFE1: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
         MODEL_TENSOR.OUTPUT,

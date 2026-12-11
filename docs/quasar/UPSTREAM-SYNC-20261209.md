@@ -71,7 +71,7 @@ per-expert pointer table. The table now lives in `src[GGML_MAX_SRC - 1]`; every 
 
 ## Validation (CPU and compile checks; nothing ran on a GPU)
 
-All builds went through `compile-slot` (-j2) on helios.
+All builds went through `compile-slot` (-j2) on the AMD host.
 
 - **CPU** (Release, native, tests on): builds clean, ctest 107/107 (the known environment-only tests excluded:
   test-tokenizers-ggml-vocabs, test-jinja-py, test-conversion-fp8, test-kv-cache-scales). Found and fixed on the way:
@@ -110,7 +110,7 @@ All builds went through `compile-slot` (-j2) on helios.
 
 **Carried over from earlier sessions:**
 - The `llama-kv-mean-center` rotation-detection bug (thread #40) is fixed by PrismML 09bd58268, now merged.
-- FortressOS `feat/quasar-cache-disk` is FortressOS's to land.
+- the host config `feat/quasar-cache-disk` is the host config's to land.
 - The ASan/UBSan run from the 11-25 audit is done (above).
 
 ## Open after this sync

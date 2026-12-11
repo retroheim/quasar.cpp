@@ -17,6 +17,7 @@
 #include <vector>
 
 // llama-ser.cpp logs through llama_log_internal, which lives in libllama; this test links only ggml
+void llama_log_internal(ggml_log_level, const char * format, ...);
 void llama_log_internal(ggml_log_level, const char * format, ...) {
     va_list args;
     va_start(args, format);

@@ -9,7 +9,7 @@ What works on which backend, and how sure we are. Status values mean exactly thi
 | **Untested** | Code exists; never built or run here |
 | **No** | Not implemented, or the backend reports the op unsupported and the scheduler falls back |
 
-Everything "Tested" ran on one AMD RDNA4 machine (RX 9070 XT, Vulkan/RADV, Ryzen 9 5950X) and on x86
+Everything "Tested" ran on one AMD RDNA4 machine (RX 9070 XT, Vulkan/RADV, a 16-core AVX2 desktop CPU) and on x86
 CPUs. **No NVIDIA GPU has run any of this code.** The CUDA column is therefore "Compiles" for
 everything we touched (built for `sm_86`; the ik MMQ kernels also for `sm_61`/`70`/`75`/`89`).
 

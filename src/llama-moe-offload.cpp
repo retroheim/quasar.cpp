@@ -22,9 +22,9 @@ public:
     // the ids of the misses the CPU computes from the host experts
     layer begin_layer(const build_ctx & b, int il, ggml_tensor * selected, ggml_tensor * /*weights*/,
             ggml_tensor * /*x*/, int /*gating_op*/, bool weight_before_ffn,
-            ggml_tensor * w_up, ggml_tensor * w_gate, ggml_tensor * w_down, ggml_tensor * w_gate_up) override {
+            ggml_tensor * w_up, ggml_tensor * w_gate, ggml_tensor * w_down, ggml_tensor * w_gate_up, bool biases) override {
         GGML_ASSERT(b.g != nullptr);
-        const llama_moe_cache_lookup lookup = cache.build_lookup(*b.g, { il, w_up, w_gate, w_down, w_gate_up, weight_before_ffn }, selected);
+        const llama_moe_cache_lookup lookup = cache.build_lookup(*b.g, { il, w_up, w_gate, w_down, w_gate_up, weight_before_ffn, biases }, selected);
         layer l;
         l.slots   = lookup.slots;
         l.cpu_ids = lookup.cpu_ids;
@@ -106,7 +106,7 @@ public:
 
     layer begin_layer(const build_ctx & b, int il, ggml_tensor * selected, ggml_tensor * weights,
             ggml_tensor * x, int gating_op, bool /*weight_before_ffn*/,
-            ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *) override {
+            ggml_tensor *, ggml_tensor *, ggml_tensor *, ggml_tensor *, bool /*biases*/) override {
         layer l;
 
         // record the selection of a bound layer (promotion heat, eviction score, lookahead, stream-mode fetch)

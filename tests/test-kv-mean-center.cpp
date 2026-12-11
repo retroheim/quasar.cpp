@@ -81,7 +81,7 @@ static gguf_context_ptr build_llama_gguf_ctx() {
 
     const uint32_t n_embd_head = k_n_embd / k_n_head;
 
-    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llm_arch_name(LLM_ARCH_LLAMA));
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llama_arch_name(LLM_ARCH_LLAMA));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                k_n_vocab);
     ms.add_kv(LLM_KV_CONTEXT_LENGTH,            k_n_ctx);
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          k_n_embd);

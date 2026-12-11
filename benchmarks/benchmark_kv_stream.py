@@ -28,7 +28,6 @@ KV_STREAM_TRACE_RE = re.compile(
 )
 
 
-
 def parse_token_count(value: str) -> int:
     text = value.strip().lower()
     multiplier = 1
@@ -608,8 +607,6 @@ def parse_kv_stream_trace(log_path: Path) -> dict:
         ),
         "stream_repartitions": text.count("adaptive KV partition:"),
     }
-
-
 
 
 def decode_shortfall_tolerance(extra_server_args: list[str]) -> int:

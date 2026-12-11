@@ -2,10 +2,25 @@
 
 #include "llama-expert-cost.h"
 
+// llama-expert-cost.cpp is compiled into this test and logs through llama_log_internal, which libllama does not export on Windows
+void llama_log_internal(ggml_log_level, const char *, ...);
+void llama_log_internal(ggml_log_level, const char *, ...) {}
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#define test_setenv(k, v)  _putenv_s(k, v)
+#define test_unsetenv(k)   _putenv_s(k, "")
+#else
+#include <unistd.h>
+#define test_setenv(k, v)  setenv(k, v, 1)
+#define test_unsetenv(k)   unsetenv(k)
+#endif
 
 static int n_failed = 0;
 
@@ -99,6 +114,18 @@ static void test_decisions() {
 }
 
 static void test_cache_file() {
+#ifdef _WIN32
+    // tmpnam can return a drive-root path an ordinary user cannot write, so build the name under TEMP
+    const char * tmp_dir = getenv("TEMP");
+    char tmpl[512];
+    snprintf(tmpl, sizeof(tmpl), "%s\\llama-expert-cost-%d.tmp", tmp_dir ? tmp_dir : ".", (int) _getpid());
+    FILE * tmp_file = fopen(tmpl, "w");
+    CHECK(tmp_file != nullptr);
+    if (tmp_file == nullptr) {
+        return;
+    }
+    fclose(tmp_file);
+#else
     char tmpl[] = "/tmp/llama-expert-cost-XXXXXX";
     const int fd = mkstemp(tmpl);
     CHECK(fd >= 0);
@@ -106,6 +133,7 @@ static void test_cache_file() {
         return;
     }
     fclose(fdopen(fd, "w"));
+#endif
     const std::string path = tmpl;
 
     const llama_expert_cost_constants c = fixed_constants();
@@ -135,13 +163,13 @@ static void test_cache_file() {
     CHECK(!llama_expert_cost_cache_load(path + ".missing", "key-a", got));
 
     // SKIP returns the defaults for the requested devices and types without measuring or touching the file
-    setenv("LLAMA_EXPERT_COST_SKIP", "1", 1);
+    test_setenv("LLAMA_EXPERT_COST_SKIP", "1");
     llama_expert_cost_bench_params bp;
     bp.types = { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K };
     const llama_expert_cost_constants d = llama_expert_cost_measure(bp, path);
     CHECK(!d.measured);
     CHECK(d.types.size() == 2);
-    unsetenv("LLAMA_EXPERT_COST_SKIP");
+    test_unsetenv("LLAMA_EXPERT_COST_SKIP");
 
     remove(path.c_str());
 }

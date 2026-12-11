@@ -328,7 +328,10 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
-llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
+# calls llama_kv_cache members that are not exported from the Windows DLL
+if (NOT WIN32)
+    llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
+endif()
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
@@ -536,7 +539,8 @@ if (TARGET gguf-model-data)
 endif()
 
 # tiered expert residency (host tiers)
-llama_build_and_test(test-expert-residency.cpp)
+# the RAM cache is not exported from the llama DLL on Windows, so build it into the test
+llama_build_and_test(test-expert-residency.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-cache.cpp)
 llama_build_and_test(test-mul-mat-id-table.cpp LINK ggml)
 llama_build_and_test(test-ser.cpp ${PROJECT_SOURCE_DIR}/src/llama-ser.cpp LINK ggml)
 target_include_directories(test-ser PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
@@ -545,7 +549,8 @@ target_include_directories(test-quant-estimate PRIVATE ${PROJECT_SOURCE_DIR}/src
 llama_build_and_test(test-repack-lossless.cpp LINK ggml)
 llama_build_and_test(test-cuda-graph-prefill.cpp LINK ggml)
 target_include_directories(test-expert-residency PRIVATE ${PROJECT_SOURCE_DIR}/src)
-llama_build_and_test(test-expert-cost.cpp)
+# llama-expert-cost.cpp is not exported from the llama DLL on Windows, so build it into the test
+llama_build_and_test(test-expert-cost.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-cost.cpp LINK ggml)
 target_include_directories(test-expert-cost PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-moe-cache-policy.cpp LINK ggml)
 target_include_directories(test-moe-cache-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)

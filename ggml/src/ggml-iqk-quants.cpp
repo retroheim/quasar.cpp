@@ -912,7 +912,7 @@ inline int best_index_iq3nl(const int8_t * values, float x) {
     ix = iq3nl_index[ix];
     return ix < 8 ? ix : x - values[ix-8] < values[ix-7] - x ? ix-8 : ix-7;
 }
-static const int8_t k_simple_index_iq3nl[128] = {
+[[maybe_unused]] static const int8_t k_simple_index_iq3nl[128] = {
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,
     1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3,3,3,3,
     4,4,4,4,4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,6,6,6,6,6,
@@ -1866,7 +1866,7 @@ inline int best_index_iq4nl(const int8_t * values, float x) {
     ix = iq4nl_index[ix];
     return ix < 16 ? ix : x - values[ix-16] < values[ix-15] - x ? ix-16 : ix-15;
 }
-static const int8_t k_simple_index_iq4nl[256] = {
+[[maybe_unused]] static const int8_t k_simple_index_iq4nl[256] = {
      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3,
      3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5,
@@ -2218,7 +2218,7 @@ inline int best_index_iq5nl(const int8_t * values, float x) {
     ix = iq5nl_index[ix];
     return ix < 32 ? ix : x - values[ix-32] < values[ix-31] - x ? ix-32 : ix-31;
 }
-static const int8_t k_simple_index_iq5nl[256] = {
+[[maybe_unused]] static const int8_t k_simple_index_iq5nl[256] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2,
     2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6,
     6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9,10,10,10,10,10,10,
@@ -3599,6 +3599,7 @@ size_t quantize_iq4_kss(const float * src, void * dst, int64_t nrows, int64_t n_
 #endif
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#include <cpuid.h>
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx2,fma,f16c"))), apply_to = function)
 #else
@@ -5107,11 +5108,34 @@ inline void kt_values(uint32_t idx, float * y, float scale, int ngroup, bool is_
     }
 }
 
+// without AVX2 these entry points only abort; the compilers then suggest noreturn for each of them
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-noreturn"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsuggest-attribute=noreturn"
+#endif
+
+#if defined(GGML_KT_PRAGMA)
+// cpuid instead of __builtin_cpu_supports: the latter needs libgcc's __cpu_model, which clang on Windows does not link
+static bool iqk_kt_cpu_ok() {
+    unsigned eax, ebx, ecx, edx;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & (1u << 12)) || !(ecx & (1u << 29))) { // FMA, F16C
+        return false;
+    }
+    return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & (1u << 5)); // AVX2
+}
+#endif
+
 void iqk_kt_can_quantize(ggml_type type) {
 #if !defined(GGML_KT_SIMD)
-    GGML_ABORT("%s: trellis quantization needs an x86 build with AVX2", ggml_type_name(type));
+    // the type test is always true; it keeps this stub from being flagged -Wmissing-noreturn
+    if (type != GGML_TYPE_COUNT) {
+        GGML_ABORT("%s: trellis quantization needs an x86 build with AVX2", ggml_type_name(type));
+    }
 #elif defined(GGML_KT_PRAGMA)
-    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) {
+    if (!iqk_kt_cpu_ok()) {
         GGML_ABORT("%s: trellis quantization needs a CPU with AVX2, FMA and F16C", ggml_type_name(type));
     }
 #else
@@ -5169,6 +5193,12 @@ size_t quantize_iq4_kt(const float * src, void * dst, int64_t nrows, int64_t n_p
         quantize_row_iq4_kt_impl(x, y, n_per_row, imatrix, scales.data(), weights.data());
     });
 }
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 void quantize_row_iq1_kt_ref(const float * GGML_RESTRICT x, block_iq1_kt * GGML_RESTRICT y, int64_t k) {
     quantize_iq1_kt(x, y, 1, k, nullptr);

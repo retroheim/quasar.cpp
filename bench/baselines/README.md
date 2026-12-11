@@ -19,6 +19,6 @@ only warns on them. Set a real model for meaningful kernel numbers and a failing
 
 Current files:
 
-- `helios-*`: dev box, AMD RX 9070 XT (RDNA4, RADV Vulkan) + CPU, synthetic tiny llama model.
+- `amd-host-*`: dev box, AMD RX 9070 XT (RDNA4, RADV Vulkan) + CPU, synthetic tiny llama model.
   **Provisional:** recorded 2026-11-02 while other builds were loading the CPU (the CPU tg128
   numbers in particular are noise). Re-record with `--update-baselines` on an idle machine.

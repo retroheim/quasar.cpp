@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Expert tiers on aurora: VRAM 64 GB at about 936 GB per second, pinned RAM about 100 GB at 50, Optane about 110 GB at 2, NVMe 4 TB at 5">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Expert tiers on the multi-GPU host: VRAM 64 GB at about 936 GB per second, pinned RAM about 100 GB at 50, Optane about 110 GB at 2, NVMe 4 TB at 5">
 <rect width="1280" height="400" rx="12" fill="#eff1f5"/>
 <g font-family="'JetBrains Mono','Fira Code','SFMono-Regular',Menlo,Consolas,monospace">
 <text x="40" y="46" font-size="20" font-weight="700" fill="#4c4f69">Example rig: where an expert lives on a 3-GPU server</text>
@@ -37,7 +37,7 @@
 <line x1="68" y1="282" x2="68" y2="300" stroke="#9ca0b0" stroke-width="2" stroke-dasharray="3 3"/>
 <rect x="40" y="302" width="56" height="44" rx="8" fill="#7b93c9"/>
 <text x="68" y="330" font-size="16" font-weight="700" fill="#eff1f5" text-anchor="middle">T3</text>
-<text x="112" y="321" font-size="14" font-weight="700" fill="#4c4f69">WD Black NVMe · GGUF read directly</text>
+<text x="112" y="321" font-size="14" font-weight="700" fill="#4c4f69">NVMe · GGUF read directly</text>
 <text x="112" y="340" font-size="12" fill="#7c7f93">everything else · io_uring · O_DIRECT</text>
 <text x="544" y="330" font-size="14" fill="#5c5f77" text-anchor="end">4 TB</text>
 <path d="M560.0,314.0 H677.2 Q681.2,314.0 681.2,318.0 V330.0 Q681.2,334.0 677.2,334.0 H560.0 Z" fill="#7b93c9"/>

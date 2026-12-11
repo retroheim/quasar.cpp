@@ -77,6 +77,11 @@ list(APPEND GGML_SOURCES_ROCM ${SRCS})
 # TurboQuant KV-cache vec instances are always built
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-vec-instance-*turbo*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
+# fattn.cu references the D=512 q8_0 K vec cases for f16/bf16 V unconditionally on HIP
+list(APPEND GGML_SOURCES_ROCM
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/template-instances/fattn-vec-instance-q8_0-f16.cu
+     ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/template-instances/fattn-vec-instance-q8_0-bf16.cu)
+list(REMOVE_DUPLICATES GGML_SOURCES_ROCM)
 
 ggml_add_backend_library(ggml-hip
                          ${GGML_HEADERS_ROCM}

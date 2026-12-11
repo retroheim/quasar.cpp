@@ -111,7 +111,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -148,7 +148,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -2762,7 +2762,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     llama_moe_offload_layer moe_layer;
     if (moe_offload != nullptr) {
         moe_layer = moe_offload->begin_layer(moe_build_ctx(), il, selected_experts, weights, cur, (int) gating_op, weight_before_ffn,
-                up_exps, gate_exps, down_exps, gate_up_exps);
+                up_exps, gate_exps, down_exps, gate_up_exps, up_exps_b || gate_exps_b || gate_up_exps_b);
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
