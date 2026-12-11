@@ -16,7 +16,7 @@
 #include "hvx-quant.h"
 #include "hvx-fa-kernels.h"
 #include "hmx-utils.h"
-#include "hmx-fa-fp16-kernels.h"
+#include "hmx-fa-kernels.h"
 #include "hmx-queue.h"
 
 #include "lightning-indexer-ops.h"
@@ -619,9 +619,9 @@ static void lid_compute_thread(const htp_thread_t * th, unsigned int nth, unsign
     const uint32_t nbm1 = m->nb[1];
     const uint32_t nb1  = dst->nb[1];
 
-    const dma_addr_t k_base = k->data   + lctx->is  * k->nb[3];
-    const dma_addr_t m_base = m->data   + lctx->t0  * nbm1 + lctx->im3 * m->nb[3];
-    const dma_addr_t d_base = dst->data + lctx->t0  * nb1  + lctx->is  * dst->nb[3];
+    const dma_addr_t k_base = k->data + (uint64_t) lctx->is * k->nb[3];
+    const dma_addr_t m_base = m->data + (uint64_t) lctx->t0 * nbm1 + (uint64_t) lctx->im3 * m->nb[3];
+    const dma_addr_t d_base = dst->data + (uint64_t) lctx->t0 * nb1 + (uint64_t) lctx->is * dst->nb[3];
 
     uint8_t * spad_k = lctx->spad_k + ith * HTP_LID_N_BUF * L->size_k_buf;
     uint8_t * spad_m = lctx->spad_m + ith * HTP_LID_N_BUF * L->size_m_buf;
@@ -958,16 +958,20 @@ static uint32_t lid_hmx_in(const struct htp_lid_hmx_context * hctx, const htp_th
         const uint32_t rb = MIN(r1, seg[i].x0 + seg[i].nv);
         if (ra < rb) {
             if (push) {
-                dma_queue_push(dma_q, dma_make_data(hctx->k_raw[g % 2] + ra * L->size_k_raw_row,
-                                                    k->data + S.is * k->nb[3] + (seg[i].kv0 + ra - seg[i].x0) * k->nb[2]),
+                dma_queue_push(dma_q,
+                               dma_make_data(hctx->k_raw[g % 2] + ra * L->size_k_raw_row,
+                                             k->data + (uint64_t) S.is * k->nb[3] +
+                                                 ((uint64_t) seg[i].kv0 + ra - seg[i].x0) * k->nb[2]),
                                L->size_k_raw_row, k->nb[2], k_row_size, rb - ra);
             }
             n++;
         }
         if (ta < tb) {
             if (push) {
-                dma_queue_push(dma_q, dma_make_data(hctx->m[g % 4] + ta * L->size_m_row + seg[i].x0 * sizeof(__fp16),
-                                                    m->data + S.im3 * m->nb[3] + (S.t0 + ta) * m->nb[1] + seg[i].kv0 * sizeof(__fp16)),
+                dma_queue_push(dma_q,
+                               dma_make_data(hctx->m[g % 4] + ta * L->size_m_row + seg[i].x0 * sizeof(__fp16),
+                                             m->data + (uint64_t) S.im3 * m->nb[3] + ((uint64_t) S.t0 + ta) * m->nb[1] +
+                                                 (uint64_t) seg[i].kv0 * sizeof(__fp16)),
                                L->size_m_row, m->nb[1], seg[i].nv * sizeof(__fp16), tb - ta);
             }
             n++;
@@ -1247,8 +1251,9 @@ static __attribute__((noinline)) void lid_hmx_extract(const struct htp_lid_hmx_c
 
         const struct lid_hmx_set S = hctx->sets[seg[i].set];
         dma_queue_push(th->dma_q,
-                       dma_make_data(dst->data + S.is * dst->nb[3] + (S.t0 + ta) * dst->nb[1] + seg[i].kv0 * sizeof(float),
-                                     o_buf + ta * L->size_o_row + seg[i].x0 * sizeof(float)),
+                       dma_make_data(dst->data + (uint64_t) S.is * dst->nb[3] + ((uint64_t) S.t0 + ta) * dst->nb[1] +
+                                         (uint64_t) seg[i].kv0 * sizeof(float),
+                                     o_buf + (size_t) ta * L->size_o_row + (size_t) seg[i].x0 * sizeof(float)),
                        dst->nb[1], L->size_o_row, seg[i].nv * sizeof(float), tb - ta);
     }
 

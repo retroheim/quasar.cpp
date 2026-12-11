@@ -3599,6 +3599,7 @@ size_t quantize_iq4_kss(const float * src, void * dst, int64_t nrows, int64_t n_
 #endif
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#include <cpuid.h>
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx2,fma,f16c"))), apply_to = function)
 #else
@@ -5107,11 +5108,25 @@ inline void kt_values(uint32_t idx, float * y, float scale, int ngroup, bool is_
     }
 }
 
+#if defined(GGML_KT_PRAGMA)
+// cpuid instead of __builtin_cpu_supports: the latter needs libgcc's __cpu_model, which clang on Windows does not link
+static bool iqk_kt_cpu_ok() {
+    unsigned eax, ebx, ecx, edx;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx) || !(ecx & (1u << 12)) || !(ecx & (1u << 29))) { // FMA, F16C
+        return false;
+    }
+    return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & (1u << 5)); // AVX2
+}
+#endif
+
 void iqk_kt_can_quantize(ggml_type type) {
 #if !defined(GGML_KT_SIMD)
-    GGML_ABORT("%s: trellis quantization needs an x86 build with AVX2", ggml_type_name(type));
+    // the type test is always true; it keeps this stub from being flagged -Wmissing-noreturn
+    if (type != GGML_TYPE_COUNT) {
+        GGML_ABORT("%s: trellis quantization needs an x86 build with AVX2", ggml_type_name(type));
+    }
 #elif defined(GGML_KT_PRAGMA)
-    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) {
+    if (!iqk_kt_cpu_ok()) {
         GGML_ABORT("%s: trellis quantization needs a CPU with AVX2, FMA and F16C", ggml_type_name(type));
     }
 #else

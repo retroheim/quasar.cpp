@@ -25,11 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from benchmark_kv_stream import (  # noqa: E402
     Server,
-    clean_server_env,
     context_capacities,
     parse_token_count,
     query_gpu_memory,
-    server_command,
     wait_for_release,
 )
 
@@ -235,7 +233,7 @@ def plot_results(output_dir: Path, rows: dict[int, dict], plt) -> None:
     rbx, rby = trim_trailing_none(x, series("baseline_process_rss_mib"))
     if rbx:
         ram_ax.plot(rbx, rby, color="#9467bd", marker="x", linewidth=2.0, linestyle="--",
-                     label="No streaming (host RSS)")
+                    label="No streaming (host RSS)")
     annotate_oom(ram_ax, contexts, failure)
     ram_ax.set_xlabel("Configured context capacity (Ki tokens)")
     ram_ax.set_ylabel("Server process RSS (MiB)")
