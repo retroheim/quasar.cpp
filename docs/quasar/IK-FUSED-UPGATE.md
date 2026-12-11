@@ -124,10 +124,10 @@ Notes:
 
 Make the models from the BF16 file with the importance matrix (any iqk type works; two cover the per-32 and the per-16
 scale loaders). Directory `$EVAL` holds `Qwen3-1.7B-BF16.gguf`, `imat.gguf` and `ref.kld`
-(`/home/sierfeil/.claude-profiles/profile-4/home/models/eval`).
+(`<models-dir>/eval`).
 
 ```sh
-EVAL=/home/sierfeil/.claude-profiles/profile-4/home/models/eval
+EVAL=<models-dir>/eval
 for Q in IQ4_KS IQ3_K; do
   ./build-cuda/bin/llama-quantize --imatrix $EVAL/imat.gguf $EVAL/Qwen3-1.7B-BF16.gguf /tmp/q17-$Q.gguf $Q 8
 done

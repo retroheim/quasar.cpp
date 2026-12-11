@@ -54,7 +54,7 @@ body:
       label: Hardware
       description: Which CPUs/GPUs are you using?
       placeholder: >
-        e.g. Ryzen 5950X + 2x RTX 4090
+        e.g. Ryzen 16-core AVX2 desktop CPU + 2x RTX 4090
     validations:
       required: true
   - type: textarea

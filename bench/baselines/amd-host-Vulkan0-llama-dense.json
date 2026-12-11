@@ -2,7 +2,7 @@
   "backend": "Vulkan0",
   "commit": "88c30afea",
   "date": "2026-11-02",
-  "host": "helios",
+  "host": "amd-host",
   "model": "llama-dense.gguf",
   "tok_s": {
     "pp512 f16/f16": 156620.51,

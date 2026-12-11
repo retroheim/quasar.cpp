@@ -14,7 +14,7 @@ All ports live on `feat/ik-ports-2026-11` (not pushed, not on `main`). CPU: `cte
 | A2 gguf trellis guard, NVFP4 id guard | in | `test-gguf-ik-compat` |
 | B1 MMQ requant | in, **on** for Q3_K, IQ2_K, IQ3_K (`GGML_CUDA_MMQ_REQUANT=0` opts out); IQ2_XS, IQ2_S, IQ4_K, IQ5_K keep the exact loader | A4000: 386/386 + 150/150; pp512 +3.9%/+8.5%/+7.2% on the three, KLD change -0.05%/+0.28%/-0.51%; IQ2_S/IQ2_XS 2.75x/2.93x of the KLD noise floor (bar 2.5x); IQ4_K/IQ5_K +1.33..+2.78% KLD vs requant off (bar 1.5%) |
 | B2 CPU AVX2 tiles | in, on | CPU tests; 16-thread bench still blocked (C-list) |
-| B3 ring all-reduce, C1 `-sm` compare | not started | needs aurora (2x3090) |
+| B3 ring all-reduce, C1 `-sm` compare | not started | needs the multi-GPU host (2x3090) |
 | B4 CPU R8 GEMM prefill | not started | C3 bench first |
 | B5 `-ser` | in, off unless `-ser` | CPU KLD ordering unique < skip < dup; A4000: auto = `unique`, KLD matches CPU, no Xid; since 2026-11-21 auto = `dup` on CUDA (repeated ids work after upstream #31047), also with the MoE cache / expert residency |
 | B6 fused iqk up/gate | in, **on** (mat-vec and, since the gate, MMQ) | A4000: 84/84, KLD bit-identical, pp512 +4.5..+12.5%, tg128 +4.8..+8.5% |
@@ -190,9 +190,9 @@ agrees with the CPU dequantize (loader and dequantize exactly, vec_dot to 3e-8 r
 
 | # | question | why |
 |---|---|---|
-| C1 | `-sm layer` vs `-sm tensor` (NCCL / internal / P2P, `-ts 24,24,16`) on aurora | decides B3; `llama-moe-cache.cpp:280` throws under TENSOR, so hybrid TP also needs a residency fallback |
+| C1 | `-sm layer` vs `-sm tensor` (NCCL / internal / P2P, `-ts 24,24,16`) on the multi-GPU host | decides B3; `llama-moe-cache.cpp:280` throws under TENSOR, so hybrid TP also needs a residency fallback |
 | C2 | `-muge` runtime up/gate merge | ik #2822: +6–7% PP on 2×3090, but measured against ik's own fmoe; residency keys on separate gate/up tensors |
-| C3 | B4 vs upstream CPU_REPACK on the 5950X | all ik numbers are ik-vs-ik on Zen4 |
+| C3 | B4 vs upstream CPU_REPACK on the 16-core AVX2 desktop CPU | all ik numbers are ik-vs-ik on Zen4 |
 
 ## D. Keep ours / skip (ours equal or better, or not our hardware)
 

@@ -1,4 +1,4 @@
-# MoE offload on helios: first real-model measurements
+# MoE offload on the AMD host: first real-model measurements
 
 Date: 2026-11-03. Branch `feat/bench-moe` from `main` @ `ee4f07324`.
 
@@ -6,7 +6,7 @@ Date: 2026-11-03. Branch `feat/bench-moe` from `main` @ `ee4f07324`.
 
 | | |
 |---|---|
-| Machine | helios: RX 9070 XT 16 GB (Vulkan, RADV), Ryzen 9 5950X (AVX2), 78 GB DDR4 shared with other workloads (11–20 GB free during runs, swap in use) |
+| Machine | the AMD host: RX 9070 XT 16 GB (Vulkan, RADV), a 16-core AVX2 desktop CPU (AVX2), 78 GB DDR4 shared with other workloads (11–20 GB free during runs, swap in use) |
 | Model | Qwen3-30B-A3B-Instruct-2507, unsloth `IQ4_XS` (16.38 GB; 128 experts, 8 active). Bigger than VRAM; IQ4_XS experts take the iqk AVX2 tile path for prefill |
 | Tool | `llama-batched-bench -c 8192 -b 2048 -ub 512 -fa on -npp 512,4096 -ntg 128 -npl 1`, wrapped by `scripts/quasar-bench-moe.sh` (median of 2 reps unless noted, GPU lock held) |
 | Note | `llama-bench` has no `--moe-cache-mib` / residency flags, hence batched-bench. tg is the median of the tg phases after the 512- and 4096-token prompts, so it includes some cache warm-up. |
@@ -69,7 +69,7 @@ cache takes over (22.3 tok/s, same as b-4096).
 Fix, in order: (a) when a layer's GPU cannot read tables, bind that layer's experts on the CPU device so
 the host tiers still apply (a small change to the binding loop in `llama-expert-runtime.cpp`; tried and
 reverted here because of finding 2); (b) Vulkan pointer-table support for `MUL_MAT_ID` (roadmap: Vulkan T0).
-Gain: makes the tiers usable on helios at all; (b) is the prerequisite for anything beating row b.
+Gain: makes the tiers usable on the AMD host at all; (b) is the prerequisite for anything beating row b.
 
 ### 2. Host tiers duplicate the mmap'd model and bypass the page cache
 CPU-only residency with an 8 GB T1 decoded at **0.86 tok/s** (baseline 8.1) with **25 GB** peak RSS,
