@@ -349,7 +349,14 @@ static void ggml_vk_comm_bridge_signal(ggml_backend_vk_comm_context * comm, size
 }
 
 static void ggml_vk_comm_bridge_wait(ggml_backend_vk_comm_context * comm, size_t i, vk_context & c, uint64_t round) {
-    c->s->wait_semaphores.push_back({ comm->devs[i].bridge.go, round });
+    if (comm->private_staging) {
+        // Submit only after the relay has written the peer slots to host memory.
+        const vk_comm_device & d = comm->devs[i];
+        const vk::SemaphoreWaitInfo wait{ {}, 1, &d.bridge.go, &round };
+        GGML_ASSERT(d.ctx->device->device.waitSemaphores(wait, UINT64_MAX) == vk::Result::eSuccess);
+    } else {
+        c->s->wait_semaphores.push_back({ comm->devs[i].bridge.go, round });
+    }
     ggml_vk_comm_barrier_from_host(c);
 }
 

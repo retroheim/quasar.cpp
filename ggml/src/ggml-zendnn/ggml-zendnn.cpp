@@ -133,7 +133,7 @@ static bool ggml_zendnn_matmul(ggml_backend_zendnn_context * ctx, int64_t m, int
         nullptr,            // bias
         0.0f,               // beta
         C, ldc,             // output C[n,m]
-        true,               // is_weights_const
+        !std::is_same_v<TA, block_q4_0>, // unpacked Q4_0 weights can change at the same address
         batch_params,       // batch_params
         params              // params
     );
@@ -324,7 +324,7 @@ static bool ggml_zendnn_group_matmul(ggml_backend_zendnn_context * ctx, int64_t 
     std::vector<int>          lda_v(n_experts, lda);
     std::vector<int>          ldb_v(n_experts, ldb);
     std::vector<int>          ldc_v(n_experts, ldc);
-    std::vector<bool>         is_wei_const(n_experts, true);
+    std::vector<bool>         is_wei_const(n_experts, !std::is_same_v<TA, block_q4_0>);
     std::vector<zendnnl::lowoha::matmul::matmul_params> params(n_experts, base_params);
 
     for (int i = 0; i < n_experts; i++) {
@@ -801,7 +801,7 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
 
             // ZenDNN reads only some CPU_REPACK layouts
             if (weights->buffer && ggml_zendnn_buft_is_cpu_repack(weights->buffer->buft) &&
-                !ggml_zendnn_supports_cpu_repack(weights->type)) {
+                (!ggml_zendnn_supports_cpu_repack(weights->type) || weights->view_src != nullptr)) {
                 return false;
             }
 

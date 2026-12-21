@@ -652,7 +652,8 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
     // the launcher stages the picks in dynamic shared memory without opting in above the 48 KiB default
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
-        op->src[0]->ne[0]*sizeof(int32_t) <= 48*1024 &&
+        op->src[0]->ne[0] <= 48*1024/(int) sizeof(int32_t) &&
+        (op->op_params[GGML_INTERNAL_OP_PARAMS + 1] > 1 || op->ne[0] <= 65535*CUDA_TOP_K_ROWS_BLOCK_SIZE) &&
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 

@@ -372,7 +372,7 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
-    const int block_size = 256;
+    const int block_size = CUDA_TOP_K_ROWS_BLOCK_SIZE;
 
     GGML_ASSERT((n_res + block_size - 1)/block_size <= 65535);
     const dim3 block_dims(block_size, 1, 1);

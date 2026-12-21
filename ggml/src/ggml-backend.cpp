@@ -1255,7 +1255,7 @@ struct ggml_backend_sched {
     int cur_copy;
     int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
-    ggml_backend_event_t input_events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES]; // user inputs uploaded from the host copy
+    ggml_backend_event_t input_events[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
@@ -2369,14 +2369,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 }
 
 // with pipeline parallelism, upload the user inputs of all the splits before submitting them, so a later split does not wait for the host
-static void ggml_backend_sched_upload_user_inputs(ggml_backend_sched_t sched) {
-    // the user writes the inputs of the next graph to the next host copy, so wait until its previous uploads are done
-    const int next_copy = (sched->cur_copy + 1) % sched->n_copies;
-    for (int b = 0; b < sched->n_backends; b++) {
-        if (sched->input_events[b][next_copy] != NULL) {
-            ggml_backend_event_synchronize(sched->input_events[b][next_copy]);
-        }
-    }
+static void ggml_backend_sched_upload_user_inputs(ggml_backend_sched_t sched, ggml_backend_event_t * pending) {
     bool uploaded[GGML_SCHED_MAX_BACKENDS] = { false };
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &sched->splits[split_id];
@@ -2395,8 +2388,14 @@ static void ggml_backend_sched_upload_user_inputs(ggml_backend_sched_t sched) {
         }
     }
     for (int b = 0; b < sched->n_backends; b++) {
-        if (uploaded[b] && sched->input_events[b][sched->cur_copy] != NULL) {
-            ggml_backend_event_record(sched->input_events[b][sched->cur_copy], sched->backends[b]);
+        if (!uploaded[b]) {
+            continue;
+        }
+        pending[b] = sched->input_events[b];
+        if (pending[b]) {
+            ggml_backend_event_record(pending[b], sched->backends[b]);
+        } else {
+            ggml_backend_synchronize(sched->backends[b]);
         }
     }
 }
@@ -2467,10 +2466,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
-
-    if (sched->n_copies > 1) {
-        ggml_backend_sched_upload_user_inputs(sched);
-    }
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2676,8 +2671,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
-                sched->input_events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
+            sched->input_events[b] = ggml_backend_event_new(backends[b]->device);
         }
     }
 
@@ -2696,8 +2691,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
-            ggml_backend_event_free(sched->input_events[b][c]);
         }
+        ggml_backend_event_free(sched->input_events[b]);
         ggml_backend_event_free(sched->prefetch_events[b]);
     }
     ggml_gallocr_free(sched->galloc);
@@ -2802,7 +2797,20 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
-    return ggml_backend_sched_compute_splits(sched);
+    if (sched->n_copies == 1) {
+        return ggml_backend_sched_compute_splits(sched);
+    }
+
+    ggml_backend_event_t pending[GGML_SCHED_MAX_BACKENDS] = {};
+    ggml_backend_sched_upload_user_inputs(sched, pending);
+    const enum ggml_status status = ggml_backend_sched_compute_splits(sched);
+    // Callers can overwrite the host inputs on return. Wait for uploads only.
+    for (int b = 0; b < sched->n_backends; ++b) {
+        if (pending[b]) {
+            ggml_backend_event_synchronize(pending[b]);
+        }
+    }
+    return status;
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {

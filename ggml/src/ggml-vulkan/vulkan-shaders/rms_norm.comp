@@ -168,8 +168,14 @@ void rms_norm(uint num_iters) {
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
                 // The min clamp is a workaround for an Nvidia compiler bug
                 FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + min(col, ncols - 1)]));
+#ifdef DATA_A_BF16
+                value = bf16_to_fp32(fp32_to_bf16(value));
+#endif
                 if (do_multiply) {
                     value *= FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + fastmod(col, p.ne10)]));
+#ifdef DATA_A_BF16
+                    value = bf16_to_fp32(fp32_to_bf16(value));
+#endif
                 }
                 data_d[d_offset + col] = D_TYPE(value);
             }

@@ -195,7 +195,7 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             return false;
         }
 
-        if (!ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
+        if (!ggml_is_contiguous_rows(rms_norm->src[0]) || !ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
             return false;
         }
 
@@ -383,14 +383,14 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             return false;
         }
         // the fused kernel reads/writes rows flat like the unfused pair
-        if (!ggml_is_contiguous_rows(rms_norm) || !ggml_is_contiguous_rows(scale)) {
+        if (!ggml_is_contiguous_rows(rms_norm->src[0]) || !ggml_is_contiguous_rows(rms_norm) || !ggml_is_contiguous_rows(scale)) {
             return false;
         }
         // the fused kernel applies only a non-negative factor, no bias
         float scale_mul, scale_bias;
         memcpy(&scale_mul,  (const float *) scale->op_params + 0, sizeof(float));
         memcpy(&scale_bias, (const float *) scale->op_params + 1, sizeof(float));
-        if (scale_mul < 0.0f || scale_bias != 0.0f) {
+        if (!(scale_mul >= 0.0f) || scale_bias != 0.0f) {
             return false;
         }
         return true;
