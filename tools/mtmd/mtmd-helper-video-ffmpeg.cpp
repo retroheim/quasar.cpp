@@ -37,22 +37,6 @@
 
 namespace {
 
-// ffmpeg 5.1 added -fps_mode, later versions removed -vsync
-// version: as ffprobe reports it, for example "4.4.2-0ubuntu0.22.04.1", "n6.1", or "N-112233-g..." for a git build
-static bool ffmpeg_has_fps_mode(const char * version) {
-    int major = 0;
-    int minor = 0;
-    int rev   = 0;
-    if (sscanf(version, "N-%d", &rev) == 1) {
-        // shortcut: 106000 approximates the 5.1 branch point of git builds, refine if a build in between misbehaves
-        return rev >= 106000;
-    }
-    if (sscanf(version[0] == 'n' ? version + 1 : version, "%d.%d", &major, &minor) < 1) {
-        return false; // unknown format: -vsync still works on every release up to 7.x
-    }
-    return major > 5 || (major == 5 && minor >= 1);
-}
-
 // RAII wrapper for managing subprocess
 struct subprocess_handle {
     struct subprocess_s proc = {};
@@ -150,6 +134,31 @@ float parse_rational(const char * s) {
     return 0.0f;
 }
 
+static bool ffmpeg_has_fps_mode(const std::string & bin, const std::string & version) {
+    int major, minor;
+    const char * v = version.c_str();
+    if (sscanf(*v == 'n' ? v + 1 : v, "%d.%d", &major, &minor) == 2) {
+        return major > 5 || (major == 5 && minor >= 1);
+    }
+
+    // Git snapshots and vendor builds do not have a reliable release number.
+    const char * cmd[] = { bin.c_str(), "-nostdin", "-hide_banner", "-h", "full", nullptr };
+    subprocess_handle help;
+    if (subprocess_create(cmd, subprocess_option_search_user_path | subprocess_option_inherit_environment |
+                              subprocess_option_combined_stdout_stderr, &help.proc) != 0) {
+        return false;
+    }
+    help.created = true;
+    char line[1024];
+    while (fgets(line, sizeof(line), help.stdout_pipe())) {
+        const char * option = line + strspn(line, " \t");
+        if (strncmp(option, "-fps_mode", 9) == 0 && strchr("[: \t\r\n", option[9])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct ffmpeg_video {
     std::string path;
     std::vector<uint8_t> input_buf; // non-empty when opened from a buffer
@@ -209,6 +218,7 @@ struct ffmpeg_video {
             probe_sp.start_feeder(input_buf);
         }
 
+        std::string version;
         int sar_num  = 1;
         int sar_den  = 1;
         int rotation = 0;
@@ -243,11 +253,12 @@ struct ffmpeg_video {
             } else if (strcmp(key, "rotation") == 0) {
                 rotation = atoi(val);
             } else if (strcmp(key, "version") == 0) {
-                has_fps_mode = ffmpeg_has_fps_mode(val);
+                version = val;
             }
         }
 
         probe_sp.stop();
+        has_fps_mode = ffmpeg_has_fps_mode(ffmpeg_bin, version);
 
         // ffmpeg gives frames of the encoded size; the displayed size also has the pixel aspect ratio applied
         src_width  = info.width;
