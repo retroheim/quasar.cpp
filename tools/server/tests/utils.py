@@ -3,6 +3,7 @@
 
 # type: ignore[reportUnusedImport]
 
+import signal
 import subprocess
 import os
 import http.client
@@ -430,7 +431,11 @@ class ServerProcess:
             server_instances.remove(self)
         if self.process:
             print(f"Stopping server with pid={self.process.pid}")
-            self.process.terminate()
+            if self.process.poll() is None:
+                if os.name == "nt" and self.share_console:
+                    self.process.send_signal(signal.CTRL_BREAK_EVENT)
+                else:
+                    self.process.terminate()
             try:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:

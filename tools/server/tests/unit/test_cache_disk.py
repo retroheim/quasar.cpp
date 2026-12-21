@@ -55,6 +55,7 @@ def create_server_preset(preset):
     server.temperature = 0.0
     server.debug = True
     server.server_metrics = True
+    server.share_console = True  # Windows needs CTRL_BREAK_EVENT to flush idle slots on shutdown
     server.cache_disk = cache_dir
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
@@ -174,6 +175,7 @@ def test_cache_disk_shared_dir():
     other.server_port = server.server_port + 1
     other.n_slots = 1
     other.n_ctx = 512
+    other.share_console = True
     other.cache_disk = cache_dir
 
     server.start()
