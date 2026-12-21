@@ -116,6 +116,12 @@ class Spark2_5DSparkModel(DSparkModel):
                 yield self.format_tensor_name(tensor, bid), value
             return
 
-        # shortcut: no mask_embd.weight is emitted, the dflash loader has no runtime support for the mask-slot
-        # embeddings and an unrequested tensor fails the load ("wrong number of tensors"); add both together later
+        if name == "model.embed_tokens.weight":
+            slots = self.hparams["dflash_config"]["block_size"] - 1
+            mask_id = self.hparams["mask_token_id"]
+            if slots < 1 or not 0 <= mask_id < data_torch.shape[0]:
+                raise ValueError("Invalid Spark draft block size or mask token ID")
+            mask = data_torch[mask_id].unsqueeze(0).expand(slots, -1).contiguous()
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.DSPARK_MASK_EMBD), mask
+
         yield from super().modify_tensors(data_torch, name, bid)

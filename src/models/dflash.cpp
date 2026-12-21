@@ -166,6 +166,13 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
     tok_embd        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,       "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
 
+    if (ml->get_tensor_meta("mask_embd.weight")) {
+        if (hparams.dflash_block_size < 2) {
+            throw std::runtime_error("DFlash mask embeddings require a block size of at least 2");
+        }
+        dspark_mask_embd = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"), { n_embd, hparams.dflash_block_size - 1 }, 0);
+    }
+
     // reduced draft vocab (optional): d2t maps draft rows to target token ids
     int64_t n_vocab_draft = n_vocab;
     const struct ggml_tensor * d2t_meta = ml->get_tensor_meta("d2t");
@@ -1302,10 +1309,27 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
 
     // a Hadamard-latent target table gets its inverse transform (the draft borrows it through ctx_other)
-    ggml_tensor * inpL = build_embd_rows(tok_embd, inp_tokens);
-    // upstream #33073: optional norm of the anchor embedding (Inkling-2-Mini DFlash2)
+    // Spark uses the first token as the anchor, then a learned embedding for each remaining slot.
+    const int64_t n_seq = ubatch.n_seqs_unq;
+    const int64_t block = n_seq > 0 ? n_tokens / n_seq : 0;
+    const bool slot_embd = model.dspark_mask_embd && block > 0 && block*n_seq == n_tokens && block <= hparams.dflash_block_size;
+    ggml_tensor * ids = inp_tokens;
+    if (slot_embd && block > 1) {
+        ids = ggml_cont_1d(ctx0, ggml_view_2d(ctx0, inp_tokens, 1, n_seq, block*inp_tokens->nb[0], 0), n_seq);
+    }
+    ggml_tensor * inpL = build_embd_rows(tok_embd, ids);
     if (model.tok_norm) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+    }
+    if (slot_embd && use_iswa) {
+        inp_attn_iswa->self_attn_mask_swa.block_uniform = true;
+    }
+    if (slot_embd && block > 1) {
+        auto * slots = model.dspark_mask_embd;
+        auto * masks = ggml_view_2d(ctx0, slots, n_embd, block - 1, slots->nb[1], 0);
+        masks = ggml_repeat_4d(ctx0, ggml_cast(ctx0, masks, GGML_TYPE_F32), n_embd, block - 1, n_seq, 1);
+        inpL = ggml_concat(ctx0, ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_seq), masks, 1);
+        inpL = ggml_reshape_2d(ctx0, inpL, n_embd, n_tokens);
     }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
