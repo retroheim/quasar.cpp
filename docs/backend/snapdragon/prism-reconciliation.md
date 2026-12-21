@@ -1,5 +1,13 @@
 # Prism Hexagon upstream reconciliation
 
+## Quasar integration
+
+Quasar keeps the newer ggml Hexagon host and DSP together at `d3178706c`, including scaled matmul, FWHT, IQ4_XS, indexed attention bias and channel chunking. It retains local wide-address fixes and ports the compatible Prism DMA fixes from `cefef7c9d`. Build and deploy the host and skeleton together.
+
+The following notes and device results apply only to the original Prism import. They do not qualify the Quasar build.
+
+## Prism import
+
 This integration starts from public Prism commit `d22d403288e4fce2e8b3f344b98e5c8e71575d6e`. The upstream inventory is pinned to `f7c9e791ea1695e3c3ae5912e387d707d37284d3`. PR #513 was already merged at that base; its earlier imports are not new work in this batch.
 
 ## Included changes
