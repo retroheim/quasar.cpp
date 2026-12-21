@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -193,8 +194,7 @@ static int service_start(const std::vector<std::string> & args, bool expect_auth
     return 1;
 }
 
-static int service_stop() {
-    auto lock = server_service_lock::read();
+static int service_stop(const std::optional<server_service_lock> & lock) {
     if (!lock.has_value() || !server_service_running()) {
         printf("service is not running\n");
         return 0;
@@ -278,7 +278,7 @@ int llama_service(int argc, char ** argv) {
         return check_service_args(args) ? service_start(args) : 1;
     }
     if (cmd == "stop") {
-        return service_stop();
+        return service_stop(server_service_lock::read());
     }
     if (cmd == "restart") {
         auto lock = server_service_lock::read();
@@ -298,7 +298,8 @@ int llama_service(int argc, char ** argv) {
         if (!check_service_args(args, lock ? &*lock : nullptr, cwd)) {
             return 1;
         }
-        if (service_stop() != 0) {
+        // A different service may have taken over while we checked the restart arguments.
+        if (service_stop(lock) != 0) {
             return 1;
         }
         return service_start(args, expect_auth, cwd);
