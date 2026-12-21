@@ -864,7 +864,8 @@ static ggml_tensor * qsa_top_k_rows(
              int64_t   n_kv,
              int64_t   n_res,
              int64_t   n_group,
-           ggml_type   type) {
+           ggml_type   type,
+         ggml_tensor * rows = nullptr) {
     GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
     GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
     GGML_ASSERT(blocks->type == GGML_TYPE_I32 && extra->type == GGML_TYPE_I32);
@@ -879,8 +880,8 @@ static ggml_tensor * qsa_top_k_rows(
     const int64_t n_grp1 = (top_k->ne[1] + n_group - 1)/n_group;
     const int64_t ne1    = type == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
 
-    ggml_tensor * args[] = { top_k, score, blocks, extra };
-    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, 4,
+    ggml_tensor * args[] = { top_k, score, blocks, extra, rows };
+    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, rows ? 5 : 4,
             nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
     const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
     memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
@@ -977,7 +978,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         cb(*sel_rows, "indexer_sel_rows", il);
 
         ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
+                inp_kpool->n_kv, n_res, n_group, type_mask, n_group == 1 ? *sel_rows : nullptr); // [n_res, n_groups*n_group]
         cb(sel, "indexer_sel", il);
 
         // probed with the row-list attention: a backend without the op keeps the mask path

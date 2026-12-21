@@ -14263,11 +14263,18 @@ struct test_top_k_rows : public test_top_k_mask {
         const int64_t n_grp1 = (nb + n_group - 1)/n_group;
         const int64_t ne1    = type_res == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
 
-        ggml_tensor * args[] = { top_k, s, blocks, extra };
-        ggml_tensor * out = ggml_custom_4d(ctx, type_res, n_res, ne1, 1, ns, args, 4, nullptr, GGML_N_TASKS_MAX,
-                const_cast<char *>("ggml_internal_top_k_rows"));
-        const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
-        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_tensor * args[] = { top_k, s, blocks, extra, nullptr };
+        auto make_output = [&](ggml_type type) {
+            ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, 1, ns, args, args[4] ? 5 : 4, nullptr, GGML_N_TASKS_MAX,
+                    const_cast<char *>("ggml_internal_top_k_rows"));
+            const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+            memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+            return res;
+        };
+        if (n_group == 1 && type_res != GGML_TYPE_I32) {
+            args[4] = make_output(GGML_TYPE_I32);
+        }
+        ggml_tensor * out = make_output(type_res);
         ggml_set_name(out, "out");
 
         return out;
