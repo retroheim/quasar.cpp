@@ -126,6 +126,7 @@ def measure_leg(
     try:
         time.sleep(args.settle_seconds)
         gpu = query_gpu_memory(args.nvidia_smi, args.gpu_index)
+        assert server.process is not None
         rss_mib = read_process_rss_mib(server.process.pid)
         sysram_mib = read_system_ram_used_mib()
         return {

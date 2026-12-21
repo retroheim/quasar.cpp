@@ -25,6 +25,7 @@ import re
 import struct
 import sys
 from dataclasses import dataclass, field, asdict
+from typing import TypedDict
 
 GIB = 1024 ** 3
 MIB = 1024 ** 2
@@ -88,10 +89,15 @@ QUALITY = {
     "q8_0":    {"kld": 0.001},
 }
 
+class Profile(TypedDict):
+    max_kld: float
+    dense: list[str]
+
+
 # quality profiles: max estimated routed-expert KLD, and the precision ladder for the always-read
 # (dense) part, best first. The dense ladder is walked down only if the dense part would not leave
 # room in VRAM for KV, buffers and a useful expert tier.
-PROFILES = {
+PROFILES: dict[str, Profile] = {
     "aggressive": {"max_kld": 0.15, "dense": ["q6_K", "q5_K", "q4_K", "iq4_ks", "iq3_k"]},
     "balanced":   {"max_kld": 0.06, "dense": ["q8_0", "q6_K", "q5_K", "q4_K", "iq4_ks"]},
     "quality":    {"max_kld": 0.02, "dense": ["q8_0", "q6_K", "q5_K", "q4_K"]},
@@ -252,7 +258,10 @@ def model_from_gguf(path: str) -> Model:
         tc.params += n
         tc.src_bytes += tensor_bytes(shape, ty)
         if cls == "routed":
-            moe_layers.add(int(re.search(r"blk\.(\d+)\.", name).group(1)))
+            layer = re.search(r"blk\.(\d+)\.", name)
+            if layer is None:
+                raise ValueError(f"missing layer number in routed tensor {name}")
+            moe_layers.add(int(layer.group(1)))
             n_exp = shape[2] if len(shape) >= 3 else 1
             expert_params += n / max(1, n_exp)
             tc.per_token += n / max(1, n_exp) * max(1, n_used)
@@ -506,7 +515,7 @@ def plan(model: Model, hw: dict, profile: str, ctx: int, n_parallel: int, cpu_ra
     prof = PROFILES[profile]
     warnings = []
     if model.ternary and not model.is_moe:
-        prof = dict(prof, dense=["source"])
+        prof = Profile(max_kld=prof["max_kld"], dense=["source"])
     # dense precision: best rung that leaves >= 20% of VRAM for KV + experts (MoE) / fits (dense)
     vram_total = sum(g["vram_gib"] for g in hw["gpus"]) * GIB
     dense_type = prof["dense"][-1]

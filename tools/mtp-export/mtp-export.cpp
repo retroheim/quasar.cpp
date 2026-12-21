@@ -8,7 +8,7 @@
 //   llama-mtp-export -m model.gguf -i seqs.i32 -o prefix [-c n_ctx] [-b n_batch]
 // seqs.i32: repeated records of int32 n followed by n int32 token ids. Writes prefix.h (f16), prefix.tok (i32),
 // prefix.tgt (i32), prefix.idx (int64 start offset of each sequence, plus the total at the end).
-#include "llama.h"
+#include "llama-cpp.h"
 #include "ggml.h"
 #include "../../src/llama-ext.h"
 
@@ -73,7 +73,7 @@ int main(int argc, char ** argv) {
     FILE * fi = fopen((out_prefix + ".idx").c_str(), "wb");
     if (!fh || !ft || !fg || !fi) { fprintf(stderr, "cannot write outputs\n"); return 1; }
 
-    llama_batch batch = llama_batch_init(n_batch, 0, 1);
+    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
     std::vector<ggml_fp16_t> hrow(n_embd);
     int64_t total = 0;
     for (size_t si = 0; si < seqs.size(); ++si) {
@@ -82,15 +82,16 @@ int main(int argc, char ** argv) {
         llama_memory_clear(llama_get_memory(ctx), true);
         for (size_t p0 = 0; p0 < s.size(); p0 += n_batch) {
             const int n = (int) std::min<size_t>(n_batch, s.size() - p0);
-            batch.n_tokens = n;
+            llama_batch_ext_clear(batch.get());
             for (int i = 0; i < n; ++i) {
-                batch.token[i]     = s[p0 + i];
-                batch.pos[i]       = (llama_pos) (p0 + i);
-                batch.n_seq_id[i]  = 1;
-                batch.seq_id[i][0] = 0;
-                batch.logits[i]    = 1;
+                const llama_pos pos = (llama_pos) (p0 + i);
+                const int idx = llama_batch_ext_add_token(batch.get(), 0, s[p0 + i]);
+                if (idx < 0 || !llama_batch_ext_set_pos(batch.get(), idx, &pos) || !llama_batch_ext_set_output_logits(batch.get(), idx, true)) {
+                    fprintf(stderr, "cannot add token at seq %zu pos %d\n", si, pos);
+                    return 1;
+                }
             }
-            if (llama_decode(ctx, batch) != 0) { fprintf(stderr, "decode failed at seq %zu pos %zu\n", si, p0); return 1; }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) { fprintf(stderr, "decode failed at seq %zu pos %zu\n", si, p0); return 1; }
             for (int i = 0; i < n; ++i) {
                 const float * h = llama_get_embeddings_nextn_ith(ctx, i);
                 const float * l = llama_get_logits_ith(ctx, i);
@@ -111,7 +112,7 @@ int main(int argc, char ** argv) {
     }
     fwrite(&total, 8, 1, fi);
     fclose(fh); fclose(ft); fclose(fg); fclose(fi);
-    llama_batch_free(batch);
+    batch.reset();
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();

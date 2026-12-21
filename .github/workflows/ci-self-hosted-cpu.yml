@@ -46,6 +46,7 @@ env:
 
 jobs:
   cpu-x64-high-perf:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
 
     steps:

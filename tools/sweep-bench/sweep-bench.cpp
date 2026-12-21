@@ -29,24 +29,6 @@ struct sweep_opts {
     bool batch_warmup = false;
 };
 
-// local llama_batch helpers (common_batch_clear/add were replaced upstream by the common_batch class)
-static void common_batch_clear(llama_batch & batch) {
-    batch.n_tokens = 0;
-}
-
-static void common_batch_add(llama_batch & batch, llama_token id, llama_pos pos,
-                             const std::vector<llama_seq_id> & seq_ids, bool logits) {
-    GGML_ASSERT(batch.seq_id[batch.n_tokens] && "llama_batch size exceeded");
-    batch.token   [batch.n_tokens] = id;
-    batch.pos     [batch.n_tokens] = pos;
-    batch.n_seq_id[batch.n_tokens] = seq_ids.size();
-    for (size_t i = 0; i < seq_ids.size(); ++i) {
-        batch.seq_id[batch.n_tokens][i] = seq_ids[i];
-    }
-    batch.logits  [batch.n_tokens] = logits;
-    batch.n_tokens++;
-}
-
 // Strip sweep-bench-specific flags from argv so common_params_parse does not see them.
 // Returns the remaining argc; argv is rewritten in place.
 static int extract_sweep_opts(int argc, char ** argv, sweep_opts & out) {
@@ -156,19 +138,10 @@ int main(int argc, char ** argv) {
     const uint32_t n_kv_max = llama_n_ctx(ctx);
     llama_memory_t memory   = llama_get_memory(ctx);
 
-    auto decode_helper = [](llama_context * ctx, llama_batch & batch, int32_t n_batch) {
-        for (int32_t i = 0; i < (int32_t) batch.n_tokens; i += n_batch) {
-            const int32_t n_tokens = std::min(n_batch, (int32_t)(batch.n_tokens - i));
-            llama_batch batch_view = {
-                n_tokens,
-                batch.token    + i,
-                nullptr,
-                batch.pos      + i,
-                batch.n_seq_id + i,
-                batch.seq_id   + i,
-                batch.logits   + i,
-            };
-            const int ret = llama_decode(ctx, batch_view);
+    auto decode_helper = [](llama_context * ctx, common_batch & batch, int32_t n_batch) {
+        for (int32_t i = 0; i < batch.size(); i += n_batch) {
+            const int32_t n_tokens = std::min(n_batch, batch.size() - i);
+            const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(i, n_tokens));
             if (ret != 0) {
                 LOG_ERR("failed to decode batch, n_batch=%d ret=%d\n", n_batch, ret);
                 return false;
@@ -192,22 +165,22 @@ int main(int argc, char ** argv) {
         LOG("|%6s-|-%6s-|-%6s-|-%8s-|-%8s-|-%8s-|-%8s-|\n", "------", "------", "------", "--------", "--------", "--------", "--------");
     }
 
-    llama_batch batch = llama_batch_init(n_kv_max, 0, 1);
+    common_batch batch(ctx);
 
     if (params.warmup) {
-        common_batch_add(batch, bos, 0, { 0 }, false);
+        batch.add(bos, 0, 0, false);
         if (!decode_helper(ctx, batch, cparams.n_batch)) return 1;
     }
     if (sopts.batch_warmup) {
         llama_memory_seq_rm(memory, 0, params.n_ubatch, -1);
-        common_batch_clear(batch);
+        batch.clear();
         for (int32_t i = 0; i < params.n_ubatch; ++i) {
-            common_batch_add(batch, std::rand() % n_vocab, i, { 0 }, false);
+            batch.add(std::rand() % n_vocab, i, 0, false);
         }
         if (!decode_helper(ctx, batch, cparams.n_ubatch)) return 1;
     }
 
-    common_batch_clear(batch);
+    batch.clear();
     llama_memory_clear(memory, true);
     llama_perf_context_reset(ctx);
 
@@ -220,8 +193,8 @@ int main(int argc, char ** argv) {
         for (int irep = 0; irep < nrep; ++irep) {
             llama_memory_seq_rm(memory, 0, n_kv, -1);
             for (uint32_t i = 0; i < tg; ++i) {
-                common_batch_clear(batch);
-                common_batch_add(batch, std::rand() % n_vocab, n_kv + i, { 0 }, true);
+                batch.clear();
+                batch.add(std::rand() % n_vocab, n_kv + i, 0, true);
                 if (!decode_helper(ctx, batch, cparams.n_batch)) return 1;
             }
         }
@@ -231,11 +204,10 @@ int main(int argc, char ** argv) {
         const int64_t t_pp_start = ggml_time_us();
         for (int irep = 0; irep < nrep; ++irep) {
             llama_memory_seq_rm(memory, 0, n_kv, -1);
-            common_batch_clear(batch);
+            batch.clear();
             for (uint32_t i = 0; i < pp; ++i) {
-                common_batch_add(batch, std::rand() % n_vocab, n_kv + i, { 0 }, false);
+                batch.add(std::rand() % n_vocab, n_kv + i, 0, i + 1 == pp);
             }
-            batch.logits[batch.n_tokens - 1] = true;
             if (!decode_helper(ctx, batch, cparams.n_batch)) return 1;
         }
         const int64_t t_pp_end = ggml_time_us();
@@ -261,7 +233,6 @@ int main(int argc, char ** argv) {
     }
 
     llama_perf_context_print(ctx);
-    llama_batch_free(batch);
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();

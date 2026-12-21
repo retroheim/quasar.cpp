@@ -22,3 +22,10 @@ unresolved-reference = "ignore"
 import-not-found = "ignore"
 missing-attribute = "ignore"
 missing-union-attribute = "ignore"
+
+# Optional audio runtime dependencies are installed separately.
+[[overrides]]
+include = ["./examples/drama3/check_runtime.py", "./examples/drama3/encode_reference.py", "./examples/drama3/external_audio.py"]
+
+[overrides.rules]
+import-not-found = "ignore"

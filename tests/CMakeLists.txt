@@ -472,6 +472,7 @@ endif()
 
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
+    llama_build_and_test(test-turbo-set-rows.cpp LABEL "turbo" LINK ggml)
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     # the test reads the TQ3_1S block layout and the int8 centroid table from here
@@ -522,7 +523,6 @@ target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 # TurboQuant WHT round-trip test (links ggml turbo codec symbols via llama)
 llama_build_and_test(test-turbo-quant.c LABEL "turbo")
-llama_build_and_test(test-turbo-set-rows.cpp LABEL "turbo")
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
@@ -555,5 +555,5 @@ target_include_directories(test-expert-cost PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-moe-cache-policy.cpp LINK ggml)
 target_include_directories(test-moe-cache-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-cpu-workbuf.cpp LINK ggml)
-llama_build_and_test(test-expert-prefetch.cpp)
+llama_build_and_test(test-expert-prefetch.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-prefetch.cpp)
 target_include_directories(test-expert-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src)

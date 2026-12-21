@@ -85,7 +85,7 @@ def main():
             groups.setdefault((layer, projection), {})[expert] = entry
     if set(groups) != {(layer, projection) for layer in range(2, model.block_count - 2) for projection in ("gate_proj", "up_proj", "down_proj")}:
         raise ValueError("Missing packed interior expert group")
-    receipts = []
+    receipts: list[dict] = []
     pool = ExitStack()
     readers = {shard: pool.enter_context(safe_open(args.candidate / shard, framework="pt", device="cpu")) for shard in {entry["shard"] for entry in entries}}
 
@@ -116,11 +116,11 @@ def main():
         original_name = entry["name"]
         if entry["format"] in PACKED or original_name in consumed:
             continue
-        routed = FishOmniBackboneModel.filter_tensors((original_name, lambda: None))
+        routed = FishOmniBackboneModel.filter_tensors((original_name, lambda: tensor(entry)))
         if routed is None:
             continue
-        name = routed[0]
-        value = tensor(entry)
+        name, load = routed
+        value = load()
         if entry["format"] == "fp8_e4m3":
             scale = tensor(entry_map[entry["source_scale_tensor"]]).float()
             if value.dtype != torch.float8_e4m3fn or not torch.isfinite(scale).all() or not (scale > 0).all():
@@ -153,7 +153,7 @@ def main():
     actual = {item.name: item for item in reader.tensors}
     for receipt in receipts:
         item = actual[receipt["name"]]
-        if item.tensor_type.name != receipt["type"] or hashlib.sha256(item.data).hexdigest() != receipt["packed_sha256"]:
+        if item.tensor_type.name != receipt["type"] or hashlib.sha256(item.data.data).hexdigest() != receipt["packed_sha256"]:
             raise ValueError(f"Packed round-trip bytes differ: {receipt['name']}")
     args.output.with_suffix(".import.json").write_text(json.dumps({"scope": "backbone_only", "packed_byte_roundtrip": receipts, "bytes": args.output.stat().st_size, "protected_expert_runtime_format": "BF16 expanded from original FP8 blocks; no Q8 requantization", "speech_quality": "pending"}, indent=2) + "\n")
 

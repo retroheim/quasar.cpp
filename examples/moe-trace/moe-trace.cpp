@@ -101,7 +101,8 @@ int main(int argc, char ** argv) {
     const int step = params.n_ubatch > 0 ? params.n_ubatch : 512;
     for (size_t i = 0; i < tokens.size(); i += step) {
         const int n = (int) std::min((size_t) step, tokens.size() - i);
-        if (llama_decode(ctx, llama_batch_get_one(tokens.data() + i, n))) {
+        common_batch batch = common_batch_get_one(ctx, tokens.data() + i, n);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             LOG_ERR("%s: decode failed at token %zu\n", __func__, i);
             return 1;
         }
@@ -121,7 +122,8 @@ int main(int argc, char ** argv) {
         if (llama_vocab_is_eog(vocab, best)) {
             break;
         }
-        if (llama_decode(ctx, llama_batch_get_one(&best, 1))) {
+        common_batch batch = common_batch_get_one(ctx, &best, 1);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             break;
         }
         if ((i + 1) % 8 == 0) {
