@@ -319,9 +319,11 @@ The service is the router with a second `server_http_context` bound to a UNIX so
 - the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins
 - the model is registered with `SERVER_MODEL_SOURCE_SPAWNED`, a reload keeps it while it runs. It is evicted like any other model: `mark_evicted()` sets `meta.evicted`, so `on_child_exit()` keeps the spawned entry (args, cwd, env) instead of restoring the shadow, and a reload keeps it too
 - if an entry of that name exists (for ex. the cached model), it is kept in `instance_t::shadow` and restored by `on_child_exit()`
-- the cwd and the whitelisted env of the request are stored in the meta (`spawn_cwd`, `spawn_env`) and applied by `load()`, so a later autoload of the same entry runs it the same way
+- the cwd and the whitelisted env of the request are stored in the meta (`spawn_cwd`, `spawn_env`) and used for both memory measurement and model loading
 
-Security of the socket: it has no API key, so the filesystem is the access control. `server_service::init()` refuses to start unless the socket's directory is owned by the user and closed to group and others (it tightens the config directory itself), and the socket and `service.json` are mode 0600. `service.json` never keeps an inline `--api-key`; `service.json` records `auth` (the TCP listener has a key) and an `id` per start. `llama service restart` replays the recorded args, so it refuses when the service had a key that is not given again (`--api-key-file` or `LLAMA_API_KEY`), and stops a restarted service that came up without one. `llama service stop` checks that `/service/status` has the pid and `id` of the record before it stops, kills or removes anything.
+The socket has no API key. On POSIX, the service restricts its config directory to the owner, requires a private socket directory, and sets mode 0600 on the socket and record. On Windows, both directories must be owned by the current user and grants are restricted to that user, SYSTEM and Administrators. The socket routes do not use the TCP API prefix.
+
+The service record omits inline API keys, HF tokens and connect codes. Restart replays the saved arguments from the original working directory. If the saved record requires authentication, even after a crash, the replacement must load an API key before binding. The CLI checks the recorded PID and instance ID before stopping the service and sends the ID with the stop request.
 
 A spawn marks its entry `instance_t::spawning` until `load()` returns, and a second spawn of that name is refused meanwhile, so the rollback of a failed spawn only touches its own entry.
 

@@ -250,7 +250,6 @@ private:
         // the entry a spawned model took the name of, put back when it exits
         std::optional<server_model_meta> shadow = std::nullopt;
 
-        // the output of this child, also in log_rings under the model name
         std::shared_ptr<server_log_ring> log = nullptr;
 
         // ask the child to exit (it handles the command on its stdin, see server_role::setup)
@@ -345,9 +344,7 @@ private:
     // if true, add some delay to simulate works (useful for testing)
     bool debug_fake_timing = false;
 
-    // the recent output of each child, by model name; guarded by logs_mutex
-    std::mutex logs_mutex;
-    std::map<std::string, std::shared_ptr<struct server_log_ring>> log_rings;
+    std::vector<std::string> child_environment(const server_model_meta & meta) const;
 
     void update_meta(const std::string & name, const server_model_meta & meta);
 
@@ -451,6 +448,7 @@ public:
     // update the status of a model instance (thread-safe)
     // also send SSE notification to /models/sse endpoint
     void update_status(const std::string & name, const update_status_args & args);
+    void update_status_locked(std::unique_lock<std::mutex> & lk, const std::string & name, const update_status_args & args);
     void update_download_progress(const std::string & name, const common_download_progress & progress, bool done, bool ok = true);
 
     // remove a cache model from disk and update the list (thread-safe)

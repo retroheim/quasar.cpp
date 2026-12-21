@@ -337,6 +337,9 @@ static std::vector<std::string> get_environment() {
     }
 #endif
 
+    env.erase(std::remove_if(env.begin(), env.end(), [](const std::string & e) {
+        return string_starts_with(e, "LLAMA_ARG_SERVICE_SOCK=");
+    }), env.end());
     return env;
 }
 
@@ -348,9 +351,10 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, std::str
     preset.set_option(ctx_preset, "LLAMA_ARG_ALIAS", name);
     // the child output goes through the router to its terminal, so it follows the router colors
     preset.set_option(ctx_preset, "LLAMA_ARG_LOG_COLORS", common_log_get_colors(common_log_main()) ? "on" : "off");
-    // TODO: maybe validate preset before rendering ?
-    // render args
-    args = preset.to_args(bin_path);
+    // The router logs args and sends them to /models. Pass the token through the child environment.
+    auto public_preset = preset;
+    public_preset.unset_option("HF_TOKEN");
+    args = public_preset.to_args(bin_path);
 
     // unified binary dispatches by subcommand, re-inject it right after the
     // binary path so the child starts as 'llama serve ...' not 'llama ...'
@@ -587,6 +591,20 @@ static void set_child_env(std::vector<std::string> & env, const std::string & ke
         return e.rfind(key + "=", 0) == 0;
     }), env.end());
     env.push_back(key + "=" + value);
+}
+
+std::vector<std::string> server_models::child_environment(const server_model_meta & meta) const {
+    auto env = base_env;
+    for (const auto & kv : meta.spawn_env) {
+        const size_t eq = kv.find('=');
+        set_child_env(env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
+    }
+    std::string token;
+    if (meta.preset.get_option("HF_TOKEN", token)) {
+        set_child_env(env, "HF_TOKEN", token);
+    }
+    env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
+    return env;
 }
 
 // where the unfinished downloads are remembered, inside the model cache
@@ -983,8 +1001,8 @@ void server_models::load_models() {
 
         // erase models no longer in any source
         for (auto it = mapping.begin(); it != mapping.end(); ) {
-            if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
-                ++it; // download thread is still busy, skip
+            if (it->second.spawning || it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {
+                ++it; // registration or download in progress
             } else if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADED) {
                 // download finished, safe to erase
                 it = mapping.erase(it);
@@ -1000,7 +1018,7 @@ void server_models::load_models() {
 
         // update presets for non-running models still in source
         for (auto & [name, inst] : mapping) {
-            if (inst.meta.is_running() || inst.meta.evicted) continue;
+            if (inst.spawning || inst.meta.is_running() || inst.meta.evicted) continue;
             auto it = final_presets.find(name);
             if (it == final_presets.end()) continue; // erased above
 
@@ -1232,7 +1250,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
         }
     }
 
-    auto meta = opts.custom_meta.has_value() ? *opts.custom_meta : mapping[name].meta;
+    auto meta = opts.custom_meta.has_value() ? *opts.custom_meta : mapping.at(name).meta;
     if (meta.status != SERVER_MODEL_STATUS_UNLOADED) {
         SRV_INF("model %s is not ready\n", name.c_str());
         return;
@@ -1267,12 +1285,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
         inst.meta.update_args(ctx_preset, bin_path); // render args
 
         std::vector<std::string> child_args = inst.meta.args; // copy
-        std::vector<std::string> child_env  = base_env; // copy
-        for (const auto & kv : inst.meta.spawn_env) {
-            const size_t eq = kv.find('=');
-            set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));
-        }
-        child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
+        std::vector<std::string> child_env  = child_environment(inst.meta);
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;
@@ -1312,10 +1325,6 @@ void server_models::load(const std::string & name, const load_options & opts) {
     }
 
     inst.log = std::make_shared<server_log_ring>();
-    {
-        std::lock_guard<std::mutex> lk_logs(logs_mutex);
-        log_rings[name] = inst.log;
-    }
 
     // remember the download: the partial files carry a content hash, not the name
     if (opts.role == SERVER_ROLE_DOWNLOAD) {
@@ -1369,10 +1378,9 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
     }
     bool restored = false;
     {
-        std::lock_guard<std::mutex> lk(mutex);
+        std::unique_lock<std::mutex> lk(mutex);
         auto it = mapping.find(name);
         if (it == mapping.end() || it->second.subproc != proc) {
-            stopping_models.erase(name);
             return; // entry erased, or a newer instance took the name
         }
         auto & inst = it->second;
@@ -1389,21 +1397,16 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
             inst.shadow.reset();
             restored = true;
         }
+        if (role == SERVER_ROLE_DOWNLOAD) {
+            stopping_models.erase(name);
+            cv.notify_all();
+        } else {
+            update_status_locked(lk, name, { SERVER_MODEL_STATUS_UNLOADED, exit_code });
+        }
     }
     if (restored) {
         // the restored entry may have other aliases and capabilities than the spawned one
         notify_sse("models_reload", "*");
-    }
-    if (role == SERVER_ROLE_DOWNLOAD) {
-        // instance will be cleaned up on next load_models() call
-        std::lock_guard<std::mutex> lk(mutex);
-        stopping_models.erase(name);
-        cv.notify_all();
-    } else {
-        update_status(name, {
-            SERVER_MODEL_STATUS_UNLOADED,
-            exit_code
-        });
     }
 }
 
@@ -1485,6 +1488,8 @@ std::string server_models::spawn(const spawn_options & opts) {
             if (auto it = opts.env.find("HF_TOKEN"); it != opts.env.end()) {
                 dl_opts.bearer_token = it->second;
             }
+            preset.get_option("HF_TOKEN", dl_opts.bearer_token);
+            dl_opts.offline = base_params.offline;
             try {
                 const auto plan = common_download_get_hf_plan(p.model, dl_opts);
                 const std::string tag = plan.primary.path.empty() ? "" : common_download_get_tag(plan.primary.path);
@@ -1562,9 +1567,15 @@ std::string server_models::spawn(const spawn_options & opts) {
     meta.spawn_cwd    = opts.cwd;
     meta.spawn_env    = env;
     parse_aliases_tags(meta);
-    for (const auto & alias : meta.aliases) {
-        for (const auto & [key, inst] : mapping) {
-            if (key != name && (key == alias || inst.meta.aliases.count(alias))) {
+    for (const auto & [key, inst] : mapping) {
+        if (key == name) {
+            continue;
+        }
+        if (inst.meta.aliases.count(name)) {
+            throw std::invalid_argument("model name '" + name + "' conflicts with alias of model '" + key + "'");
+        }
+        for (const auto & alias : meta.aliases) {
+            if (key == alias || inst.meta.aliases.count(alias)) {
                 throw std::invalid_argument("alias '" + alias + "' conflicts with model '" + key + "'");
             }
         }
@@ -1585,7 +1596,7 @@ std::string server_models::spawn(const spawn_options & opts) {
         load(name);
     } catch (...) {
         // nothing started: give the name back; no other spawn can hold the name while this entry is spawning
-        std::lock_guard<std::mutex> lk_err(mutex);
+        lk.lock();
         auto it_err = mapping.find(name);
         if (it_err != mapping.end() && it_err->second.spawning && it_err->second.meta.is_spawned() && !it_err->second.meta.is_running()) {
             if (it_err->second.shadow.has_value()) {
@@ -1595,6 +1606,8 @@ std::string server_models::spawn(const spawn_options & opts) {
             } else {
                 mapping.erase(it_err);
             }
+            lk.unlock();
+            notify_sse("models_reload", "*");
         } else if (it_err != mapping.end()) {
             it_err->second.spawning = false;
         }
@@ -1611,9 +1624,9 @@ std::string server_models::spawn(const spawn_options & opts) {
 }
 
 std::shared_ptr<server_log_ring> server_models::get_log_ring(const std::string & name) {
-    std::lock_guard<std::mutex> lk(logs_mutex);
-    auto it = log_rings.find(name);
-    return it == log_rings.end() ? nullptr : it->second;
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    return it == mapping.end() ? nullptr : it->second.log;
 }
 
 void server_models::on_child_log(const std::string & name, const std::string & line) {
@@ -1683,6 +1696,10 @@ void server_models::unload_all() {
 
 void server_models::update_status(const std::string & name, const update_status_args & args) {
     std::unique_lock<std::mutex> lk(mutex);
+    update_status_locked(lk, name, args);
+}
+
+void server_models::update_status_locked(std::unique_lock<std::mutex> & lk, const std::string & name, const update_status_args & args) {
     auto it = mapping.find(name);
     if (it != mapping.end()) {
         auto & meta = it->second.meta;
@@ -2533,6 +2550,7 @@ void server_models_routes::init_routes() {
             if (!meta.preset.name.empty()) {
                 common_preset preset_copy = meta.preset;
                 unset_reserved_args(preset_copy, false);
+                preset_copy.unset_option("HF_TOKEN");
                 preset_copy.unset_option("LLAMA_ARG_HOST");
                 preset_copy.unset_option("LLAMA_ARG_PORT");
                 preset_copy.unset_option("LLAMA_ARG_ALIAS");

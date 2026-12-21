@@ -2655,7 +2655,9 @@ The service is a router that also listens on a UNIX socket, `service.sock` in th
 
 A spawned model is listed with `"source": "spawned"`. As for any router, a request must name its model. Like other models, an idle spawned model is unloaded to make room under `--models-max` and `--models-memory-margin`; it keeps its entry, so the next request for it starts it again with the same arguments. When it exits for another reason (unload, crash), the cache or preset entry of the same name, if any, is listed again.
 
-Next to the socket, `service.json` records the pid, address and arguments of the running service, and `service.log` keeps its output when started in the background. Any `llama-server` started with `--service-sock PATH` offers the same socket. The service is always a router: model options such as `-m` are refused, spawn the models through the socket instead.
+Keep the socket and config directories private. The service records its working directory and arguments in `service.json` for restart. It omits inline API keys, HF tokens and connect codes. Use `--api-key-file` or set `LLAMA_API_KEY` to restart an authenticated service. Supply `HF_TOKEN` again for private downloads.
+
+The config directory also contains `service.log` for background runs. Any `llama-server` started with `--service-sock PATH` offers the same socket. The service is always a router: model options such as `-m` are refused, spawn the models through the socket instead.
 
 On Windows, a service started from an SSH session stops when the session ends, as OpenSSH kills every process of the session. Start it from a local console instead.
 

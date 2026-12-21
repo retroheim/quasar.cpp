@@ -60,6 +60,7 @@ struct server_run_opts {
 
 // satisfies -Wmissing-declarations (used by llama command)
 int llama_server(int argc, char ** argv);
+int llama_server(int argc, char ** argv, server_service_mode service_mode);
 
 // to be used via CLI (argc / argv are used by router mode only)
 int llama_server(common_params & params, int argc, char ** argv);
@@ -649,11 +650,13 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
         if (models_routes.has_value()) {
-            models_routes->stopping.store(true); // maybe redundant, but just to be safe
-            models_routes->models.unload_all();
+            models_routes->stopping.store(true);
         }
         if (service.has_value()) {
             service->shutdown();
+        }
+        if (models_routes.has_value()) {
+            models_routes->models.unload_all();
         }
         mcp_mgr.shutdown();
         llama_backend_free();
@@ -666,6 +669,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     }
     // the socket answers before /health does, so a client that saw the port up can use it
     if (service.has_value() && !service->start()) {
+        ctx_http.stop();
+        ctx_http.join();
         clean_up();
         return 1;
     }
@@ -976,6 +981,10 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 }
 
 int llama_server(int argc, char ** argv) {
+    return llama_server(argc, argv, server_service_mode::disabled);
+}
+
+int llama_server(int argc, char ** argv, server_service_mode service_mode) {
     server_role role;
 
     std::setlocale(LC_NUMERIC, "C");
@@ -996,6 +1005,17 @@ int llama_server(int argc, char ** argv) {
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
+    }
+
+    if (service_mode == server_service_mode::require_auth && params.api_keys.empty()) {
+        SRV_ERR("%s", "refusing to restart an authenticated service without an API key\n");
+        return 1;
+    }
+    if (service_mode != server_service_mode::disabled && params.service_sock.empty()) {
+        params.service_sock = std::filesystem::absolute(server_service_default_sock()).string();
+    }
+    if (role.is_managed_by_router()) {
+        params.service_sock.clear(); // config.ini also applies to child processes
     }
 
     SRV_INF("%s", "initializing ...\n");

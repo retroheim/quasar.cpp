@@ -8,6 +8,7 @@
 
 #include <cpp-httplib/httplib.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +18,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <aclapi.h>
 #else
 #include <signal.h>
 #include <sys/stat.h>
@@ -87,6 +89,7 @@ std::optional<server_service_lock> server_service_lock::read() {
         lock.build = json_value(data, "build", std::string());
         lock.id    = json_value(data, "id",    std::string());
         lock.auth  = json_value(data, "auth",  false);
+        lock.cwd   = json_value(data, "cwd",   std::string());
         lock.args  = json_value(data, "args",  std::vector<std::string>());
         return lock;
     } catch (const std::exception & e) {
@@ -107,25 +110,33 @@ void server_service_lock::write() const {
         {"id",    id},
         {"auth",  auth},
         {"args",  args},
+        {"cwd",   cwd},
     };
+#if defined(_WIN32)
     fs_write_atomic(server_service_lock_path(), data.dump(2));
-#if !defined(_WIN32)
-    // the directory is owner-only too, see server_service::init
-    chmod(server_service_lock_path().c_str(), S_IRUSR | S_IWUSR);
+#else
+    const auto path = server_service_lock_path();
+    const auto contents = data.dump(2);
+    std::string tmp = path.string() + ".XXXXXX";
+    const int fd = mkstemp(tmp.data()); // mode 0600 before any arguments reach disk
+    if (fd < 0) {
+        throw std::runtime_error("failed to create service record");
+    }
+    const ssize_t written = ::write(fd, contents.data(), contents.size());
+    if (close(fd) != 0 || written != (ssize_t) contents.size() || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        throw std::runtime_error("failed to publish service record");
+    }
 #endif
 }
 
-void server_service_lock::remove_pid(int pid) {
+void server_service_lock::remove() {
     auto lock = read();
-    if (!lock.has_value() || lock->pid != pid) {
+    if (!lock.has_value() || lock->pid != server_service_current_pid()) {
         return;
     }
     std::error_code ec;
     std::filesystem::remove(server_service_lock_path(), ec);
-}
-
-void server_service_lock::remove() {
-    remove_pid(server_service_current_pid());
 }
 
 server_service_response server_service_request(const std::string & sock, const std::string & method, const std::string & path, const std::string & body) {
@@ -164,20 +175,58 @@ static void res_err(std::unique_ptr<server_http_res> & res, const json & error_d
     res->data = safe_json_to_str({{ "error", error_data }});
 }
 
-#if !defined(_WIN32)
-// the service socket has no API key: whoever can reach it controls the router, so only this user may.
-// fix: tighten the mode of a directory this user owns
+// The service socket has no API key. Only the owner may access the directory.
 static bool server_service_dir_private(const std::filesystem::path & dir, bool fix) {
+#if defined(_WIN32)
+    (void) fix;
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    alignas(TOKEN_USER) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD size;
+    const BOOL ok = GetTokenInformation(token, TokenUser, buf, sizeof(buf), &size);
+    CloseHandle(token);
+    if (!ok) {
+        return false;
+    }
+    PSID user = reinterpret_cast<TOKEN_USER *>(buf)->User.Sid;
+    PSID owner = nullptr;
+    PACL acl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                              &owner, nullptr, &acl, nullptr, &sd) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool safe = owner && EqualSid(owner, user) && acl;
+    for (DWORD i = 0; safe && i < acl->AceCount; ++i) {
+        void * raw = nullptr;
+        if (!GetAce(acl, i, &raw)) {
+            safe = false;
+            break;
+        }
+        auto * ace = static_cast<ACCESS_ALLOWED_ACE *>(raw);
+        if (ace->Header.AceType == ACCESS_DENIED_ACE_TYPE) {
+            continue;
+        }
+        // Check inherited grants too. The socket and record inherit this DACL.
+        PSID sid = &ace->SidStart;
+        safe = ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+               (EqualSid(sid, user) || IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid));
+    }
+    LocalFree(sd);
+    return safe;
+#else
     struct stat st;
-    if (stat(dir.c_str(), &st) != 0 || st.st_uid != geteuid()) {
+    if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
         return false;
     }
     if ((st.st_mode & (S_IRWXG | S_IRWXO)) == 0) {
         return true;
     }
     return fix && chmod(dir.c_str(), st.st_mode & ~(S_IRWXG | S_IRWXO)) == 0;
-}
 #endif
+}
 
 bool server_service::init(const common_params & params,
                           server_models_routes & models_routes,
@@ -188,12 +237,11 @@ bool server_service::init(const common_params & params,
     host = params.hostnames.empty() ? "" : params.hostnames[0];
 
     // httplib reports a socket path that does not fit in sockaddr_un as a failed bind
-    if (sock.size() > sizeof(sockaddr_un::sun_path)) {
+    if (sock.size() >= sizeof(sockaddr_un::sun_path)) {
         SRV_ERR("service socket path is %zu bytes, the limit is %zu: %s\n", sock.size(), sizeof(sockaddr_un::sun_path), sock.c_str());
         return false;
     }
 
-#if !defined(_WIN32)
     {
         std::error_code ec_dir;
         common_create_directories(server_service_dir(), ec_dir);
@@ -207,7 +255,6 @@ bool server_service::init(const common_params & params,
             return false;
         }
     }
-#endif
 
     // the mutex makes this process the only service of the config directory before anything binds
     mutex = std::make_unique<common_file_lock>(server_service_mutex_path().string());
@@ -217,7 +264,20 @@ bool server_service::init(const common_params & params,
         return false;
     }
     std::error_code ec;
-    std::filesystem::remove(std::filesystem::u8path(sock), ec); // left by a service that died
+    const auto socket_path = std::filesystem::u8path(sock);
+    const auto status = std::filesystem::symlink_status(socket_path, ec);
+    if (std::filesystem::exists(status)) {
+#if defined(_WIN32)
+        const DWORD attrs = GetFileAttributesW(socket_path.c_str());
+        const bool is_socket = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) && !std::filesystem::is_symlink(status);
+#else
+        const bool is_socket = std::filesystem::is_socket(status);
+#endif
+        if (!is_socket || !std::filesystem::remove(socket_path, ec)) {
+            SRV_ERR("refusing to replace service socket path: %s\n", sock.c_str());
+            return false;
+        }
+    }
 
     auth = !params.api_keys.empty();
     {
@@ -226,6 +286,7 @@ bool server_service::init(const common_params & params,
     }
     params_service = params;
     params_service.hostnames = { sock };
+    params_service.api_prefix.clear();
     params_service.api_keys.clear();
     params_service.ssl_file_key.clear();
     params_service.ssl_file_cert.clear();
@@ -282,8 +343,12 @@ bool server_service::init(const common_params & params,
         return res;
     };
 
-    this->post_stop = [stop_server](const server_http_req &) {
+    this->post_stop = [this, stop_server](const server_http_req & req) {
         auto res = std::make_unique<server_http_res>();
+        if (!req.body.empty() && json_value(json::parse(req.body), "id", id) != id) {
+            res_err(res, format_error_response("service instance has changed", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
         // the answer goes out before the listener stops
         std::thread([stop_server]() {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -348,7 +413,10 @@ bool server_service::start() {
         return false;
     }
 #if !defined(_WIN32)
-    chmod(sock.c_str(), S_IRUSR | S_IWUSR);
+    if (chmod(sock.c_str(), S_IRUSR | S_IWUSR) != 0) {
+        SRV_ERR("failed to restrict service socket permissions: %s\n", sock.c_str());
+        return false;
+    }
 #endif
     ctx->is_ready.store(true);
     return true;
@@ -367,13 +435,14 @@ void server_service::write_lock(int port, int argc, char ** argv) {
     lock.build = llama_build_info();
     lock.id    = id;
     lock.auth  = auth;
-    // the record is for a restart: an inline key is not kept, restart needs it again (--api-key-file, LLAMA_API_KEY)
+    lock.cwd   = std::filesystem::current_path().string();
     for (int i = 1; i < argc; i++) {
-        const std::string a = argv[i];
-        if (a == "--api-key") {
+        std::string option = argv[i];
+        std::replace(option.begin(), option.end(), '_', '-');
+        if (option == "--api-key" || option == "--hf-token" || option == "-hft" || option == "--connect-code") {
             i++;
-        } else if (!string_starts_with(a, "--api-key=")) {
-            lock.args.push_back(a);
+        } else {
+            lock.args.emplace_back(argv[i]);
         }
     }
     lock.write();

@@ -90,6 +90,7 @@ def test_service_status_and_lock():
     assert res.body["port"] == server.server_port
     assert res.body["build"].startswith("b")
     assert res.body["running"] == []
+    assert server.make_sock_request("POST", "/service/stop", data={"id": "stale"}).status_code == 400
 
     with open(_lock_path()) as f:
         lock = json.load(f)
@@ -97,10 +98,22 @@ def test_service_status_and_lock():
     assert lock["port"] == server.server_port
     assert lock["sock"] == os.path.abspath(server.service_sock)
     assert "--service-sock" in lock["args"]
+    assert lock["cwd"] == os.getcwd()
+    assert os.stat(_lock_path()).st_mode & 0o777 == 0o600
+    assert os.stat(server.service_sock).st_mode & 0o777 == 0o600
 
     # the service routes are not on the TCP port
     res = server.make_request("GET", "/service/status")
     assert res.status_code == 404
+
+
+def test_service_redacts_inline_credentials():
+    server.api_key = "test-api-secret"
+    server.start()
+    lock = _wait_for_lock()
+    assert lock["auth"]
+    assert "--api-key" not in lock["args"]
+    assert server.api_key not in lock["args"]
 
 
 def test_service_second_router_is_refused():
@@ -145,14 +158,18 @@ def test_service_socket_serves_router_api():
 def test_service_spawn_with_args():
     global server
     server.start()
-    res = _spawn(["-hf", MODEL, "-c", "256", "--alias", "tiny"])
+    res = _spawn(["-hf", MODEL, "-c", "256", "--alias", "tiny", "-hft", "test-hf-secret"])
     assert res.status_code == 200
     assert res.body["model"] == MODEL
     assert _wait_for_status(MODEL, {"loaded"}) == "loaded"
 
     item = _model(MODEL)
     assert item["source"] == "spawned"
+    assert "test-hf-secret" not in json.dumps(item)
     assert "tiny" in item["aliases"]
+    conflict = _spawn(["-hf", MODEL], name="tiny")
+    assert conflict.status_code == 400
+    assert "alias" in conflict.body["error"]["message"]
     args = item["status"]["args"]
     assert args[args.index("--ctx-size") + 1] == "256"
 
@@ -175,8 +192,9 @@ def test_service_spawn_with_args():
     assert res.body["running"] == [MODEL]
 
 
-def test_service_spawn_reserved_args_are_stripped():
+def test_service_spawn_reserved_args_are_stripped(monkeypatch):
     global server
+    monkeypatch.setenv("LLAMA_ARG_SERVICE_SOCK", server.service_sock)
     server.start()
     res = _spawn(["-hf", MODEL, "--port", "1234", "--models-max", "99"])
     assert res.status_code == 200

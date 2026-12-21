@@ -18,6 +18,8 @@
 
 struct server_models_routes;
 
+enum class server_service_mode { disabled, enabled, require_auth };
+
 // under the user config directory
 std::filesystem::path server_service_dir();
 std::filesystem::path server_service_lock_path();
@@ -31,6 +33,7 @@ struct server_service_lock {
     int         port = 0;
     std::string sock;
     std::string build;
+    std::string cwd;
     std::string id;    // one per service start, tells a service from the one that replaced it at the same pid
     bool        auth = false; // the TCP listener requires an API key
     // the service was started with these, for a restart; an inline --api-key is never kept
@@ -41,8 +44,6 @@ struct server_service_lock {
     void write() const;
     // only when the lock names this process
     static void remove();
-    // only when the lock names this pid
-    static void remove_pid(int pid);
 };
 
 // true while a process holds the service mutex

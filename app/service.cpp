@@ -5,6 +5,7 @@
 #include "preset.h"
 #include "subproc.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +19,7 @@
 #include <unistd.h>
 #endif
 
-int llama_server(int argc, char ** argv);
+int llama_server(int argc, char ** argv, server_service_mode service_mode);
 int llama_service(int argc, char ** argv);
 
 static void print_usage() {
@@ -36,7 +37,8 @@ static void print_usage() {
 }
 
 static bool has_arg(const std::vector<std::string> & args, const std::string & name) {
-    for (const auto & a : args) {
+    for (auto a : args) {
+        std::replace(a.begin(), a.end(), '_', '-');
         if (a == name) {
             return true;
         }
@@ -75,7 +77,7 @@ static void set_env(const char * key, const char * value) {
 #endif
 }
 
-static int service_run(std::vector<std::string> args, bool detached) {
+static int service_run(std::vector<std::string> args, bool detached, bool require_auth) {
     if (detached) {
 #if !defined(_WIN32)
         setsid(); // the terminal that started the service must not reach it
@@ -92,12 +94,6 @@ static int service_run(std::vector<std::string> args, bool detached) {
         setvbuf(stderr, nullptr, _IONBF, 0);
     }
 
-    // the environment is applied before the arguments, so a default here would override it
-    if (!has_arg(args, "--service-sock") && getenv("LLAMA_ARG_SERVICE_SOCK") == nullptr) {
-        args.push_back("--service-sock");
-        args.push_back(server_service_default_sock().string());
-    }
-
     // the router re-invokes this binary as 'llama serve' for its children
     set_env("LLAMA_APP_CMD", "serve");
 
@@ -107,7 +103,7 @@ static int service_run(std::vector<std::string> args, bool detached) {
     for (auto & a : argv_s) {
         argv.push_back(a.data());
     }
-    return llama_server((int) argv.size(), argv.data());
+    return llama_server((int) argv.size(), argv.data(), require_auth ? server_service_mode::require_auth : server_service_mode::enabled);
 }
 
 static bool check_no_model_args(const std::vector<std::string> & args) {
@@ -119,7 +115,7 @@ static bool check_no_model_args(const std::vector<std::string> & args) {
 }
 
 // expect_auth: the service had an API key on its TCP listener before, a restart must not drop it
-static int service_start(const std::vector<std::string> & args, bool expect_auth = false) {
+static int service_start(const std::vector<std::string> & args, bool expect_auth = false, const char * cwd = nullptr) {
     if (!check_no_model_args(args)) {
         return 1;
     }
@@ -138,11 +134,11 @@ static int service_start(const std::vector<std::string> & args, bool expect_auth
         return 1;
     }
 
-    std::vector<std::string> cmd = { exe, "service", "run", "--detached" };
+    std::vector<std::string> cmd = { exe, "service", "run", expect_auth ? "--detached-auth" : "--detached" };
     cmd.insert(cmd.end(), args.begin(), args.end());
 
     common_subproc proc;
-    if (!proc.create(cmd, subprocess_option_no_window | subprocess_option_inherit_environment)) {
+    if (!proc.create(cmd, subprocess_option_no_window | subprocess_option_inherit_environment, {}, cwd)) {
         fprintf(stderr, "error: failed to start the service\n");
         return 1;
     }
@@ -155,10 +151,9 @@ static int service_start(const std::vector<std::string> & args, bool expect_auth
             try {
                 auto res = server_service_request(lock->sock, "GET", "/service/status");
                 if (res.status == 200) {
-                    if (expect_auth && !json_value(json::parse(res.body), "auth", false)) {
-                        fprintf(stderr, "error: the restarted service has no API key, stopping it\n");
-                        server_service_request(lock->sock, "POST", "/service/stop", "{}");
-                        return 1;
+                    const auto status = json::parse(res.body);
+                    if (json_value(status, "id", std::string()) != lock->id || (expect_auth && !lock->auth)) {
+                        continue;
                     }
                     printf("service started (pid %d), listening on http://%s:%d\n", lock->pid, lock->host.c_str(), lock->port);
                     return 0;
@@ -179,9 +174,6 @@ static int service_stop() {
     auto lock = server_service_lock::read();
     if (!lock.has_value() || !server_service_running()) {
         printf("service is not running\n");
-        if (lock.has_value() && !server_service_running()) {
-            server_service_lock::remove_pid(lock->pid); // left by a service that died
-        }
         return 0;
     }
 
@@ -198,9 +190,14 @@ static int service_stop() {
             fprintf(stderr, "error: the service at %s is not the one in the record, not stopping it\n", lock->sock.c_str());
             return 1;
         }
-        server_service_request(lock->sock, "POST", "/service/stop", "{}");
+        const auto stopped = server_service_request(lock->sock, "POST", "/service/stop", json{{"id", lock->id}}.dump());
+        if (stopped.status != 200) {
+            fprintf(stderr, "error: the service rejected the stop request\n");
+            return 1;
+        }
     } catch (const std::exception & e) {
-        fprintf(stderr, "warning: %s\n", e.what());
+        fprintf(stderr, "error: %s\n", e.what());
+        return 1;
     }
 
     // a successor that took over the lock is not ours to wait for
@@ -210,8 +207,14 @@ static int service_stop() {
     if (server_service_running() && is_same()) {
         fprintf(stderr, "service did not stop in time, killing pid %d\n", lock->pid);
         server_service_pid_kill(lock->pid);
+        for (int i = 0; i < 50 && server_service_running() && is_same(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (server_service_running() && is_same()) {
+            fprintf(stderr, "error: could not confirm service exit\n");
+            return 1;
+        }
     }
-    server_service_lock::remove_pid(lock->pid);
     printf("service stopped\n");
     return 0;
 }
@@ -256,9 +259,18 @@ int llama_service(int argc, char ** argv) {
     }
     if (cmd == "restart") {
         auto lock = server_service_lock::read();
-        const bool expect_auth = lock.has_value() && lock->auth && server_service_running();
+        const bool expect_auth = lock.has_value() && lock->auth;
+        const char * cwd = nullptr;
         if (args.empty() && lock.has_value()) {
             args = lock->args;
+            if (!lock->cwd.empty()) {
+                std::error_code ec;
+                if (!std::filesystem::is_directory(lock->cwd, ec)) {
+                    fprintf(stderr, "error: original service directory is unavailable: %s\n", lock->cwd.c_str());
+                    return 1;
+                }
+                cwd = lock->cwd.c_str();
+            }
         }
         if (expect_auth && !has_arg(args, "--api-key") && !has_arg(args, "--api-key-file") && getenv("LLAMA_API_KEY") == nullptr && getenv("LLAMA_ARG_API_KEY_FILE") == nullptr) {
             fprintf(stderr, "error: the service uses an API key and the record does not keep it, pass --api-key-file (or set LLAMA_API_KEY) to restart\n");
@@ -267,25 +279,21 @@ int llama_service(int argc, char ** argv) {
         if (service_stop() != 0) {
             return 1;
         }
-        return service_start(args, expect_auth);
+        return service_start(args, expect_auth, cwd);
     }
     if (cmd == "status") {
         return service_status();
     }
     if (cmd == "run") {
-        bool detached = false;
-        for (auto it = args.begin(); it != args.end();) {
-            if (*it == "--detached") {
-                detached = true;
-                it = args.erase(it);
-            } else {
-                ++it;
-            }
+        const bool require_auth = !args.empty() && args.front() == "--detached-auth";
+        const bool detached = require_auth || (!args.empty() && args.front() == "--detached");
+        if (detached) {
+            args.erase(args.begin());
         }
         if (!check_no_model_args(args)) {
             return 1;
         }
-        return service_run(args, detached);
+        return service_run(args, detached, require_auth);
     }
 
     print_usage();
