@@ -535,213 +535,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q(
 }
 
 // ---------------------------------------------------------------------------
-// turbo4 (4-bit PolarQuant) shared-memory tile loader for the MMA decode path.
-//
-// OUR Lloyd-Max centroids (copied verbatim from turbo-quant.cuh:297). Each .cu
-// object needs its own __constant__, so we keep a fattn-local copy here. DO NOT
-// substitute buun's table (-0.241556..) — different codebook => corrupt dequant.
-// (These match the live TURBO_CENTROIDS_4BIT exactly.)
-static __constant__ float TURBO_CENTROIDS_4BIT_FATTN[16] = {
-    -0.241529f, -0.182877f, -0.143016f, -0.111036f,
-    -0.083292f, -0.058050f, -0.034299f, -0.011349f,
-     0.011349f,  0.034299f,  0.058050f,  0.083292f,
-     0.111036f,  0.143016f,  0.182877f,  0.241529f
-};
-
-// Dequantize a turbo4_0-quantized tile (block_turbo4_0 = ggml_half norm + uint8_t qs[64],
-// sizeof()==66, NO rnorm) into the SRAM `tile_KV` in the SAME half2 row-major layout the
-// f16 loader produces, so the downstream load_ldmatrix / load_ldmatrix_trans paths are
-// byte-identical to f16.
-//
-// Mirrors the call convention of the former flash_attn_ext_f16_load_tile (now flash_attn_load_tile in fattn-common.cuh):
-//   KV_raw      : RAW byte base of the first KV row to load (already advanced past
-//                 k_VKQ_0 rows and `col_offset` half2-columns by the caller in BYTES).
-//   tile_KV     : SRAM destination (half2), row pitch `stride_tile`.
-//   D2          : number of half2 columns to load for this call (== nbatch_K2/V2; for
-//                 D=128 turbo this is always 64 == DKQ/2 == one full block per row).
-//   stride_bytes: true byte pitch between KV rows (nb11 for K, nb21 for V). NOT /sizeof.
-//   col_offset  : starting half2 column within the row (== k0_start; 0 for full-row D=128).
-//   i_sup       : OOB row supremum for the masked (oob_check) tail.
-//
-// Layout proof: half2 column `c` of a row holds elements (2c, 2c+1). In block_turbo4_0
-// element j lives in qs[j/2] nibble (j&1). So elements (2c,2c+1) are both in qs[c]:
-// low nibble = elem 2c, high nibble = elem 2c+1. Hence one byte qs[col_offset+c] yields
-// the half2 for tile column c. sizeof(block_turbo4_0)-driven pointer math; never assume
-// 66/68 or a qs offset constant.
-// Writes one half2 element (row, c) into a turbo tile at the same (possibly swizzled) offset the F16 loader,
-// flash_attn_ext_f16_load_tile_q and every load_ldmatrix_swizzled read use: swizzle<stride_tile> XORs only the
-// 16-byte chunk index, so a single half2 keeps its position inside its chunk.
-template<int stride_tile>
-static __device__ __forceinline__ void turbo_store_h2(half2 * const __restrict__ tile_KV, const int row, const int c, const half2 v) {
-    *swizzle<stride_tile>(tile_KV, row*stride_tile + c, row) = v;
-}
-
-template<int stride_tile, int nbatch_fa, int nthreads, bool oob_check>
-static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int D2, const int stride_bytes, const int col_offset, const int i_sup) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    const int tid = threadIdx.y * warp_size + threadIdx.x;
-#pragma unroll
-    for (int row = tid; row < nbatch_fa; row += nthreads) {
-        if (oob_check && row >= i_sup) {
-            for (int c = 0; c < D2; ++c) {
-                turbo_store_h2<stride_tile>(tile_KV, row, c, make_half2(0.0f, 0.0f));
-            }
-            continue;
-        }
-        const char * row_ptr = KV_raw + (int64_t)row * stride_bytes;
-        // For D=128 there is exactly one block per row and col_offset==0.
-        // norm is constant within a block; precompute the 16 possible
-        // centroid*norm values once instead of recomputing per element.
-        int c = 0;
-        while (c < D2) {
-            const int col         = col_offset + c;                // absolute half2 column
-            const int blk_idx     = col / (QK_TURBO4 / 2);         // 64 half2 cols per turbo4 block
-            const int blk_col_end = (blk_idx + 1) * (QK_TURBO4 / 2) - col_offset;
-            const int c_end       = min(D2, blk_col_end);
-
-            const block_turbo4_0 * blk = (const block_turbo4_0 *)(row_ptr) + blk_idx;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            const float norm = __half2float(__ldcs((const half *)&blk->norm));
-#else
-            const float norm = __half2float(blk->norm);
-#endif
-
-            half scaled[16];
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                scaled[i] = __float2half(TURBO_CENTROIDS_4BIT_FATTN[i] * norm);
-            }
-
-            for (; c < c_end; ++c) {
-                const int in_blk = (col_offset + c) % (QK_TURBO4 / 2);
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                const uint8_t byte = __ldcs(&blk->qs[in_blk]);
-#else
-                const uint8_t byte = blk->qs[in_blk];
-#endif
-                turbo_store_h2<stride_tile>(tile_KV, row, c, __halves2half2(scaled[byte & 0xF], scaled[byte >> 4]));
-            }
-        }
-    }
-}
-
-// turbo3 (3-bit PolarQuant) tile loader for the MMA decode path. 3-bit index = 2 low
-// bits (qs, 4/byte) + 1 high bit (signs, 8/byte); reconstruction byte-identical to
-// vec_dot_fattn_vec_KQ_turbo3_0. Same row / half2-col layout as the turbo4 loader.
+// turbo3 and turbo2 Lloyd-Max centroids for the flat tile loaders: copies of TURBO_CENTROIDS_3BIT and
+// TURBO_CENTROIDS_2BIT in turbo-quant.cuh, which must stay identical to them.
 static __constant__ float TURBO_CENTROIDS_3BIT_FATTN[8] = {
     -0.190207f, -0.118786f, -0.066822f, -0.021663f,
      0.021663f,  0.066822f,  0.118786f,  0.190207f
 };
-template<int stride_tile, int nbatch_fa, int nthreads, bool oob_check>
-static __device__ __forceinline__ void flash_attn_ext_turbo3_load_tile(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int D2, const int stride_bytes, const int col_offset, const int i_sup) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    const int tid = threadIdx.y * warp_size + threadIdx.x;
-#pragma unroll
-    for (int row = tid; row < nbatch_fa; row += nthreads) {
-        if (oob_check && row >= i_sup) {
-            for (int c = 0; c < D2; ++c) turbo_store_h2<stride_tile>(tile_KV, row, c, make_half2(0.0f, 0.0f));
-            continue;
-        }
-        const char * row_ptr = KV_raw + (int64_t)row * stride_bytes;
-        int c = 0;
-        while (c < D2) {
-            const int col         = col_offset + c;
-            const int blk_idx     = col / (QK_TURBO3 / 2);
-            const int blk_col_end = (blk_idx + 1) * (QK_TURBO3 / 2) - col_offset;
-            const int c_end       = min(D2, blk_col_end);
-
-            const block_turbo3_0 * blk = (const block_turbo3_0 *)(row_ptr) + blk_idx;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            const float norm = __half2float(__ldcs((const half *)&blk->norm));
-#else
-            const float norm = __half2float(blk->norm);
-#endif
-
-            half scaled[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                scaled[i] = __float2half(TURBO_CENTROIDS_3BIT_FATTN[i] * norm);
-            }
-
-            for (; c < c_end; ++c) {
-                const int in_blk = (col_offset + c) % (QK_TURBO3 / 2);
-                const int j0     = in_blk * 2;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                const uint8_t qs_byte  = __ldcs(&blk->qs[j0 / 4]);
-                const uint8_t sgn_byte = __ldcs(&blk->signs[j0 / 8]);
-#else
-                const uint8_t qs_byte  = blk->qs[j0 / 4];
-                const uint8_t sgn_byte = blk->signs[j0 / 8];
-#endif
-                const int     shift    = (j0 % 4) * 2;
-                const uint8_t idx0 = ((qs_byte >> shift)     & 0x3) | (((sgn_byte >> (j0 % 8))     & 0x1) << 2);
-                const uint8_t idx1 = ((qs_byte >> (shift+2)) & 0x3) | (((sgn_byte >> (j0 % 8 + 1)) & 0x1) << 2);
-                turbo_store_h2<stride_tile>(tile_KV, row, c, __halves2half2(scaled[idx0], scaled[idx1]));
-            }
-        }
-    }
-}
-
-// turbo2 (2-bit PolarQuant) tile loader. Plain 2-bit indices (qs, 4/byte), no signs.
 static __constant__ float TURBO_CENTROIDS_2BIT_FATTN[4] = {
     -0.133462f, -0.039994f, 0.039994f, 0.133462f
 };
-template<int stride_tile, int nbatch_fa, int nthreads, bool oob_check>
-static __device__ __forceinline__ void flash_attn_ext_turbo2_load_tile(
-        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
-        const int D2, const int stride_bytes, const int col_offset, const int i_sup) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    const int tid = threadIdx.y * warp_size + threadIdx.x;
-#pragma unroll
-    for (int row = tid; row < nbatch_fa; row += nthreads) {
-        if (oob_check && row >= i_sup) {
-            for (int c = 0; c < D2; ++c) turbo_store_h2<stride_tile>(tile_KV, row, c, make_half2(0.0f, 0.0f));
-            continue;
-        }
-        const char * row_ptr = KV_raw + (int64_t)row * stride_bytes;
-        int c = 0;
-        while (c < D2) {
-            const int col         = col_offset + c;
-            const int blk_idx     = col / (QK_TURBO2 / 2);
-            const int blk_col_end = (blk_idx + 1) * (QK_TURBO2 / 2) - col_offset;
-            const int c_end       = min(D2, blk_col_end);
 
-            const block_turbo2_0 * blk = (const block_turbo2_0 *)(row_ptr) + blk_idx;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            const float norm = __half2float(__ldcs((const half *)&blk->norm));
-#else
-            const float norm = __half2float(blk->norm);
-#endif
-
-            half scaled[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                scaled[i] = __float2half(TURBO_CENTROIDS_2BIT_FATTN[i] * norm);
-            }
-
-            for (; c < c_end; ++c) {
-                const int in_blk = (col_offset + c) % (QK_TURBO2 / 2);
-                const int j0     = in_blk * 2;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                const uint8_t qs_byte = __ldcs(&blk->qs[j0 / 4]);
-#else
-                const uint8_t qs_byte = blk->qs[j0 / 4];
-#endif
-                const int     shift   = (j0 % 4) * 2;
-                const uint8_t idx0 = (qs_byte >> shift)     & 0x3;
-                const uint8_t idx1 = (qs_byte >> (shift+2)) & 0x3;
-                turbo_store_h2<stride_tile>(tile_KV, row, c, __halves2half2(scaled[idx0], scaled[idx1]));
-            }
-        }
-    }
-}
-
-// Same map as turbo_store_h2 for the loaders that decode four half2 at a time. c must be a
-// multiple of 4, so the 16 bytes sit in one chunk and the swizzle only moves the chunk.
+// Write the same swizzled 16-byte chunks as the native Q4_0 and Q8_0 loaders.
 template<int stride_tile>
 static __device__ __forceinline__ void turbo_store_u4(half2 * const __restrict__ tile_KV, const int row, const int c, const uint4 v) {
     ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile_KV, row*stride_tile + c, row), &v);
@@ -783,8 +587,8 @@ static __device__ __forceinline__ uint32_t turbo_prmt(const uint32_t a, const ui
 // shifts (c%2)*4 and (c%2)*4+2. So one qs byte plus one qh byte yield the half2 for
 // tile column c.
 //
-// Unlike turbo4 this does NOT materialise a scaled[] centroid array in registers: 64
-// entries per block would blow the MMA kernel register budget (and spill).
+// It does NOT build a per-block table of scaled centroids in registers: 64 entries per
+// block would blow the MMA kernel register budget (and spill).
 //
 // A 6-bit code is divergent across lanes: a divergent __constant__ read is replayed once
 // per distinct address by the constant unit (~27 replays for random 6-bit indices) and a
@@ -797,6 +601,19 @@ static __device__ __forceinline__ float flash_attn_ext_turbo6_centroid(const flo
     const int neg = ((idx >> 5) & 1) - 1; // 0 for idx >= 32, -1 (all ones) for idx < 32
     const float v = __shfl_sync(0xFFFFFFFF, mag, (idx ^ neg) & 31, 32);
     return __uint_as_float(__float_as_uint(v) ^ ((uint32_t) neg & 0x80000000u));
+}
+
+// K/V tile width (in half2) for the turbo MMA path.
+// - D=128/256: full rows (D/2 = 64/128), unchanged from PR 421.
+// - D=512, ncols>=32 (4x8, 128 threads): 128-wide pieces (16 KB KV tile, ~50 KB total SMEM, 1 CTA/SM on
+//   Turing and 2 CTAs/SM on Ampere+). Shrinking to 64 would not raise Turing occupancy while doubling barriers.
+// - D=512, ncols<32 (8/16 cols, 64 threads): 64-wide pieces (128 values = 1 exact turbo block, 8 KB KV tile).
+//   Drops SMEM to ~16.6 KB (ncols=8 -> 3 CTAs/SM on Turing) and ~25.0 KB (ncols=16 -> 2 CTAs/SM on Turing,
+//   up to 3-4 CTAs/SM on Ampere+, limited by shared memory and the 255-register launch bound), and cuts
+//   per-thread loader chunks 4x (matching 4x8's 4/2 chunks per thread) so the unrolled loaders fit inside
+//   the 255-reg budget without heavy spilling.
+static constexpr __host__ __device__ int ggml_cuda_fattn_mma_turbo_nbatch_2(const int D, const int ncols) {
+    return D == 512 ? (ncols >= 32 ? 128 : 64) : D/2;
 }
 
 // One lane decodes sixteen consecutive values (eight half2) per iteration and writes two
@@ -815,19 +632,16 @@ static __device__ __forceinline__ void flash_attn_ext_turbo6_load_tile(
     static_assert(D2 % half2_per_chunk == 0, "D2 must be a multiple of 8");
     constexpr int chunks_per_row = D2 / half2_per_chunk;
     constexpr int nchunks = nbatch_fa * chunks_per_row;
-    static_assert(nthreads % 32 == 0, "the centroid shuffles need whole 32-lane groups");
+    // every lane must reach the shuffles, so no lane may leave the loop early
+    static_assert(nchunks % nthreads == 0, "nchunks must be a multiple of nthreads");
 
     const float mag = TURBO6_CENTROIDS[32 + lane]; // this lane's positive magnitude
 
-    // every lane must reach the shuffles, so the trip count is uniform across the block and lanes past the
-    // end of the tile decode a dummy chunk without storing it
-    for (int linear0 = 0; linear0 < nchunks; linear0 += nthreads) {
-        const int  linear = linear0 + tid;
-        const bool active = nchunks % nthreads == 0 || linear < nchunks;
-        const int row = active ? linear / chunks_per_row : 0;
-        const int chunk = active ? linear - row * chunks_per_row : 0;
+    for (int linear = tid; linear < nchunks; linear += nthreads) {
+        const int row = linear / chunks_per_row;
+        const int chunk = linear - row * chunks_per_row;
         const int col = chunk * half2_per_chunk;
-        const bool oob = !active || (oob_check && row >= i_sup);
+        const bool oob = oob_check && row >= i_sup;
 
         float norm = 0.0f;
         uint32_t qs0 = 0, qs1 = 0, qh = 0;
@@ -862,10 +676,8 @@ static __device__ __forceinline__ void flash_attn_ext_turbo6_load_tile(
             values[k] = __floats2half2_rn(flash_attn_ext_turbo6_centroid(mag, idx0) * norm,
                                           flash_attn_ext_turbo6_centroid(mag, idx1) * norm);
         }
-        if (active) {
-            turbo_store_u4<stride_tile>(tile_KV, row, col,     oob ? uint4{} : decoded[0]);
-            turbo_store_u4<stride_tile>(tile_KV, row, col + 4, oob ? uint4{} : decoded[1]);
-        }
+        turbo_store_u4<stride_tile>(tile_KV, row, col,     oob ? uint4{} : decoded[0]);
+        turbo_store_u4<stride_tile>(tile_KV, row, col + 4, oob ? uint4{} : decoded[1]);
     }
 }
 
@@ -975,12 +787,12 @@ static __device__ __forceinline__ void flash_attn_ext_turbo5_load_tile(
     }
 }
 
-// turbo4 V tile loader for the turbo6/turbo5 K pairs, same shape as the turbo5 loader: one lane decodes 32
-// consecutive values (a quarter block, four aligned uint4) per iteration from sixteen packed nibble
-// bytes, so a 256-wide row is eight lanes of contiguous packed reads. The 16 centroids are exactly
-// antisymmetric (c[15-i] == -c[i]), so the lookup uses an 8-entry fp16 magnitude table
-// T[m] = rn(c[8+m] * norm) built ONCE per 32 values and selected with PRMT; the sign bit is XORed in
-// afterwards. rn(-x) == -rn(x), so the decoded tile is bit-identical to flash_attn_ext_turbo4_load_tile.
+// Flat turbo4 tile loader (used for all turbo4 K/V sides, both matched and paired with turbo5/6):
+// one lane decodes 32 consecutive values (a quarter block, four aligned uint4) per iteration from
+// sixteen packed nibble bytes, so a 256-wide row is eight lanes of contiguous packed reads. The 16
+// centroids are exactly antisymmetric (c[15-i] == -c[i]), so the lookup uses an 8-entry fp16
+// magnitude table T[m] = rn(c[8+m] * norm) built ONCE per 32 values and selected with PRMT; the
+// sign bit is XORed in afterwards. Since rn(-x) == -rn(x), each value equals the per-element rn(c[idx] * norm) decode.
 // block_turbo4_0 = norm + qs[64] (66 B): rows are only 2-byte aligned, hence the 16-bit packed loads.
 template<int stride_tile, int nbatch_fa, int nthreads, int D2, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile_flat(
@@ -1054,34 +866,205 @@ static __device__ __forceinline__ void flash_attn_ext_turbo4_load_tile_flat(
     }
 }
 
+// Moves eight 2-bit fields (bits 2k..2k+1 of x, x < 2^16) to the low bits of eight nibbles (bits 4k..4k+1).
+static __device__ __forceinline__ uint32_t turbo_spread_2to4(uint32_t x) {
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    x = (x | (x << 2)) & 0x33333333u;
+    return x;
+}
+
+// Moves eight bits (bit k of x, x < 2^8) to bit 0 of eight nibbles (bit 4k).
+static __device__ __forceinline__ uint32_t turbo_spread_1to4(uint32_t x) {
+    x = (x | (x << 12)) & 0x000F000Fu;
+    x = (x | (x <<  6)) & 0x03030303u;
+    x = (x | (x <<  3)) & 0x11111111u;
+    return x;
+}
+
+// Flat turbo3 and turbo2 tile loaders (used for all turbo3/turbo2 K/V sides, both matched and paired
+// with turbo5/6), same shape as the turbo4 flat loader: one lane decodes 32 consecutive values (four
+// aligned uint4) per iteration. The 8 (turbo3) or 4 (turbo2) fp16 values rn(c[i] * norm) are built
+// once per 32 values as byte planes and each group of four values is one PRMT select per plane. Each
+// value equals the per-element rn(c[idx] * norm) decode. Element j has its 2 low index bits in qs[j/4]
+// at shift 2*(j%4) and (turbo3) its high bit in signs[j/8] bit j%8. block_turbo3_0 is 50 B and block_turbo2_0 34 B:
+// rows are 2-byte aligned only, hence the 16-bit packed loads.
+template<int stride_tile, int nbatch_fa, int nthreads, int D2, bool oob_check>
+static __device__ __forceinline__ void flash_attn_ext_turbo3_load_tile_flat(
+        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
+        const int stride_bytes, const int col_offset, const int i_sup) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int tid = threadIdx.y * warp_size + threadIdx.x;
+    constexpr int half2_per_chunk = 16;
+    static_assert(D2 % half2_per_chunk == 0, "D2 must be a multiple of 16");
+    constexpr int chunks_per_row = D2 / half2_per_chunk;
+    constexpr int nchunks = nbatch_fa * chunks_per_row;
+
+    for (int linear = tid; linear < nchunks; linear += nthreads) {
+        const int row = linear / chunks_per_row;
+        const int chunk = linear - row * chunks_per_row;
+        const int col = chunk * half2_per_chunk;
+        if (oob_check && row >= i_sup) {
+#pragma unroll
+            for (int c = 0; c < half2_per_chunk; c += 4) {
+                turbo_store_u4<stride_tile>(tile_KV, row, col + c, uint4{});
+            }
+            continue;
+        }
+
+        const char * row_ptr = KV_raw + (int64_t) row * stride_bytes;
+        const int j0 = 2 * (col_offset + col);          // first of 32 values, multiple of 32
+        const block_turbo3_0 * blk = (const block_turbo3_0 *) row_ptr + j0 / QK_TURBO3;
+        const int in_blk = j0 % QK_TURBO3;              // qs offset in_blk/4 multiple of 8, signs offset in_blk/8 multiple of 4
+        const uint16_t * qsp = (const uint16_t *) (blk->qs    + in_blk / 4);
+        const uint16_t * sgp = (const uint16_t *) (blk->signs + in_blk / 8);
+        float norm; uint32_t q[4]; uint32_t sg;         // q[w]: low index bits of values 8w..8w+7; sg bit v: high bit of value v
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        norm = __half2float(__ldcs((const half *) &blk->norm));
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            q[w] = __ldcs(qsp + w);
+        }
+        sg = __byte_perm((uint32_t) __ldcs(sgp), (uint32_t) __ldcs(sgp + 1), 0x5410);
+#else
+        norm = __half2float(blk->norm);
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            q[w] = qsp[w];
+        }
+        sg = __byte_perm((uint32_t) sgp[0], (uint32_t) sgp[1], 0x5410);
+#endif
+
+        // fp16 table T[i] = rn(c[i] * norm), i = 0..7, as low / high byte planes
+        const uint32_t W0 = ggml_cuda_half2_as_u32(__floats2half2_rn(TURBO_CENTROIDS_3BIT_FATTN[0] * norm, TURBO_CENTROIDS_3BIT_FATTN[1] * norm));
+        const uint32_t W1 = ggml_cuda_half2_as_u32(__floats2half2_rn(TURBO_CENTROIDS_3BIT_FATTN[2] * norm, TURBO_CENTROIDS_3BIT_FATTN[3] * norm));
+        const uint32_t W2 = ggml_cuda_half2_as_u32(__floats2half2_rn(TURBO_CENTROIDS_3BIT_FATTN[4] * norm, TURBO_CENTROIDS_3BIT_FATTN[5] * norm));
+        const uint32_t W3 = ggml_cuda_half2_as_u32(__floats2half2_rn(TURBO_CENTROIDS_3BIT_FATTN[6] * norm, TURBO_CENTROIDS_3BIT_FATTN[7] * norm));
+        const uint32_t A_lo = __byte_perm(W0, W1, 0x6420), A_hi = __byte_perm(W0, W1, 0x7531); // T0..T3
+        const uint32_t B_lo = __byte_perm(W2, W3, 0x6420), B_hi = __byte_perm(W2, W3, 0x7531); // T4..T7
+
+#pragma unroll
+        for (int w = 0; w < 4; ++w) { // values 8w..8w+7
+            // 3-bit index of value 8w+k in nibble k
+            const uint32_t idx  = turbo_spread_2to4(q[w]) | (turbo_spread_1to4((sg >> (8*w)) & 0xFFu) << 2);
+            const uint32_t sel0 = idx & 0xFFFFu, sel1 = idx >> 16;
+            const uint32_t lo0 = __byte_perm(A_lo, B_lo, sel0), hi0 = __byte_perm(A_hi, B_hi, sel0); // values 0..3
+            const uint32_t lo1 = __byte_perm(A_lo, B_lo, sel1), hi1 = __byte_perm(A_hi, B_hi, sel1); // values 4..7
+            uint4 decoded;
+            decoded.x = __byte_perm(lo0, hi0, 0x5140);
+            decoded.y = __byte_perm(lo0, hi0, 0x7362);
+            decoded.z = __byte_perm(lo1, hi1, 0x5140);
+            decoded.w = __byte_perm(lo1, hi1, 0x7362);
+            turbo_store_u4<stride_tile>(tile_KV, row, col + 4*w, decoded);
+        }
+    }
+}
+
+template<int stride_tile, int nbatch_fa, int nthreads, int D2, bool oob_check>
+static __device__ __forceinline__ void flash_attn_ext_turbo2_load_tile_flat(
+        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
+        const int stride_bytes, const int col_offset, const int i_sup) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int tid = threadIdx.y * warp_size + threadIdx.x;
+    constexpr int half2_per_chunk = 16;
+    static_assert(D2 % half2_per_chunk == 0, "D2 must be a multiple of 16");
+    constexpr int chunks_per_row = D2 / half2_per_chunk;
+    constexpr int nchunks = nbatch_fa * chunks_per_row;
+
+    for (int linear = tid; linear < nchunks; linear += nthreads) {
+        const int row = linear / chunks_per_row;
+        const int chunk = linear - row * chunks_per_row;
+        const int col = chunk * half2_per_chunk;
+        if (oob_check && row >= i_sup) {
+#pragma unroll
+            for (int c = 0; c < half2_per_chunk; c += 4) {
+                turbo_store_u4<stride_tile>(tile_KV, row, col + c, uint4{});
+            }
+            continue;
+        }
+
+        const char * row_ptr = KV_raw + (int64_t) row * stride_bytes;
+        const int j0 = 2 * (col_offset + col);          // first of 32 values, multiple of 32
+        const block_turbo2_0 * blk = (const block_turbo2_0 *) row_ptr + j0 / QK_TURBO2;
+        const int in_blk = j0 % QK_TURBO2;              // qs offset in_blk/4 is a multiple of 8
+        const uint16_t * qsp = (const uint16_t *) (blk->qs + in_blk / 4);
+        float norm; uint32_t q[4];                      // q[w]: 2-bit indices of values 8w..8w+7
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        norm = __half2float(__ldcs((const half *) &blk->norm));
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            q[w] = __ldcs(qsp + w);
+        }
+#else
+        norm = __half2float(blk->norm);
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            q[w] = qsp[w];
+        }
+#endif
+
+        // fp16 table T[i] = rn(c[i] * norm), i = 0..3, as low / high byte planes
+        const uint32_t W0 = ggml_cuda_half2_as_u32(__floats2half2_rn(TURBO_CENTROIDS_2BIT_FATTN[0] * norm, TURBO_CENTROIDS_2BIT_FATTN[1] * norm));
+        const uint32_t W1 = ggml_cuda_half2_as_u32(__floats2half2_rn(TURBO_CENTROIDS_2BIT_FATTN[2] * norm, TURBO_CENTROIDS_2BIT_FATTN[3] * norm));
+        const uint32_t A_lo = __byte_perm(W0, W1, 0x6420), A_hi = __byte_perm(W0, W1, 0x7531); // T0..T3
+
+#pragma unroll
+        for (int w = 0; w < 4; ++w) { // values 8w..8w+7
+            const uint32_t idx  = turbo_spread_2to4(q[w]); // 2-bit index of value 8w+k in nibble k
+            const uint32_t sel0 = idx & 0xFFFFu, sel1 = idx >> 16;
+            const uint32_t lo0 = __byte_perm(A_lo, A_lo, sel0), hi0 = __byte_perm(A_hi, A_hi, sel0); // values 0..3
+            const uint32_t lo1 = __byte_perm(A_lo, A_lo, sel1), hi1 = __byte_perm(A_hi, A_hi, sel1); // values 4..7
+            uint4 decoded;
+            decoded.x = __byte_perm(lo0, hi0, 0x5140);
+            decoded.y = __byte_perm(lo0, hi0, 0x7362);
+            decoded.z = __byte_perm(lo1, hi1, 0x5140);
+            decoded.w = __byte_perm(lo1, hi1, 0x7362);
+            turbo_store_u4<stride_tile>(tile_KV, row, col + 4*w, decoded);
+        }
+    }
+}
+
+// Dispatch any turbo KV type, matched or mixed, onto the flat PRMT/shuffle tile loaders.
+template<ggml_type type_KV, int stride_tile, int nbatch_fa, int nthreads, int D2, bool oob_check>
+static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile_dispatch(
+        const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
+        const int stride_bytes, const int col_offset, const int i_sup) {
+    static_assert(type_KV == GGML_TYPE_TURBO2_0 || type_KV == GGML_TYPE_TURBO3_0 || type_KV == GGML_TYPE_TURBO4_0 ||
+                  type_KV == GGML_TYPE_TURBO5_0 || type_KV == GGML_TYPE_TURBO6_0,
+                  "only turbo2/3/4/5/6 supported on the MMA turbo path");
+    static_assert(D2 % 16 == 0, "turbo MMA flat tile loaders require D2 to be a multiple of 16");
+    if constexpr (type_KV == GGML_TYPE_TURBO6_0) {
+        flash_attn_ext_turbo6_load_tile<stride_tile, nbatch_fa, nthreads, D2, oob_check>
+            (KV_raw, tile_KV, stride_bytes, col_offset, i_sup);
+    } else if constexpr (type_KV == GGML_TYPE_TURBO5_0) {
+        flash_attn_ext_turbo5_load_tile<stride_tile, nbatch_fa, nthreads, D2, oob_check>
+            (KV_raw, tile_KV, stride_bytes, col_offset, i_sup);
+    } else if constexpr (type_KV == GGML_TYPE_TURBO4_0) {
+        flash_attn_ext_turbo4_load_tile_flat<stride_tile, nbatch_fa, nthreads, D2, oob_check>
+            (KV_raw, tile_KV, stride_bytes, col_offset, i_sup);
+    } else if constexpr (type_KV == GGML_TYPE_TURBO3_0) {
+        flash_attn_ext_turbo3_load_tile_flat<stride_tile, nbatch_fa, nthreads, D2, oob_check>
+            (KV_raw, tile_KV, stride_bytes, col_offset, i_sup);
+    } else {
+        flash_attn_ext_turbo2_load_tile_flat<stride_tile, nbatch_fa, nthreads, D2, oob_check>
+            (KV_raw, tile_KV, stride_bytes, col_offset, i_sup);
+    }
+}
+
 // Dequantizes a [nbatch_fa x ne] K or V tile of an in-place quantized cache into the F16 shared tile, in the layout
 // the F16 loader produces. KV points at byte 0 of tile row 0, e0 / ne are the element offset and count within a row,
 // stride_KV is the row stride in bytes. D2_tile is the tile width in half2 (nbatch_K2 / nbatch_V2): the wide turbo
-// loaders are specialized on it, the caller guarantees ne == 2*D2_tile for them. type_other is the type of the other
-// side (V for K, K for V); a turbo4 V under a turbo5/turbo6 K uses the wider flat loader.
-template<ggml_type type_KV, int stride_tile, int nwarps, int nbatch_fa, bool oob_check, int D2_tile, ggml_type type_other>
+// loaders are specialized on it, the caller guarantees ne == 2*D2_tile for them.
+template<ggml_type type_KV, int stride_tile, int nwarps, int nbatch_fa, bool oob_check, int D2_tile>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_kv(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
         const int e0, const int ne, const int stride_KV, const int i_sup) {
     constexpr int nthreads = nwarps*ggml_cuda_get_physical_warp_size();
     if constexpr (type_KV == GGML_TYPE_Q4_0 || type_KV == GGML_TYPE_Q8_0) {
         flash_attn_ext_f16_load_tile_q<type_KV, stride_tile, nwarps, nbatch_fa, oob_check>(KV, tile_KV, e0, ne, stride_KV, i_sup);
-    } else if constexpr (type_KV == GGML_TYPE_TURBO4_0) {
-        if constexpr (type_other == GGML_TYPE_TURBO5_0 || type_other == GGML_TYPE_TURBO6_0) {
-            flash_attn_ext_turbo4_load_tile_flat<stride_tile, nbatch_fa, nthreads, D2_tile, oob_check>(KV, tile_KV, stride_KV, e0/2, i_sup);
-        } else {
-            flash_attn_ext_turbo4_load_tile<stride_tile, nbatch_fa, nthreads, oob_check>(KV, tile_KV, ne/2, stride_KV, e0/2, i_sup);
-        }
-    } else if constexpr (type_KV == GGML_TYPE_TURBO6_0) {
-        flash_attn_ext_turbo6_load_tile<stride_tile, nbatch_fa, nthreads, D2_tile, oob_check>(KV, tile_KV, stride_KV, e0/2, i_sup);
-    } else if constexpr (type_KV == GGML_TYPE_TURBO5_0) {
-        flash_attn_ext_turbo5_load_tile<stride_tile, nbatch_fa, nthreads, D2_tile, oob_check>(KV, tile_KV, stride_KV, e0/2, i_sup);
-    } else if constexpr (type_KV == GGML_TYPE_TURBO3_0) {
-        flash_attn_ext_turbo3_load_tile<stride_tile, nbatch_fa, nthreads, oob_check>(KV, tile_KV, ne/2, stride_KV, e0/2, i_sup);
-    } else if constexpr (type_KV == GGML_TYPE_TURBO2_0) {
-        flash_attn_ext_turbo2_load_tile<stride_tile, nbatch_fa, nthreads, oob_check>(KV, tile_KV, ne/2, stride_KV, e0/2, i_sup);
     } else {
-        static_assert(type_KV == GGML_TYPE_COUNT, "unsupported in-place quantized K/V type");
+        flash_attn_ext_turbo_load_tile_dispatch<type_KV, stride_tile, nbatch_fa, nthreads, D2_tile, oob_check>
+            (KV, tile_KV, stride_KV, e0/2, i_sup);
     }
 }
 
@@ -1211,8 +1194,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa(DKQ, DV, ncols);
-    constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols);
-    constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols);
+    constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_kv_turbo(type_K) ? ggml_cuda_fattn_mma_turbo_nbatch_2(DKQ, ncols) : ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols);
+    constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_kv_turbo(type_V) ? ggml_cuda_fattn_mma_turbo_nbatch_2(DV, ncols) : ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg (DKQ, DV, ncols);
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages_kv(DKQ, DV, ncols1, ncols2, use_sparse, type_K);
 
@@ -1234,8 +1217,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     static_assert(type_K == GGML_TYPE_F16 || ((2*nbatch_K2) % 64 == 0 && (2*nbatch_V2) % 64 == 0 && !V_is_K_view && !use_sparse),
         "quantized K/V loading needs whole block pairs per pass");
     static_assert((type_K == GGML_TYPE_F16) == (type_V == GGML_TYPE_F16), "K and V must both be F16 or both be quantized");
-    // the wide turbo loaders are specialized on the tile width, so every K pass must be a full nbatch_K2 tile
+    // The flat turbo loaders require whole tiles.
     static_assert(!ggml_cuda_fattn_mma_kv_turbo(type_K) || (DKQ/2) % nbatch_K2 == 0, "turbo K needs whole K tiles");
+    static_assert(!ggml_cuda_fattn_mma_kv_turbo(type_V) || (DV/2) % nbatch_V2 == 0, "turbo V needs whole V tiles");
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
 #if defined(TURING_MMA_AVAILABLE)
@@ -1280,7 +1264,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     cp_async_wait_all();
                 }
             } else {
-                flash_attn_ext_f16_load_tile_kv<type_K, stride_tile_K, nwarps, nbatch_fa, oob_check, nbatch_K2, type_V>
+                flash_attn_ext_f16_load_tile_kv<type_K, stride_tile_K, nwarps, nbatch_fa, oob_check, nbatch_K2>
                     ((const char *) K_h2 + int64_t(k_VKQ_0)*stride_K, tile_K, 2*k0_start, 2*k0_diff, stride_K, k_VKQ_sup);
             }
             __syncthreads();
@@ -1638,7 +1622,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                         cp_async_wait_all();
                     }
                 } else {
-                    flash_attn_ext_f16_load_tile_kv<type_V, stride_tile_V, nwarps, nbatch_fa, oob_check, nbatch_V2, type_K>
+                    flash_attn_ext_f16_load_tile_kv<type_V, stride_tile_V, nwarps, nbatch_fa, oob_check, nbatch_V2>
                         ((const char *) V_h2 + int64_t(k_VKQ_0)*stride_V, tile_V, i0_start, i0_diff, stride_V, k_VKQ_sup);
                 }
                 __syncthreads();
@@ -1891,8 +1875,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int  cols_per_thread = get_cols_per_thread();
     constexpr int  np              = cols_per_warp > ncols ? nwarps : nwarps * cols_per_warp/ncols; // Number of parallel CUDA warps per Q column.
     constexpr int  nbatch_fa       = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols);
-    constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols);
-    constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols);
+    constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_kv_turbo(type_K) ? ggml_cuda_fattn_mma_turbo_nbatch_2(DKQ, ncols) : ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols);
+    constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_kv_turbo(type_V) ? ggml_cuda_fattn_mma_turbo_nbatch_2(DV, ncols) : ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols);
     constexpr int  nbatch_combine  = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols);
     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols);
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages_kv    (DKQ, DV, ncols1, ncols2, use_sparse, type_K);
@@ -2574,7 +2558,7 @@ static __global__ void flash_attn_ext_f16(
     float2     * GGML_CUDA_RESTRICT dst_meta       = dst_meta_ptr;
 
     // Skip unused kernel variants for faster compilation:
-    if (use_logit_softcap && !(DKQ == 128 || DKQ == 256 || DKQ == 512)) {
+    if (use_logit_softcap && !ggml_cuda_fattn_softcap_has_code(DKQ)) {
         NO_DEVICE_CODE;
         return;
     }
@@ -2602,7 +2586,7 @@ static __global__ void flash_attn_ext_f16(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 
 #if defined(AMD_WMMA_AVAILABLE)
-    if (ncols1*ncols2 < 16 || DKQ > 256) {
+    if (!ggml_cuda_fattn_amd_wmma_has_code(DKQ, ncols1*ncols2)) {
         NO_DEVICE_CODE;
         return;
     }
@@ -2795,8 +2779,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
     const int  nthreads       = ggml_cuda_fattn_mma_get_nthreads      (DKQ, DV, ncols, cc);
     const int  nbatch_fa      = ggml_cuda_fattn_mma_get_nbatch_fa     (DKQ, DV, ncols, cc);
-    const int  nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2     (DKQ, DV, ncols, cc);
-    const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
+    const int  nbatch_K2      = ggml_cuda_fattn_mma_kv_turbo(type_K) ? ggml_cuda_fattn_mma_turbo_nbatch_2(DKQ, ncols) : ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols, cc);
+    const int  nbatch_V2      = ggml_cuda_fattn_mma_kv_turbo(type_V) ? ggml_cuda_fattn_mma_turbo_nbatch_2(DV, ncols) : ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols, cc);
     const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
     const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
     const int  nstages        = ggml_cuda_fattn_mma_get_nstages_kv    (DKQ, DV, ncols1, ncols2, cc, type_K);

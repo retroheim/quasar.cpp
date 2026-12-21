@@ -280,6 +280,8 @@ curl -s localhost:8091/v1/chat/completions -H 'Content-Type: application/json' -
 }' | jq -r '.choices[0].message.content'
 ```
 
+`TQ3_4S` (3.50 bpw) is `TQ3_1S` with four 32-value sub-blocks sharing one fp16 scale and 6-bit sub-scales. It is a `llama-quantize` target (`llama-quantize model-f16.gguf model-tq3_4s.gguf TQ3_4S`) with CPU and CUDA/HIP kernels (fused decode, and int8 MMQ prefill on CDNA, RDNA2 and RDNA3; `GGML_TQ_MMQ=0` turns it off). Metal, Vulkan and SYCL do not claim its ops, so they run on the CPU.
+
 **A MoE model bigger than your VRAM.** The measured example, a 16.4 GB 30B MoE on one 16 GB GPU
 (see [Numbers](#-numbers)): experts stay in RAM, the GPU keeps a cache of the hot ones.
 
