@@ -669,6 +669,10 @@ MAKE_TEST(test_video_sequence_sample_by_index) {
 //
 
 MAKE_TEST(test_audio_resample_sinc) {
+    t.assert_true("invalid rate", mtmd_helper_resample_sinc({1.0f}, 0, 16000).empty());
+    t.assert_true("excessive filter width", mtmd_helper_resample_sinc({1.0f}, INT32_MAX, 1).empty());
+    t.assert_true("excessive phases", mtmd_helper_resample_sinc({1.0f}, 16000, INT32_MAX).empty());
+
     // { source rate, { index, expected sample at 16 kHz from the d1 reference: media.py resampled } }
     const std::vector<std::pair<int32_t, std::vector<std::pair<size_t, float>>>> cases = {
         { 24000, { { 0, 0.03031061f }, { 1, 0.3568525f }, { 7, 0.745156f  }, { 100, -0.8002395f }, { 401, 0.3633046f }, { 798, -0.3846135f }, { 799, -0.3568525f } } },

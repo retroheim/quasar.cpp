@@ -315,28 +315,26 @@ static bool is_audio_file(const char * buf, size_t len) {
 static const size_t RESAMPLE_SINC_MAX_KERNEL = 1 << 22;
 static const int    RESAMPLE_SINC_ZEROS      = 6;
 
-static int resample_sinc_width(int n_old, int n_new) {
-    return (int) std::ceil(RESAMPLE_SINC_ZEROS * n_old / (std::min(n_old, n_new) * 0.99));
-}
-
-// the number of kernel values to resample from rate to target, rates must be > 0
-static size_t resample_sinc_kernel_size(int rate, int target) {
-    const int gcd   = std::gcd(rate, target);
-    const int n_old = rate / gcd;
-    const int n_new = target / gcd;
-    return (size_t) n_new * (size_t) (2 * resample_sinc_width(n_old, n_new) + n_old);
-}
-
 // mono pcm at rate resampled to target, as torchaudio.functional.resample does by default:
 // a Hann-windowed sinc over 6 zero crossings, cut at 0.99 of the lower Nyquist, one filter per output phase
 static std::vector<float> resample_sinc(const std::vector<float> & pcm, int rate, int target) {
+    if (rate <= 0 || target <= 0 || pcm.empty()) {
+        return {};
+    }
     const int     gcd   = std::gcd(rate, target);
     const int     n_old = rate / gcd;
     const int     n_new = target / gcd;
     const int     zeros = RESAMPLE_SINC_ZEROS;
     const double  cut   = std::min(n_old, n_new) * 0.99;
-    const int     width = resample_sinc_width(n_old, n_new);
-    const int     n_tap = 2 * width + n_old;
+    // Bound the phase size before computing the sinc width from the input rate.
+    if ((size_t) n_old > RESAMPLE_SINC_MAX_KERNEL / n_new) {
+        return {};
+    }
+    const int width = (int) std::ceil(zeros * n_old / cut);
+    const int n_tap = 2 * width + n_old;
+    if ((size_t) n_tap > RESAMPLE_SINC_MAX_KERNEL / n_new) {
+        return {};
+    }
 
     std::vector<float> kernel((size_t) n_new * n_tap);
     for (int j = 0; j < n_new; j++) {
@@ -349,8 +347,11 @@ static std::vector<float> resample_sinc(const std::vector<float> & pcm, int rate
         }
     }
 
-    const size_t n_out    = (size_t) std::ceil((double) n_new * pcm.size() / n_old);
     const size_t n_frames = pcm.size() / n_old + 1;
+    if (n_frames > std::vector<float>().max_size() / n_new) {
+        return {};
+    }
+    const size_t n_out = (size_t) std::ceil((double) n_new * pcm.size() / n_old);
     std::vector<float> out(n_frames * n_new);
     for (size_t f = 0; f < n_frames; f++) {
         for (int j = 0; j < n_new; j++) {
@@ -390,12 +391,18 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
         return false;
     }
 
+    if (frame_count > pcmf32_mono.max_size()) {
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
     pcmf32_mono.resize(frame_count);
     result = ma_decoder_read_pcm_frames(&decoder, pcmf32_mono.data(), frame_count, &frames_read);
     if (result != MA_SUCCESS) {
         ma_decoder_uninit(&decoder);
         return false;
     }
+
+    pcmf32_mono.resize(frames_read);
 
 #ifdef MTMD_AUDIO_DEBUG
     // save audio to wav file
@@ -413,11 +420,12 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
         if (source_rate <= 0 || target_sampler_rate <= 0) {
             return false;
         }
-        if (resample_sinc_kernel_size(source_rate, target_sampler_rate) > RESAMPLE_SINC_MAX_KERNEL) {
+        auto resampled = resample_sinc(pcmf32_mono, source_rate, target_sampler_rate);
+        if (resampled.empty() && !pcmf32_mono.empty()) {
             LOG_WRN("%s: no sinc resampling from %d Hz, the kernel would be too large\n", __func__, source_rate);
             return decode_audio_from_buf(buf_in, len, target_sampler_rate, pcmf32_mono, false);
         }
-        pcmf32_mono = resample_sinc(pcmf32_mono, source_rate, target_sampler_rate);
+        pcmf32_mono = std::move(resampled);
     }
     return true;
 }

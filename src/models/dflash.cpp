@@ -55,6 +55,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
     }
 
+    if (target_layer_ids.empty() || hparams.n_embd == 0 || target_layer_ids.size() > UINT32_MAX / hparams.n_embd) {
+        throw std::runtime_error("invalid DFlash target feature dimensions");
+    }
     hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
 
     // AngelSpec DFly fuses the target context once per DRAFT layer, so the encoder emits
