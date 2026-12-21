@@ -4,6 +4,7 @@ import socket
 import subprocess
 import pytest
 import time
+from concurrent.futures import ThreadPoolExecutor
 from utils import *
 
 # the service: a router with a UNIX socket that 'llama serve' spawns models through
@@ -260,6 +261,7 @@ def test_service_spawn_with_args():
 def test_service_spawn_reserved_args_are_stripped(monkeypatch):
     global server
     monkeypatch.setenv("LLAMA_ARG_SERVICE_SOCK", server.service_sock)
+    monkeypatch.setenv("LLAMA_SERVER_CHILD_ROLE", "measure")
     server.start()
     res = _spawn(["-hf", MODEL, "--port", "1234", "--models-max", "99"])
     assert res.status_code == 200
@@ -403,6 +405,22 @@ def test_service_spawned_model_is_evicted():
     args = item["status"]["args"]
     assert args[args.index("--ctx-size") + 1] == "256"
     assert _model(other)["status"]["value"] == "unloaded"
+
+
+def test_service_spawn_reserves_name_during_reload():
+    server.start()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(_spawn, ["-hf", MODEL, "-c", "256"], name="pending")
+        _wait_for_status("pending", {"unloaded"}, timeout=10)
+        assert server.make_request("GET", "/models?reload=1").status_code == 200
+        conflict = _spawn(["-hf", MODEL, "-c", "512"], name="pending")
+        assert conflict.status_code == 400
+        assert "already being spawned" in conflict.body["error"]["message"]
+        assert pending.result().status_code == 200
+
+    _wait_for_status("pending", {"loaded"})
+    args = _model("pending")["status"]["args"]
+    assert args[args.index("--ctx-size") + 1] == "256"
 
 
 def test_service_spawn_survives_reload():

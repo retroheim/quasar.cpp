@@ -316,6 +316,17 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     }
 }
 
+static void unset_child_env(std::vector<std::string> & env, const std::string & key) {
+    const std::string prefix = key + "=";
+    env.erase(std::remove_if(env.begin(), env.end(), [&](const std::string & e) {
+#ifdef _WIN32
+        return _strnicmp(e.c_str(), prefix.c_str(), prefix.size()) == 0;
+#else
+        return string_starts_with(e, prefix);
+#endif
+    }), env.end());
+}
+
 static std::vector<std::string> get_environment() {
     std::vector<std::string> env;
 
@@ -337,9 +348,8 @@ static std::vector<std::string> get_environment() {
     }
 #endif
 
-    env.erase(std::remove_if(env.begin(), env.end(), [](const std::string & e) {
-        return string_starts_with(e, "LLAMA_ARG_SERVICE_SOCK=");
-    }), env.end());
+    unset_child_env(env, "LLAMA_ARG_SERVICE_SOCK");
+    unset_child_env(env, SERVER_ENV_CHILD_ROLE);
     return env;
 }
 
@@ -587,9 +597,7 @@ static json cached_sidecars(const std::string & hf_repo) {
 
 // replace any inherited value of `key` in a child environment
 static void set_child_env(std::vector<std::string> & env, const std::string & key, const std::string & value) {
-    env.erase(std::remove_if(env.begin(), env.end(), [&](const std::string & e) {
-        return e.rfind(key + "=", 0) == 0;
-    }), env.end());
+    unset_child_env(env, key);
     env.push_back(key + "=" + value);
 }
 
@@ -995,12 +1003,9 @@ void server_models::load_models() {
             }
         }
 
-        // unload() acquires the lock internally, so release before each call
         for (const auto & name : to_unload) {
             SRV_INF("(reload) unloading model name=%s (source updated or removed)\n", name.c_str());
-            lk.unlock();
-            unload(name);
-            lk.lock();
+            unload_locked(lk, name);
         }
 
         // wait for all targeted models to reach UNLOADED; cv.wait handles unlock/relock
@@ -1298,7 +1303,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;
             child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_DOWNLOAD));
-            child_env.push_back("LLAMA_ARG_HF_REPO=" + name);
+            set_child_env(child_env, "LLAMA_ARG_HF_REPO", name);
 
             // the sidecars as -hf would pull them: the draft types, and the mmproj switch
             // for the one that is not a draft
@@ -1579,12 +1584,17 @@ std::string server_models::spawn(const spawn_options & opts) {
             throw std::invalid_argument("model '" + name + "' is already running");
         }
         SRV_INF("spawn of model name=%s replaces the running instance\n", name.c_str());
-        lk.unlock();
-        unload(name);
-        lk.lock();
-        wait(lk, name, [&](const server_model_meta & m) { return !busy(m); });
-        // Another spawn or reload may have changed the aliases while we waited.
+        const auto previous = it->second.subproc;
+        unload_locked(lk, name);
+        // A competing replacement can take the name while the old worker exits.
+        wait(lk, name, [&](const server_model_meta & m) {
+            return !busy(m) || mapping.at(name).subproc != previous;
+        });
+        cv.wait(lk, [this]() { return !is_reloading; });
         it = check_name();
+        if (it != mapping.end() && busy(it->second.meta)) {
+            throw std::invalid_argument("model '" + name + "' was replaced while stopping");
+        }
     }
 
     // a spawned model that took the name of a listed one gives it back when it exits
@@ -1647,6 +1657,10 @@ void server_models::on_child_log(const std::string & name, const std::string & l
 
 void server_models::unload(const std::string & name) {
     std::unique_lock<std::mutex> lk(mutex);
+    unload_locked(lk, name);
+}
+
+void server_models::unload_locked(std::unique_lock<std::mutex> & lk, const std::string & name) {
     auto it = mapping.find(name);
     if (it != mapping.end()) {
         if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADING) {

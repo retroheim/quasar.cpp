@@ -359,6 +359,7 @@ private:
     // ask the monitor to stop a running instance; send_exit is false for a child that was already force-killed
     // not thread-safe, caller must hold mutex
     void request_stop(const std::string & name, bool send_exit = true);
+    void unload_locked(std::unique_lock<std::mutex> & lk, const std::string & name);
 
     // let the monitor watch a child; kill_after > 0 force-kills it after that many seconds
     void watch_child(const std::string & name, std::shared_ptr<server_subproc> proc, server_role_type role, int port, int kill_after = 0);
