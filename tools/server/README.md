@@ -2657,6 +2657,8 @@ A spawned model is listed with `"source": "spawned"`. As for any router, a reque
 
 Keep the socket and config directories private. The service records its working directory and arguments in `service.json` for restart. It omits inline API keys, HF tokens and connect codes. Use `--api-key-file` or set `LLAMA_API_KEY` to restart an authenticated service. Supply `HF_TOKEN` again for private downloads.
 
+After a crash, the service reclaims its socket only if the path and file identity match `service.json`. If the record is missing or outdated, check which process owns the socket before removing a stale file.
+
 The config directory also contains `service.log` for background runs. Any `llama-server` started with `--service-sock PATH` offers the same socket. The service is always a router: model options such as `-m` are refused, spawn the models through the socket instead.
 
 On Windows, a service started from an SSH session stops when the session ends, as OpenSSH kills every process of the session. Start it from a local console instead.

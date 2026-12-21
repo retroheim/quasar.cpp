@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import pytest
 import time
 from utils import *
@@ -116,23 +117,56 @@ def test_service_redacts_inline_credentials():
     assert server.api_key not in lock["args"]
 
 
-def test_service_second_router_is_refused():
+@pytest.mark.parametrize("same_config", [True, False])
+def test_service_second_router_is_refused(same_config):
     global server
     server.start()
-    # a second router on the same config dir must not take over the socket, even when it
-    # finds no service.json, as in the window between the first one's bind and its lock write
+    # A second router must not take over a live socket before the first publishes its record.
     _wait_for_lock()
     os.remove(_lock_path())
     other = ServerPreset.router()
     other.server_port = server.server_port + 1
     other.service_sock = server.service_sock
-    other.config_dir = server.config_dir
+    other.config_dir = server.config_dir if same_config else server.config_dir + "-other"
     with pytest.raises(RuntimeError):
         other.start()
     other.stop()
     res = server.make_sock_request("GET", "/service/status")
     assert res.status_code == 200
     assert res.body["pid"] == server.process.pid
+
+
+@pytest.mark.parametrize("replace_with_socket", [False, True])
+def test_service_preserves_replacement_on_shutdown(replace_with_socket):
+    server.start()
+    _wait_for_lock()
+    os.unlink(server.service_sock)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as replacement:
+        if replace_with_socket:
+            replacement.bind(server.service_sock)
+            replacement.listen()
+        else:
+            with open(server.service_sock, "x") as f:
+                f.write("replacement")
+        try:
+            before = os.lstat(server.service_sock)
+            server.stop()
+            assert os.path.samestat(before, os.lstat(server.service_sock))
+        finally:
+            if os.path.exists(server.service_sock):
+                os.unlink(server.service_sock)
+
+
+def test_service_recovers_own_socket_after_crash():
+    server.start()
+    before = _wait_for_lock()
+    server.process.kill()
+    server.stop()
+    assert os.path.exists(server.service_sock)
+    server.start()
+    after = _wait_for_lock()
+    assert before["id"] != after["id"]
+    assert server.make_sock_request("GET", "/service/status").body["pid"] == after["pid"]
 
 
 def test_service_starts_over_stale_lock():

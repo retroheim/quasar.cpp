@@ -32,6 +32,7 @@ struct server_service_lock {
     std::string host;
     int         port = 0;
     std::string sock;
+    std::string sock_id;
     std::string build;
     std::string cwd;
     std::string id;    // one per service start, tells a service from the one that replaced it at the same pid
@@ -81,6 +82,7 @@ private:
     std::unique_ptr<common_file_lock> mutex; // held until the process exits
     std::string host; // of the TCP listener, for the lock file
     std::string sock;
+    std::string sock_id;
     std::string id;   // of this start, in the lock file and the status
     bool        auth = false; // the TCP listener has an API key
     std::optional<server_http_context> ctx;

@@ -86,6 +86,7 @@ std::optional<server_service_lock> server_service_lock::read() {
         lock.host  = json_value(data, "host",  std::string());
         lock.port  = json_value(data, "port",  0);
         lock.sock  = json_value(data, "sock",  std::string());
+        lock.sock_id = json_value(data, "sock_id", std::string());
         lock.build = json_value(data, "build", std::string());
         lock.id    = json_value(data, "id",    std::string());
         lock.auth  = json_value(data, "auth",  false);
@@ -106,6 +107,7 @@ void server_service_lock::write() const {
         {"host",  host},
         {"port",  port},
         {"sock",  sock},
+        {"sock_id", sock_id},
         {"build", build},
         {"id",    id},
         {"auth",  auth},
@@ -228,6 +230,33 @@ static bool server_service_dir_private(const std::filesystem::path & dir, bool f
 #endif
 }
 
+// Only reclaim the socket published by this config directory, even if another router uses the same path.
+static std::string service_socket_id(const std::filesystem::path & path) {
+#if defined(_WIN32)
+    HANDLE file = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+                    (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && tag.ReparseTag == IO_REPARSE_TAG_AF_UNIX &&
+                    GetFileInformationByHandle(file, &info);
+    CloseHandle(file);
+    if (!ok) {
+        return {};
+    }
+    return std::to_string(info.dwVolumeSerialNumber) + ":" + std::to_string(info.nFileIndexHigh) + ":" + std::to_string(info.nFileIndexLow);
+#else
+    struct stat st;
+    if (lstat(path.c_str(), &st) != 0 || !S_ISSOCK(st.st_mode)) {
+        return {};
+    }
+    return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino);
+#endif
+}
+
 bool server_service::init(const common_params & params,
                           server_models_routes & models_routes,
                           const std::function<void(server_http_context &)> & register_routes,
@@ -267,13 +296,9 @@ bool server_service::init(const common_params & params,
     const auto socket_path = std::filesystem::u8path(sock);
     const auto status = std::filesystem::symlink_status(socket_path, ec);
     if (std::filesystem::exists(status)) {
-#if defined(_WIN32)
-        const DWORD attrs = GetFileAttributesW(socket_path.c_str());
-        const bool is_socket = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) && !std::filesystem::is_symlink(status);
-#else
-        const bool is_socket = std::filesystem::is_socket(status);
-#endif
-        if (!is_socket || !std::filesystem::remove(socket_path, ec)) {
+        const auto previous = server_service_lock::read();
+        if (!previous || previous->sock != sock || previous->sock_id.empty() ||
+                previous->sock_id != service_socket_id(socket_path) || !std::filesystem::remove(socket_path, ec)) {
             SRV_ERR("refusing to replace service socket path: %s\n", sock.c_str());
             return false;
         }
@@ -412,6 +437,11 @@ bool server_service::start() {
         SRV_ERR("%s", "failed to start the service socket\n");
         return false;
     }
+    sock_id = service_socket_id(std::filesystem::u8path(sock));
+    if (sock_id.empty()) {
+        SRV_ERR("failed to identify service socket: %s\n", sock.c_str());
+        return false;
+    }
 #if !defined(_WIN32)
     if (chmod(sock.c_str(), S_IRUSR | S_IWUSR) != 0) {
         SRV_ERR("failed to restrict service socket permissions: %s\n", sock.c_str());
@@ -432,6 +462,7 @@ void server_service::write_lock(int port, int argc, char ** argv) {
     lock.host  = host;
     lock.port  = port;
     lock.sock  = sock;
+    lock.sock_id = sock_id;
     lock.build = llama_build_info();
     lock.id    = id;
     lock.auth  = auth;
@@ -453,6 +484,9 @@ void server_service::shutdown() {
     ctx->stop();
     ctx->join();
     std::error_code ec;
-    std::filesystem::remove(std::filesystem::u8path(sock), ec);
+    const auto path = std::filesystem::u8path(sock);
+    if (!sock_id.empty() && service_socket_id(path) == sock_id) {
+        std::filesystem::remove(path, ec);
+    }
     server_service_lock::remove();
 }
