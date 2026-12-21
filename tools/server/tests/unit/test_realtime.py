@@ -169,8 +169,11 @@ def test_live_asr_invalid_events(preset: str, path: str):
 
 
 def test_live_asr_depends_on_audio():
-    # the random weights of this model give a different text for each input
-    start_live_asr("tinyvoxtralrt")
+    global server
+    # Keep the reduction order stable for repeated input on the tiny random model.
+    server = ServerPreset.tinyvoxtralrt()
+    server.n_threads = 1
+    server.start()
     results = []
     for freq in [220, 880, 220]:
         with ws_connect() as ws:
