@@ -2300,10 +2300,9 @@ void ggml_backend_amx_convert_weight(struct ggml_tensor * tensor, const void * d
     });
 }
 
-// ne2 is passed explicitly to help compiler optimize repeated calls
-inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64_t ne2) {
-    const int64_t i2 = batch_idx % ne2;
-    const int64_t i3 = batch_idx / ne2;
+inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, const ggml_tensor * dst) {
+    const int64_t i2 = (batch_idx % dst->ne[2]) / (dst->ne[2] / t->ne[2]);
+    const int64_t i3 = (batch_idx / dst->ne[2]) / (dst->ne[3] / t->ne[3]);
     return i3 * t->nb[3] + i2 * t->nb[2];
 }
 
@@ -2371,9 +2370,9 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                     int mb = remaining / NB;
                     int nb = remaining % NB;
 
-                    int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
-                    int64_t src1_offset = ggml_batch_offset(src1, batch_idx, ne2);
-                    int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
+                    int64_t src0_offset = ggml_batch_offset(src0, batch_idx, dst);
+                    int64_t src1_offset = ggml_batch_offset(src1, batch_idx, dst);
+                    int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, dst);
 
                     int mb_start = mb * BLOCK_M;
                     int mb_size = std::min(BLOCK_M, M - mb_start);
@@ -2421,7 +2420,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                 for (int idx = begin; idx < end; ++idx) {
                     int batch_idx = idx / M;
                     int m         = idx % M;
-                    int64_t src1_offset = ggml_batch_offset(src1, batch_idx, ne2);
+                    int64_t src1_offset = ggml_batch_offset(src1, batch_idx, dst);
                     const float * A_data = (const float *)((const char *)src1->data + src1_offset);
                     char * wdata_batch = (char *)wdata + batch_idx * M * row_size_A;
                     from_float<vec_dot_type>(A_data + m * K, wdata_batch + m * row_size_A, K);
@@ -2447,8 +2446,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                     int batch_idx = i / NB;
                     int nb = i % NB;
 
-                    int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
-                    int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
+                    int64_t src0_offset = ggml_batch_offset(src0, batch_idx, dst);
+                    int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, dst);
                     const char * wdata_batch = (const char *)wdata + batch_idx * row_size_A;
 
                     int nb_start = nb * BLOCK_N;
@@ -2489,8 +2488,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                 int mb = remaining / NB;
                 int nb = remaining % NB;
 
-                int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
-                int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
+                int64_t src0_offset = ggml_batch_offset(src0, batch_idx, dst);
+                int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, dst);
                 const char * wdata_batch = (const char *)wdata + batch_idx * M * row_size_A;
 
                 int mb_start = mb * BLOCK_M;

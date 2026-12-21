@@ -184,6 +184,10 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             default:
                 return false;
         }
+        // The quantized packer stores only one weight matrix.
+        if (src0->type != GGML_TYPE_F16 && !ggml_is_matrix(src0)) {
+            return false;
+        }
         if (src0->ne[0] % alignment) {
             return false;
         }
@@ -204,6 +208,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         const struct ggml_tensor * src1 = op->src[1];
         return op->op == GGML_OP_MUL_MAT && src0->buffer && src0->buffer->buft == ggml_backend_amx_buffer_type() &&
                src0->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) &&
+               src0->nb[0] == ggml_element_size(src0) && src1->nb[0] == ggml_element_size(src1) &&
                (!src1->buffer || ggml_backend_buft_is_host(src1->buffer->buft));
     }
 
