@@ -15276,6 +15276,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
     }
 
+    // QSA decode stages 48 or 64 KiB of picks. Grouped prefill uses a separate buffer.
+    test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_I32, 131072, 4, 32768, 12288, 3, true, 1, 1, 253));
+    test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_I32, 131072, 4, 32768, 16384, 3, true, 1, 1, 253));
+    test_cases.emplace_back(new test_top_k_rows(GGML_TYPE_I32, 131072, 4, 32768, 16385, 3, true, 2, 1, 250, false, 2));
+
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_top_k_rows(type));
         test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 7, 1, 0));

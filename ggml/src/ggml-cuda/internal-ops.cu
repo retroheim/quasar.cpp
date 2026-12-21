@@ -14,7 +14,7 @@ static __global__ void saxpy_f32(const float * x, const float * y, float * dst, 
     dst[i] = a*x[i] + y[i];
 }
 
-static bool ggml_cuda_internal_saxpy_supported(const ggml_tensor * op) {
+static bool ggml_cuda_internal_saxpy_supported(int, const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0];
     const ggml_tensor * y = op->src[1];
 
@@ -380,7 +380,7 @@ static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
     return (2*op->src[3]->ne[0] + 4*ggml_nelements(op->src[0]))*sizeof(int32_t);
 }
 
-static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
+static bool ggml_cuda_internal_cache_assign_supported(int, const ggml_tensor * op) {
     const ggml_tensor * ids = op->src[0];
     if (ids == nullptr || op->src[1] == nullptr || !cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6])) {
         return false;
@@ -464,7 +464,7 @@ static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     return (const char *) (intptr_t) addr;
 }
 
-static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
+static bool ggml_cuda_internal_cache_fill_supported(int, const ggml_tensor * op) {
     const ggml_tensor * fills = op->src[0];
     const ggml_tensor * rows  = op->src[1];
     const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
@@ -548,7 +548,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
 // the CRF and the promotion of the hits, then the misses again so that the lists end as if the hits were promoted first, the clock, the counters
 // args: lru, the result of the assign (not read), crf, last_use, clock, decay
 // params: layer, n_slots, n_class
-static bool ggml_cuda_internal_cache_book_supported(const ggml_tensor * op) {
+static bool ggml_cuda_internal_cache_book_supported(int, const ggml_tensor * op) {
     return cache_state_supported(op, nullptr, op->src[0], op->src[2], op->src[3], op->src[4], op->src[5]) &&
         op->type == GGML_TYPE_I32 && ggml_is_contiguous(op);
 }
@@ -649,23 +649,23 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 }
 
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
-static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
+static bool ggml_cuda_internal_top_k_rows_supported(int device, const ggml_tensor * op) {
     const ggml_tensor * rows = op->src[4];
     const bool grouped = op->op_params[GGML_INTERNAL_OP_PARAMS + 1] > 1;
     if (rows && (op->type == GGML_TYPE_I32 || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) ||
                  (!grouped && !ggml_are_same_shape(rows, op)))) {
         return false;
     }
-    // the launcher stages the picks in dynamic shared memory without opting in above the 48 KiB default
+    // Only the ungrouped kernel without precomputed rows stages picks in shared memory.
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
-        op->src[0]->ne[0] <= 48*1024/(int) sizeof(int32_t) &&
+        (grouped || rows || op->src[0]->ne[0] <= int64_t(ggml_cuda_info().devices[device].smpb / sizeof(int32_t))) &&
         (grouped || op->ne[0] <= 65535*CUDA_TOP_K_ROWS_BLOCK_SIZE) &&
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
 struct ggml_cuda_internal_op {
     const char * id;
-    bool (*supported)(const ggml_tensor * op);
+    bool (*supported)(int device, const ggml_tensor * op);
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
@@ -692,9 +692,9 @@ static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tenso
     return nullptr;
 }
 
-bool ggml_cuda_internal_op_supported(const ggml_tensor * op) {
+bool ggml_cuda_internal_op_supported(int device, const ggml_tensor * op) {
     const ggml_cuda_internal_op * iop = ggml_cuda_internal_op_find(op);
-    return iop != nullptr && iop->supported(op);
+    return iop != nullptr && iop->supported(device, op);
 }
 
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
