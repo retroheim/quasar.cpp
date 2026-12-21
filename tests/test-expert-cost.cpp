@@ -118,8 +118,12 @@ static void test_cache_file() {
     // tmpnam can return a drive-root path an ordinary user cannot write, so build the name under TEMP
     const char * tmp_dir = getenv("TEMP");
     char tmpl[512];
-    snprintf(tmpl, sizeof(tmpl), "%s\\llama-expert-cost-%d.tmp", tmp_dir ? tmp_dir : ".", (int) _getpid());
-    FILE * tmp_file = fopen(tmpl, "w");
+    const int len = snprintf(tmpl, sizeof(tmpl), "%s\\llama-expert-cost-%d.tmp", tmp_dir && *tmp_dir ? tmp_dir : ".", (int) _getpid());
+    CHECK(len > 0 && (size_t) len < sizeof(tmpl));
+    if (len <= 0 || (size_t) len >= sizeof(tmpl)) {
+        return;
+    }
+    FILE * tmp_file = fopen(tmpl, "wx");
     CHECK(tmp_file != nullptr);
     if (tmp_file == nullptr) {
         return;
@@ -132,7 +136,7 @@ static void test_cache_file() {
     if (fd < 0) {
         return;
     }
-    fclose(fdopen(fd, "w"));
+    CHECK(close(fd) == 0);
 #endif
     const std::string path = tmpl;
 

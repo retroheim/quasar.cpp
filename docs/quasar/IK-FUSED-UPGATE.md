@@ -127,7 +127,7 @@ scale loaders). Directory `$EVAL` holds `Qwen3-1.7B-BF16.gguf`, `imat.gguf` and 
 (`<models-dir>/eval`).
 
 ```sh
-EVAL=/path/to/models/eval   # example; any directory, quote it below if it has spaces
+EVAL="/path/to/models/eval"
 for Q in IQ4_KS IQ3_K; do
   ./build-cuda/bin/llama-quantize --imatrix "$EVAL"/imat.gguf "$EVAL"/Qwen3-1.7B-BF16.gguf /tmp/q17-$Q.gguf $Q 8
 done
