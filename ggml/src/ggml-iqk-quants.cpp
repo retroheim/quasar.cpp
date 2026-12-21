@@ -5128,24 +5128,11 @@ static bool iqk_kt_cpu_ok() {
 }
 #endif
 
-void iqk_kt_can_quantize(ggml_type type) {
-#if !defined(GGML_KT_SIMD)
-    // the type test is always true; it keeps this stub from being flagged -Wmissing-noreturn
-    if (type != GGML_TYPE_COUNT) {
-        GGML_ABORT("%s: trellis quantization needs an x86 build with AVX2", ggml_type_name(type));
-    }
-#elif defined(GGML_KT_PRAGMA)
-    if (!iqk_kt_cpu_ok()) {
-        GGML_ABORT("%s: trellis quantization needs a CPU with AVX2, FMA and F16C", ggml_type_name(type));
-    }
-#else
-    GGML_UNUSED(type);
-#endif
-}
-
 template <typename Impl>
 size_t quantize_kt_rows(ggml_type type, const float * src, void * dst, int64_t nrows, int64_t n_per_row, Impl impl) {
-    iqk_kt_can_quantize(type);
+    if (!ggml_iqk_quantize_supported(type)) {
+        GGML_ABORT("%s: trellis quantization needs an x86 build and a CPU with AVX2, FMA and F16C", ggml_type_name(type));
+    }
     GGML_ASSERT(n_per_row % QK_K == 0);
     const size_t row_size = ggml_row_size(type, n_per_row);
     char * qrow = (char *) dst;
@@ -5158,6 +5145,19 @@ size_t quantize_kt_rows(ggml_type type, const float * src, void * dst, int64_t n
 }
 
 } // namespace
+
+bool ggml_iqk_quantize_supported(ggml_type type) {
+    if (type != GGML_TYPE_IQ1_KT && type != GGML_TYPE_IQ2_KT && type != GGML_TYPE_IQ3_KT && type != GGML_TYPE_IQ4_KT) {
+        return true;
+    }
+#if defined(GGML_KT_PRAGMA)
+    return iqk_kt_cpu_ok();
+#elif defined(GGML_KT_SIMD)
+    return true;
+#else
+    return false;
+#endif
+}
 
 size_t quantize_iq1_kt(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
     std::vector<float> scales(n_per_row/QuantizerIQ1KT::kBlockSize);

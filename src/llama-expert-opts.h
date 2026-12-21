@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 
@@ -18,5 +19,11 @@ struct llama_expert_opts {
     static llama_expert_opts parse(const char * s);
 
     // the value of key, else the environment variable env, else nullptr
-    const char * get(const char * key, const char * env) const;
+    const char * get(const char * key, const char * env) const {
+        const auto it = kv.find(key);
+        if (it != kv.end()) {
+            return it->second.c_str();
+        }
+        return env ? std::getenv(env) : nullptr;
+    }
 };

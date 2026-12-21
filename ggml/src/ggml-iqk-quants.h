@@ -60,6 +60,7 @@ GGML_API void   dequantize_row_iq2_kl(const block_iq2_kl * GGML_RESTRICT x, floa
 GGML_API size_t quantize_iq2_kl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 
 // trellis types (rows must be a multiple of QK_K; quantization needs AVX2)
+GGML_API bool   ggml_iqk_quantize_supported(enum ggml_type type);
 GGML_API void   quantize_row_iq1_kt_ref(const float * GGML_RESTRICT x, block_iq1_kt * GGML_RESTRICT y, int64_t k);
 GGML_API void   dequantize_row_iq1_kt(const block_iq1_kt * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API size_t quantize_iq1_kt(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);

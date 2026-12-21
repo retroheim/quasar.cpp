@@ -4845,9 +4845,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
+#ifndef GGML_USE_MUSA
         case GGML_OP_GATED_DELTA_NET_REPLAY:
             ggml_cuda_op_gated_delta_net_replay(ctx, dst);
             break;
+#endif // GGML_USE_MUSA
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;

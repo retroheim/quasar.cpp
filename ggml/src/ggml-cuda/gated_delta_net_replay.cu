@@ -9,6 +9,8 @@
 // Output layout (floats): [ attn S_v*H*n_tokens*n_seqs | base D*n_seqs | records (K-1)*R*n_seqs ], D = S_v*S_v*H
 //   m = min(n_tokens - 1, K - 1), t_base = n_tokens - 1 - m: base = state after token t_base, record j = token t_base+1+j.
 
+// MUSA disables replay in supports_op. Its compiler crashes on the 128-wide kernel.
+#ifndef GGML_USE_MUSA
 namespace {
 
 constexpr int GDN_REPLAY_COLS_PER_BLOCK = 4;
@@ -206,3 +208,4 @@ void ggml_cuda_op_gated_delta_net_replay(ggml_backend_cuda_context & ctx, ggml_t
         default:  GGML_ABORT("unsupported S_v for GATED_DELTA_NET_REPLAY");
     }
 }
+#endif // GGML_USE_MUSA
