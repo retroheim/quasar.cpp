@@ -263,6 +263,8 @@ std::unique_ptr<llama_expert_blob_cache> llama_expert_blob_cache::open(const std
         fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_DIRECT, 0600);
         is_direct = fd >= 0;
     }
+#   else
+    GGML_UNUSED(direct);
 #   endif
     if (fd < 0) {
         fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
