@@ -36,37 +36,72 @@ static void print_usage() {
         "Server options such as --port, --host or --models-max are passed to the server.\n");
 }
 
-static bool has_arg(const std::vector<std::string> & args, const std::string & name) {
-    for (auto a : args) {
-        std::replace(a.begin(), a.end(), '_', '-');
-        if (a == name) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // -hf is left to the server, as a preset repo makes a router
-static bool has_model_args(const std::vector<std::string> & args) {
+static bool check_service_args(const std::vector<std::string> & args, const server_service_lock * previous = nullptr, const char * cwd = nullptr) {
     std::vector<std::string> argv_s = { "llama-server" };
     argv_s.insert(argv_s.end(), args.begin(), args.end());
     std::vector<char *> argv;
     for (auto & a : argv_s) {
         argv.push_back(a.data());
     }
-    common_preset preset;
     try {
-        preset = common_preset_context(LLAMA_EXAMPLE_SERVER).load_from_args((int) argv.size(), argv.data());
-    } catch (const std::exception &) {
-        return false; // the server reports the bad args
-    }
-    for (const char * key : { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO" }) {
-        std::string val;
-        if (preset.get_option(key, val)) {
+        common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+        const auto preset = ctx.load_from_args((int) argv.size(), argv.data());
+        for (const char * key : { "LLAMA_ARG_MODEL", "LLAMA_ARG_MODEL_URL", "LLAMA_ARG_DOCKER_REPO" }) {
+            std::string val;
+            if (preset.get_option(key, val)) {
+                fprintf(stderr, "error: the service runs a router, remove the model options (-m, -mu, -dr) and spawn models through the service\n");
+                return false;
+            }
+        }
+        if (!previous) {
             return true;
         }
+
+        // Run only side-effect-free checks here. The full parser can truncate the active log.
+        for (const char * name : { "help", "version", "cache-list", "list-devices", "completion-bash" }) {
+            if (preset.options.count(ctx.key_to_opt.at(name))) {
+                fprintf(stderr, "error: --%s exits without starting a service\n", name);
+                return false;
+            }
+        }
+        for (const auto & [opt, value] : preset.options) {
+            if (opt.handler_int) {
+                try {
+                    std::stoi(value);
+                } catch (const std::exception &) {
+                    fprintf(stderr, "error: expected an integer for %s\n", opt.args.front());
+                    return false;
+                }
+            }
+        }
+
+        common_params params;
+        for (const std::string key : { "LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE" }) {
+            const auto & opt = ctx.key_to_opt.at(key);
+            auto apply = [&](std::string value) {
+                if (cwd && key == "LLAMA_ARG_API_KEY_FILE") {
+                    value = (std::filesystem::path(cwd) / value).string();
+                }
+                opt.handler_string(params, value);
+            };
+            std::string value;
+            if (opt.get_value_from_env(value)) {
+                apply(value);
+            }
+            if (preset.get_option(key, value)) {
+                apply(value);
+            }
+        }
+        if (previous->auth && params.api_keys.empty()) {
+            fprintf(stderr, "error: the service uses an API key and the record does not keep it, pass --api-key-file (or set LLAMA_API_KEY) to restart\n");
+            return false;
+        }
+    } catch (const std::exception & e) {
+        fprintf(stderr, "invalid service options: %s\n", e.what());
+        return false;
     }
-    return false;
+    return true;
 }
 
 static void set_env(const char * key, const char * value) {
@@ -106,20 +141,8 @@ static int service_run(std::vector<std::string> args, bool detached, bool requir
     return llama_server((int) argv.size(), argv.data(), require_auth ? server_service_mode::require_auth : server_service_mode::enabled);
 }
 
-static bool check_no_model_args(const std::vector<std::string> & args) {
-    if (has_model_args(args)) {
-        fprintf(stderr, "error: the service runs a router, remove the model options (-m, -mu, -dr) and spawn models through the service\n");
-        return false;
-    }
-    return true;
-}
-
 // expect_auth: the service had an API key on its TCP listener before, a restart must not drop it
 static int service_start(const std::vector<std::string> & args, bool expect_auth = false, const char * cwd = nullptr) {
-    if (!check_no_model_args(args)) {
-        return 1;
-    }
-
     auto lock = server_service_lock::read();
     if (lock.has_value() && server_service_running()) {
         printf("service is already running (pid %d) at http://%s:%d\n", lock->pid, lock->host.c_str(), lock->port);
@@ -252,7 +275,7 @@ int llama_service(int argc, char ** argv) {
     }
 
     if (cmd == "start") {
-        return service_start(args);
+        return check_service_args(args) ? service_start(args) : 1;
     }
     if (cmd == "stop") {
         return service_stop();
@@ -272,8 +295,7 @@ int llama_service(int argc, char ** argv) {
                 cwd = lock->cwd.c_str();
             }
         }
-        if (expect_auth && !has_arg(args, "--api-key") && !has_arg(args, "--api-key-file") && getenv("LLAMA_API_KEY") == nullptr && getenv("LLAMA_ARG_API_KEY_FILE") == nullptr) {
-            fprintf(stderr, "error: the service uses an API key and the record does not keep it, pass --api-key-file (or set LLAMA_API_KEY) to restart\n");
+        if (!check_service_args(args, lock ? &*lock : nullptr, cwd)) {
             return 1;
         }
         if (service_stop() != 0) {
@@ -290,7 +312,7 @@ int llama_service(int argc, char ** argv) {
         if (detached) {
             args.erase(args.begin());
         }
-        if (!check_no_model_args(args)) {
+        if (!check_service_args(args)) {
             return 1;
         }
         return service_run(args, detached, require_auth);

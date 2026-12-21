@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import subprocess
 import pytest
 import time
 from utils import *
@@ -115,6 +116,36 @@ def test_service_redacts_inline_credentials():
     assert lock["auth"]
     assert "--api-key" not in lock["args"]
     assert server.api_key not in lock["args"]
+
+
+def test_service_rejects_restart_before_stopping(tmp_path):
+    server.api_key = "test-key"
+    server.start()
+    lock = _wait_for_lock()
+    assert server.process is not None
+    app = os.path.join(os.path.dirname(server.process.args[0]), "llama")
+    if not os.path.isfile(app):
+        pytest.skip("requires the llama-app target")
+
+    env = dict(os.environ, XDG_CONFIG_HOME=os.path.abspath(server.config_dir))
+    env.pop("LLAMA_API_KEY", None)
+    env.pop("LLAMA_ARG_API_KEY_FILE", None)
+    log = tmp_path / "active.log"
+    log.write_text("keep this log")
+
+    def reject(*args):
+        result = subprocess.run([app, "service", "restart", "--log-file", str(log), *args], env=env, timeout=15)
+        assert result.returncode == 1
+        assert server.make_sock_request("GET", "/service/status").body["id"] == lock["id"]
+        assert log.read_text() == "keep this log"
+
+    for args in (["-m", "missing.gguf"], ["--port"], ["--port", "bad"], ["--invalid"], ["--help"], ["-cl"]):
+        reject("--api-key", "replacement", *args)
+
+    keys = tmp_path / "keys"
+    reject("--api-key-file", str(keys))
+    keys.write_text("# no usable keys\n")
+    reject("--api-key-file", str(keys))
 
 
 @pytest.mark.parametrize("same_config", [True, False])
