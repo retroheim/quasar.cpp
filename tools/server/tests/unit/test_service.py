@@ -291,6 +291,14 @@ def test_service_spawn_replace():
     assert res.status_code == 400
     assert "already running" in res.body["error"]["message"]
 
+    # A rejected replacement must leave the running worker alone.
+    other = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+    assert _find(other) is not None
+    res = _spawn(["-hf", MODEL, "--alias", other], replace=True)
+    assert res.status_code == 400
+    assert "alias" in res.body["error"]["message"]
+    assert _model(MODEL)["status"]["value"] == "loaded"
+
     res = _spawn(["-hf", MODEL, "-c", "512"], replace=True)
     assert res.status_code == 200
     _wait_for_status(MODEL, {"loaded"})

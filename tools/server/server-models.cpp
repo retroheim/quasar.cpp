@@ -1533,31 +1533,6 @@ std::string server_models::spawn(const spawn_options & opts) {
     auto busy = [](const server_model_meta & m) {
         return m.is_running() || m.status == SERVER_MODEL_STATUS_DOWNLOADING;
     };
-    auto it = mapping.find(name);
-    if (it != mapping.end() && it->second.spawning) {
-        throw std::invalid_argument("model '" + name + "' is already being spawned");
-    }
-    if (it != mapping.end() && busy(it->second.meta)) {
-        if (!opts.replace) {
-            throw std::invalid_argument("model '" + name + "' is already running");
-        }
-        SRV_INF("spawn of model name=%s replaces the running instance\n", name.c_str());
-        lk.unlock();
-        unload(name);
-        lk.lock();
-        wait(lk, name, [&](const server_model_meta & m) { return !busy(m); });
-        it = mapping.find(name);
-    }
-    if (it != mapping.end() && it->second.spawning) {
-        throw std::invalid_argument("model '" + name + "' is already being spawned");
-    }
-
-    // a spawned model that took the name of a listed one gives it back when it exits
-    std::optional<server_model_meta> shadow;
-    if (it != mapping.end()) {
-        shadow = it->second.meta.is_spawned() ? it->second.shadow : std::optional<server_model_meta>(it->second.meta);
-    }
-
     server_model_meta meta;
     meta.source       = SERVER_MODEL_SOURCE_SPAWNED;
     meta.preset       = full;
@@ -1567,21 +1542,48 @@ std::string server_models::spawn(const spawn_options & opts) {
     meta.spawn_cwd    = opts.cwd;
     meta.spawn_env    = env;
     parse_aliases_tags(meta);
-    for (const auto & [key, inst] : mapping) {
-        if (key == name) {
-            continue;
+    auto check_name = [&]() {
+        auto it = mapping.find(name);
+        if (it != mapping.end() && it->second.spawning) {
+            throw std::invalid_argument("model '" + name + "' is already being spawned");
         }
-        if (inst.meta.aliases.count(name)) {
-            throw std::invalid_argument("model name '" + name + "' conflicts with alias of model '" + key + "'");
-        }
-        for (const auto & alias : meta.aliases) {
-            if (key == alias || inst.meta.aliases.count(alias)) {
-                throw std::invalid_argument("alias '" + alias + "' conflicts with model '" + key + "'");
+        for (const auto & [key, inst] : mapping) {
+            if (key == name) {
+                continue;
+            }
+            if (inst.meta.aliases.count(name)) {
+                throw std::invalid_argument("model name '" + name + "' conflicts with alias of model '" + key + "'");
+            }
+            for (const auto & alias : meta.aliases) {
+                if (key == alias || inst.meta.aliases.count(alias)) {
+                    throw std::invalid_argument("alias '" + alias + "' conflicts with model '" + key + "'");
+                }
             }
         }
-    }
+        return it;
+    };
+
+    auto it = check_name();
     meta.update_args(ctx_preset, bin_path);
     meta.update_caps(base_params);
+    if (it != mapping.end() && busy(it->second.meta)) {
+        if (!opts.replace) {
+            throw std::invalid_argument("model '" + name + "' is already running");
+        }
+        SRV_INF("spawn of model name=%s replaces the running instance\n", name.c_str());
+        lk.unlock();
+        unload(name);
+        lk.lock();
+        wait(lk, name, [&](const server_model_meta & m) { return !busy(m); });
+        // Another spawn or reload may have changed the aliases while we waited.
+        it = check_name();
+    }
+
+    // a spawned model that took the name of a listed one gives it back when it exits
+    std::optional<server_model_meta> shadow;
+    if (it != mapping.end()) {
+        shadow = it->second.meta.is_spawned() ? it->second.shadow : std::optional<server_model_meta>(it->second.meta);
+    }
 
     instance_t inst;
     inst.subproc = std::make_shared<server_subproc>();
