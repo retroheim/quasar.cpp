@@ -490,7 +490,7 @@ void server_models::add_model(server_model_meta && meta) {
 
     // check model name does not conflict with existing aliases
     for (const auto & [key, inst] : mapping) {
-        if (inst.meta.aliases.count(meta.name)) {
+        if (inst.reserves_alias(meta.name)) {
             throw std::runtime_error(string_format("model name '%s' conflicts with alias of model '%s'",
                 meta.name.c_str(), key.c_str()));
         }
@@ -505,7 +505,7 @@ void server_models::add_model(server_model_meta && meta) {
                 alias.c_str(), meta.name.c_str()));
         }
         for (const auto & [key, inst] : mapping) {
-            if (inst.meta.aliases.count(alias)) {
+            if (inst.reserves_alias(alias)) {
                 throw std::runtime_error(string_format("alias '%s' for model '%s' conflicts with alias of model '%s'",
                     alias.c_str(), meta.name.c_str(), key.c_str()));
             }
@@ -917,6 +917,7 @@ void server_models::load_models() {
     // We temporarily release it only when calling functions that acquire it internally (unload)
     std::unique_lock<std::mutex> lk(mutex);
 
+    cv.wait(lk, [this]() { return !is_reloading; });
     need_reload = false;
     bool is_first_load = mapping.empty();
 
@@ -965,9 +966,21 @@ void server_models::load_models() {
             startup_models = std::move(models_to_load);
         }
 
-        lk.unlock();
+        return;
     } else {
-        // RELOAD: diff the new preset list against the current mapping and reconcile
+        // Release waiting loads and spawns even if a new preset fails validation.
+        struct reload_guard {
+            server_models & models;
+            std::unique_lock<std::mutex> & lock;
+
+            ~reload_guard() {
+                if (!lock.owns_lock()) {
+                    lock.lock();
+                }
+                models.is_reloading = false;
+                models.cv.notify_all();
+            }
+        } guard{*this, lk};
         is_reloading = true;
 
         // find running models whose source was removed or whose preset changed
@@ -1049,7 +1062,7 @@ void server_models::load_models() {
                 bool conflict = false;
                 for (const auto & [other_name, other_inst] : mapping) {
                     if (other_name == name) continue;
-                    if (other_name == alias || other_inst.meta.aliases.count(alias)) {
+                    if (other_name == alias || other_inst.reserves_alias(alias)) {
                         SRV_WRN("(reload) alias '%s' for model '%s' conflicts with model '%s', skipping\n",
                             alias.c_str(), name.c_str(), other_name.c_str());
                         conflict = true;
@@ -1102,16 +1115,11 @@ void server_models::load_models() {
         apply_hidden();
         sched->measure_unmeasured(lk);
 
-        // clear reload flag under the lock, this releases the load() calls waiting on !is_reloading
-        is_reloading = false;
-        cv.notify_all();
-
         log_available_models();
-
-        lk.unlock();
-
-        notify_sse("models_reload", "*");
     }
+
+    lk.unlock();
+    notify_sse("models_reload", "*");
 }
 
 void server_models::load_startup_models() {
@@ -1551,11 +1559,11 @@ std::string server_models::spawn(const spawn_options & opts) {
             if (key == name) {
                 continue;
             }
-            if (inst.meta.aliases.count(name)) {
+            if (inst.reserves_alias(name)) {
                 throw std::invalid_argument("model name '" + name + "' conflicts with alias of model '" + key + "'");
             }
             for (const auto & alias : meta.aliases) {
-                if (key == alias || inst.meta.aliases.count(alias)) {
+                if (key == alias || inst.reserves_alias(alias)) {
                     throw std::invalid_argument("alias '" + alias + "' conflicts with model '" + key + "'");
                 }
             }

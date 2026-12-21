@@ -252,6 +252,11 @@ private:
 
         std::shared_ptr<server_log_ring> log = nullptr;
 
+        // Keep the preset's aliases available for restoration when the spawned worker exits.
+        bool reserves_alias(const std::string & alias) const {
+            return meta.aliases.count(alias) || (shadow && shadow->aliases.count(alias));
+        }
+
         // ask the child to exit (it handles the command on its stdin, see server_role::setup)
         void request_exit() const;
     };

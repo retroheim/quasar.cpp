@@ -326,6 +326,28 @@ def test_service_spawned_model_restores_cache_entry_on_unload():
     assert args[args.index("--ctx-size") + 1] == "1024"  # the router's own -c, not the spawn's
 
 
+def test_service_shadow_alias_and_failed_reload(tmp_path):
+    preset = tmp_path / "models.ini"
+    original = f"[original]\nhf-repo = {MODEL}\nalias = reserved\n"
+    preset.write_text(original)
+    server.models_preset = str(preset)
+    server.start()
+    assert "reserved" in _model("original")["aliases"]
+
+    assert _spawn(["-hf", MODEL, "--alias", "active"], name="original").status_code == 200
+    _wait_for_status("original", {"loaded"})
+    assert _spawn(["-hf", MODEL], name="reserved").status_code == 400
+    assert _spawn(["-hf", MODEL, "--alias", "reserved"], name="other").status_code == 400
+
+    # A rejected preset must release requests waiting for reload to finish.
+    preset.write_text(original + f"[active]\nhf-repo = {MODEL}\n")
+    res = server.make_request("GET", "/models?reload=1")
+    assert res.status_code >= 400
+    assert "alias" in res.body["error"]["message"]
+    res = server.make_sock_request("POST", "/service/spawn", data={"name": "other", "args": ["-hf", MODEL]}, timeout=10)
+    assert res.status_code == 200
+
+
 def test_service_spawn_hf_without_tag():
     global server
     server.start()
