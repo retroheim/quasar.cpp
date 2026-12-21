@@ -125,7 +125,7 @@ def test_service_rejects_restart_before_stopping(tmp_path):
     assert server.process is not None
     app = os.path.join(os.path.dirname(server.process.args[0]), "llama")
     if not os.path.isfile(app):
-        pytest.skip("requires the llama-app target")
+        raise pytest.skip.Exception("requires the llama-app target")
 
     env = dict(os.environ, XDG_CONFIG_HOME=os.path.abspath(server.config_dir))
     env.pop("LLAMA_API_KEY", None)
