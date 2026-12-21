@@ -977,8 +977,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
         cb(*sel_rows, "indexer_sel_rows", il);
 
+        // Keep the same row dependency for grouped prefill and single-token decode so the reserved graph fits both.
         ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                inp_kpool->n_kv, n_res, n_group, type_mask, n_group == 1 ? *sel_rows : nullptr); // [n_res, n_groups*n_group]
+                inp_kpool->n_kv, n_res, n_group, type_mask, *sel_rows); // [n_res, n_groups*n_group]
         cb(sel, "indexer_sel", il);
 
         // probed with the row-list attention: a backend without the op keeps the mask path
