@@ -5505,6 +5505,9 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
 
     const struct htp_fa_kernel_params * kparams = (const struct htp_fa_kernel_params *) octx->kernel_params;
 
+    if (kparams->kernel_type == HTP_FA_KERNEL_UNSUPPORTED || kparams->n_kv_blocks > FA_MAX_KV_BLOCKS) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;
     }
@@ -5551,6 +5554,9 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
     factx.m1          = kparams->m1;
 
     const uint32_t n_head = q->ne[2];
+    if (n_head > sizeof(factx.ddr->slopes) / sizeof(factx.ddr->slopes[0])) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
 
     factx.ddr = (struct hvx_fa_ddr_spad *) fa_get_ddr_spad(octx, sizeof(struct hvx_fa_ddr_spad));
     if (!factx.ddr) {
