@@ -20,10 +20,16 @@ corresponding model-weight quantization types are `TQ3_1S` (45) and `TQ4_1S`
 
 ## Usage
 
+F16 remains the default for both caches. When KV memory limits context length, Quasar recommends `--turbo-kv` for compatible CPU and CUDA models. It selects Turbo6 keys and Turbo4 values.
+
 ```bash
-llama-cli -m model.gguf -c 8192 -ngl 99 \
-    --cache-type-k q8_0 --cache-type-v turbo3
+llama-cli -m model.gguf -c 8192 -ngl 99 --turbo-kv
+llama-server -m model.gguf -c 8192 -ngl 99 --turbo-kv
 ```
+
+The CLI, server, completion and perplexity tools treat the preset like `-ctk turbo6 -ctv turbo4`. A later `-ctk` or `-ctv` overrides that side. Use the explicit pair in `llama-bench`. Check [backend support](#turbo5-and-turbo6) first. Models requiring identical K and V types, including MLA models, cannot use this pair. The automatic high-GQA adjustment applies only to symmetric requests. Validate quality on your own model before deploying.
+
+On Qwen3 0.6B Q8_0 with CUDA on an RTX A4000, the preset used 18.02 MiB of KV buffers at 512 cells versus 56.00 MiB for F16. Across two WikiText-2 samples (2,040 predictions), top-token agreement with a CPU F16 reference was 90.4% for the preset and 94.0% for `-ctk q8_0 -ctv turbo4` (22.17 MiB). The preset trades quality for memory. It does not guarantee faster decoding.
 
 The flag parser accepts any combination of `f32`, `f16`, `bf16`, `q8_0`,
 `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1` and `turbo2` to `turbo6` for K and V.

@@ -2543,6 +2543,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--turbo-kv"},
+        "recommended KV compression preset for compatible CPU and CUDA models (-ctk turbo6 -ctv turbo4)",
+        [](common_params & params) {
+            params.cache_type_k = GGML_TYPE_TURBO6_0;
+            params.cache_type_v = GGML_TYPE_TURBO4_0;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"

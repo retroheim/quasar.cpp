@@ -257,6 +257,18 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
 
+    for (auto example : {LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}) {
+        common_params cache;
+        assert(cache.cache_type_k == GGML_TYPE_F16 && cache.cache_type_v == GGML_TYPE_F16);
+        argv = {"binary_name", "-m", "model_file.gguf", "--turbo-kv"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
+        assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_TURBO4_0);
+
+        argv.insert(argv.end(), {"-ctk", "q8_0", "-ctv", "turbo3"});
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
+        assert(cache.cache_type_k == GGML_TYPE_Q8_0 && cache.cache_type_v == GGML_TYPE_TURBO3_0);
+    }
+
     {
         auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
             common_params shard_params;
