@@ -92,6 +92,11 @@ jobs:
           hf_bucket: ggml-org/cache
           save: true
 
+      - name: Test Metal top-k and depthwise convolution
+        run: |
+          ./build/bin/test-backend-ops test -b MTL0 -o TOP_K -p 'ne=\[(128|139|256),1,'
+          ./build/bin/test-backend-ops test -b MTL0 -o CONV_2D_DW -p 'ne_input=\[(17,34,9|32,8,64),1\]'
+
       - name: Check for leaks
         run: |
           cmd=(./build/bin/test-thread-safety -hf ggml-org/gemma-3-270m-qat-GGUF -ngl 99 -p "$(printf 'hello %.0s' {1..128})" -n 16 -c 512 -ub 32 -np 2 -t 2 -lv 1)
