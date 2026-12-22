@@ -316,6 +316,16 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
             }
             if (key_to_opt.find(key) != key_to_opt.end()) {
                 const auto & opt = key_to_opt.at(key);
+                if (key == "turbo-kv") {
+                    // Explicit cache types in the same INI section take precedence.
+                    if (common_arg_utils::is_truthy(value)) {
+                        preset.options.emplace(key_to_opt.at("cache-type-k"), ggml_type_name(COMMON_PRESET_TURBO_K));
+                        preset.options.emplace(key_to_opt.at("cache-type-v"), ggml_type_name(COMMON_PRESET_TURBO_V));
+                    } else if (!common_arg_utils::is_falsey(value)) {
+                        throw std::runtime_error("expected a boolean value for turbo-kv");
+                    }
+                    continue;
+                }
                 if (is_bool_arg(opt)) {
                     preset.options[opt] = parse_bool_arg(opt, key, value);
                 } else {

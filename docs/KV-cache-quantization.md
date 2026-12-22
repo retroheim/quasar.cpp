@@ -29,6 +29,8 @@ llama-server -m model.gguf -c 8192 -ngl 99 --turbo-kv
 
 The CLI, server, completion and perplexity tools treat the preset like `-ctk turbo6 -ctv turbo4`. A later `-ctk` or `-ctv` overrides that side. Use the explicit pair in `llama-bench`. Check [backend support](#turbo5-and-turbo6) first. Models requiring identical K and V types, including MLA models, cannot use this pair. The automatic high-GQA adjustment applies only to symmetric requests. Validate quality on your own model before deploying.
 
+In INI files, `turbo-kv = true` sets both cache types. An explicit `cache-type-k` or `cache-type-v` in that section overrides its side. `turbo-kv = false` leaves inherited cache types unchanged.
+
 On Qwen3 0.6B Q8_0 with CUDA on an RTX A4000, the preset used 18.02 MiB of KV buffers at 512 cells versus 56.00 MiB for F16. Across two WikiText-2 samples (2,040 predictions), top-token agreement with a CPU F16 reference was 90.4% for the preset and 94.0% for `-ctk q8_0 -ctv turbo4` (22.17 MiB). The preset trades quality for memory. It does not guarantee faster decoding.
 
 The flag parser accepts any combination of `f32`, `f16`, `bf16`, `q8_0`,
@@ -47,7 +49,7 @@ printed) before the quantized-V check runs, so a turbo V cache never reaches
 that error. A quantized V cache of another type with flash attention explicitly
 disabled is an error, matching upstream behavior.
 
-The same flags work in `llama-server`, `llama-bench`, and `llama-perplexity`.
+The explicit `-ctk` and `-ctv` flags work in `llama-server`, `llama-bench`, and `llama-perplexity`.
 
 ## turbo5 and turbo6
 

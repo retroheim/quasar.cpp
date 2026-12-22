@@ -2,11 +2,15 @@
 #include "common.h"
 #include "download.h"
 #include "llama.h"
+#include "preset.h"
 #include "speculative.h"
 
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -267,6 +271,39 @@ static void test(void) {
         argv.insert(argv.end(), {"-ctk", "q8_0", "-ctv", "turbo3"});
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
         assert(cache.cache_type_k == GGML_TYPE_Q8_0 && cache.cache_type_v == GGML_TYPE_TURBO3_0);
+    }
+
+    {
+        common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+        auto from_args = [&](std::vector<std::string> args) {
+            args.insert(args.begin(), "llama-server");
+            return ctx.load_from_args(args.size(), list_str_to_char(args).data());
+        };
+        const auto path = std::filesystem::temp_directory_path() / ("test-turbo-kv-" + std::to_string(std::random_device{}()) + ".ini");
+        std::ofstream(path) << "[default]\nturbo-kv = false\n"
+                            << "[model]\ncache-type-k = q8_0\n"
+                            << "[compressed]\nturbo-kv = true\ncache-type-v = turbo3\n";
+        common_preset global;
+        auto presets = ctx.load_from_ini(path, global);
+        std::filesystem::remove(path);
+
+        common_params cache;
+        if (presets.count("default")) {
+            presets.at("default").apply_to_params(cache);
+        }
+        assert(cache.cache_type_k == GGML_TYPE_F16 && cache.cache_type_v == GGML_TYPE_F16);
+        presets.at("compressed").apply_to_params(cache);
+        assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_TURBO3_0);
+
+        auto worker = presets.at("model");
+        worker.merge(from_args({"--turbo-kv", "-ctv", "f16"}));
+        from_args(worker.to_args()).apply_to_params(cache);
+        assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_F16);
+
+        auto spawned = from_args({"-ctk", "q8_0", "-ctv", "f16"});
+        spawned.merge(from_args({"-ctk", "f16", "--turbo-kv"}));
+        spawned.apply_to_params(cache);
+        assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_TURBO4_0);
     }
 
     {

@@ -1273,6 +1273,12 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
                 LOG_WRN("DEPRECATED: argument '%s' specified multiple times, use comma-separated values instead (only last value will be used)\n", arg.c_str());
             }
         }
+        // Merge router and worker options by cache type, preserving CLI order.
+        if (arg == "--turbo-kv") {
+            out_map[*arg_to_options.at("--cache-type-k")] = ggml_type_name(COMMON_PRESET_TURBO_K);
+            out_map[*arg_to_options.at("--cache-type-v")] = ggml_type_name(COMMON_PRESET_TURBO_V);
+            continue;
+        }
         auto opt = *arg_to_options[arg];
         std::string val;
         if (opt.value_hint == nullptr && opt.value_hint_2 == nullptr) {
@@ -2546,8 +2552,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--turbo-kv"},
         "recommended KV compression preset for compatible CPU and CUDA models (-ctk turbo6 -ctv turbo4)",
         [](common_params & params) {
-            params.cache_type_k = GGML_TYPE_TURBO6_0;
-            params.cache_type_v = GGML_TYPE_TURBO4_0;
+            params.cache_type_k = COMMON_PRESET_TURBO_K;
+            params.cache_type_v = COMMON_PRESET_TURBO_V;
         }
     ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
