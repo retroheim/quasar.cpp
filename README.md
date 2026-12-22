@@ -214,6 +214,8 @@ against stock PrismML is ≈ 0 for every quasar change measured here. Details in
 
 </details>
 
+The [Qwen3 0.6B CPU comparison](docs/quasar/QWEN3-CPU-2026-12-22.md) covers upstream llama.cpp and Quasar with identical weights, including output quality and raw timing samples.
+
 > [!NOTE]
 > The CUDA paths (expert residency, fused turbo decode, ik MMQ, CUDA-graph prefill) compile and
 > pass every CPU-side bit-exactness test, but **have not run on any NVIDIA GPU yet**. All
@@ -238,7 +240,7 @@ Vulkan single-GPU row has measurements behind it.
 | **2 to 4 consumer NVIDIA GPUs, 128 GB RAM, NVMe** (the multi-GPU host class) | The target of the residency work: experts spread over every GPU's VRAM, then RAM, then NVMe. Compiles; **not yet run**. | `--moe-cache-mib` per device, `--expert-ram-mib`, optional `--expert-blob-dir` | [TUNING.md](docs/quasar/TUNING.md#two-to-four-nvidia-gpus-128-gb-ram), [P0-BENCH.md](docs/quasar/P0-BENCH.md) |
 | **AMD RDNA GPU (Vulkan), 24 GB class** | Same model as the 16 GB case, more VRAM for experts. Vulkan has no expert tables, so VRAM caching goes through the upstream MoE cache; the RAM and SSD tiers still apply. Tested on RDNA4 only. | as above, `--moe-cache-mib` | [TUNING.md](docs/quasar/TUNING.md#amd-rdna-gpu-vulkan), [VULKAN-RDNA4-MATMUL-TUNING.md](docs/quasar/VULKAN-RDNA4-MATMUL-TUNING.md) |
 | **CPU only** | Works through the CPU expert path with AVX2 kernels; decode is set by memory bandwidth. Measured: Qwen3-30B IQ4_XS about 13.7 tok/s with `-ngl 0` plain mmap on a 16-core AVX2 desktop CPU. | `-ngl 0 -t <physical cores>` | [TUNING.md](docs/quasar/TUNING.md#cpu-only), [CPU-THREADING.md](docs/quasar/CPU-THREADING.md) |
-| **Apple / Metal** | Metal kernels for the turbo and ternary types were ported by hand and **never compiled**. Treat as untested. | n/a | [SUPPORT-MATRIX.md](docs/quasar/SUPPORT-MATRIX.md) |
+| **Apple / Metal** | Apple CI runs top-k and depthwise convolution on a virtual Metal device. Turbo and ternary kernels still need runtime validation. | n/a | [SUPPORT-MATRIX.md](docs/quasar/SUPPORT-MATRIX.md) |
 
 Backend and feature status for every cell is in the [support matrix](#-support-matrix).
 
@@ -262,9 +264,7 @@ cmake --build build -j
 ```
 
 `LLAMA_IO_URING` needs liburing on Linux. Without it, or on other systems, expert reads fall back to
-`pread` on a thread pool. **Linux is the tested platform.** Windows and macOS are untested: the
-generic CPU and Vulkan builds should work, the io_uring and pinned-memory paths are Linux-oriented,
-and the Metal kernels have never been compiled.
+`pread` on a thread pool. The io_uring and pinned-memory paths target Linux. See the [support matrix](docs/quasar/SUPPORT-MATRIX.md) for backend coverage.
 
 **A local coding worker** on one 16 GB GPU, OpenAI-compatible (Ternary Bonsai 2 models from
 [Hugging Face](https://huggingface.co/collections/prism-ml/bonsai-2)):
@@ -387,7 +387,7 @@ Everything measured here ran on one AMD RDNA4 + Vulkan machine and one x86 CPU.
 | CUDA-graph prefill (opt-in) | n/a | Compiles | n/a | n/a | n/a | n/a |
 | Speculative decoding (MTP, n-gram, draft) | Untested ⁵ | Untested ⁵ | Tested | Untested ⁵ | Untested ⁵ | Untested ⁵ |
 
-<sub>¹ Vulkan has no expert tables: the RAM and SSD tiers run on the CPU and VRAM caching goes through upstream's MoE cache. ² The fused turbo MMA decode kernel is excluded from HIP builds. ³ Metal kernels were ported by hand and never compiled. ⁴ Metal reports these types unsupported instead of failing. ⁵ Host-side logic that should be backend independent; only run on Vulkan and CPU.</sub>
+<sub>¹ Vulkan has no expert tables: the RAM and SSD tiers run on the CPU and VRAM caching goes through upstream's MoE cache. ² The fused turbo MMA decode kernel is excluded from HIP builds. ³ The Metal build passes CI. Turbo and ternary kernels still need runtime validation. ⁴ Metal reports these types unsupported instead of failing. ⁵ Host-side logic that should be backend independent; only run on Vulkan and CPU.</sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/divider-dark.svg">

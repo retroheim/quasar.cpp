@@ -4,11 +4,13 @@ One JSON file per host, backend and model: `<host>-<backend>-<model>.json`, hold
 pp512 and tg128 with f16, q8_0 and turbo3 KV cache (flash attention on).
 
 The files are small and committed, so every machine that runs the gate keeps its own history in
-git. A baseline only compares against runs on the same host, backend and model.
+git. A baseline only compares against runs on the same host, backend and model. Keep the thread count fixed with `LLAMA_ARG_THREADS` when comparing runs.
 
 - Record or refresh: `scripts/quasar-gate.sh --build <dir> --backend <dev> --update-baselines`
 - Compare (fails on a drop larger than `--threshold`, default 5%):
   `scripts/quasar-gate.sh --build <dir> --backend <dev>`
+
+Updates replace each backend file atomically after all six speeds pass validation. A failed correctness or [quality check](../../docs/quasar/SUPPORT-MATRIX.md#output-quality) blocks updates. An incomplete existing baseline fails comparison. A first run without a baseline reports speeds without checking for regressions.
 
 Refresh a baseline only on purpose: after an intentional speed change, a driver update, or a
 hardware change. Mention the reason in the commit message.
