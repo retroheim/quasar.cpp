@@ -23,7 +23,7 @@ class RuntimeAssets(unittest.TestCase):
         self.gguf.write_bytes(b"GGUF-fixture")
         def identity(path):
             return {"bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-        self.manifest = {"schema_version": 1, "artifact_kind": "drama3-runtime-assets", "source_repo": "fishaudio/drama-3",
+        self.manifest: dict = {"schema_version": 1, "artifact_kind": "drama3-runtime-assets", "source_repo": "fishaudio/drama-3",
                          "source_revision": "a" * 40, "audio_index": "audio.index.json", "audio_tensor_count": 192,
                          "audio_tensors": {name: {"shape": [2, 2], "dtype": "BF16"} for name in tensors},
                          "files": {p.name: identity(p) for p in self.root.iterdir() if p != self.gguf}, "gguf": identity(self.gguf)}

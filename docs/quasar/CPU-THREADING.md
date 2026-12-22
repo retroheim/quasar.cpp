@@ -1,6 +1,6 @@
 # CPU threading for MoE experts on the CPU
 
-Measured on helios: Ryzen 9 5950X (16 cores / 32 SMT threads), RX 9070 XT (Vulkan), Qwen3-30B-A3B-Instruct-2507
+Measured on the AMD host: a 16-core AVX2 desktop CPU (16 cores / 32 SMT threads), RX 9070 XT (Vulkan), Qwen3-30B-A3B-Instruct-2507
 IQ4_XS with experts on the CPU (`-ngl 99 -ot exps=CPU`). The machine carried background load (load average 12–30)
 during all runs, so single runs vary by ±2–3 tok/s; decisions rest on interleaved A/B rounds.
 
@@ -15,7 +15,7 @@ during all runs, so single runs vary by ±2–3 tok/s; decisions rest on interle
 | total | 50.7 ms (19.7 tok/s) |
 
 Per op: `MUL_MAT_ID` 248 µs per call (8 experts × 0.84 MB of IQ4_XS weights ≈ 27 GB/s), `GLU` 2.8 µs. Barriers
-between nodes are a few percent. The "94% barrier wait" in `perf` (BENCH-MOE-HELIOS.md finding 3) is mostly idle
+between nodes are a few percent. The "94% barrier wait" in `perf` (BENCH-MOE-AMD-HOST.md finding 3) is mostly idle
 team threads spinning while the GPU part runs, not lost compute. Decode on this path is bandwidth bound: 8 and 16
 threads give the same speed. A fused gate/up/GLU/down op would save at most a few percent, so it was not built.
 
@@ -62,5 +62,5 @@ Correctness: KLD of new vs old threading on Qwen3-30B, 10 chunks × 512: mean 0,
 
 With mmap, prefill with experts on the CPU reached ~200–290 t/s; with `-lm none` it reached 536 t/s. Without mmap
 the loader puts CPU weights in the GPU backend's pinned host buffer, so the scheduler's large-batch offload of
-`MUL_MAT_ID` DMAs straight from it instead of copying mmap pages through staging (BENCH-MOE-HELIOS.md finding 4).
+`MUL_MAT_ID` DMAs straight from it instead of copying mmap pages through staging (BENCH-MOE-AMD-HOST.md finding 4).
 Pinning or registering the mmap'd expert pages for the offload path would give mmap users the same prefill.

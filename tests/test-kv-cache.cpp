@@ -26,6 +26,38 @@ int main() {
     llama_backend_init();
 
     {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN3, llama_model_default_params()));
+        init_model(*model, 1);
+        model->type = LLM_TYPE_0_6B;
+        model->hparams.n_embd_head_k_full = 128;
+        model->hparams.n_embd_head_v_full = 128;
+        model->hparams.n_head_arr.fill(16);
+        model->hparams.n_head_kv_arr.fill(8);
+        std::string warnings;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            if (level == GGML_LOG_LEVEL_WARN) {
+                *static_cast<std::string *>(user_data) += text;
+            }
+        }, &warnings);
+        auto check = [&](ggml_type type, bool warn) {
+            warnings.clear();
+            llama_kv_cache kv(*model, false, model->hparams, type, type,
+                    false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            GGML_ASSERT(kv.uniform_type(true) == type && kv.uniform_type(false) == type);
+            GGML_ASSERT((warnings.find("-ctk q8_0") != std::string::npos) == warn);
+        };
+        check(GGML_TYPE_TURBO2_0, true);
+        check(GGML_TYPE_TURBO3_0, true);
+        check(GGML_TYPE_TURBO4_0, true);
+        check(GGML_TYPE_Q8_0, false);
+        check(GGML_TYPE_TURBO5_0, false);
+        check(GGML_TYPE_TURBO6_0, false);
+        model->type = LLM_TYPE_1_7B;
+        check(GGML_TYPE_TURBO3_0, false);
+        llama_log_set(nullptr, nullptr);
+    }
+
+    {
         std::string errors;
         llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
             if (level == GGML_LOG_LEVEL_ERROR) {
@@ -105,6 +137,45 @@ int main() {
                 GGML_ASSERT(shared.get_v_scale(1) == nullptr);
             }
         }
+    }
+
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 8);
+        model->hparams.n_embd_head_k_full = 128;
+        model->hparams.n_embd_head_v_full = 128;
+        llama_kv_policy policy;
+        policy.layer_adaptive = 7;
+        llama_kv_policy_scope scope(policy);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv.uniform_type(true) == GGML_TYPE_Q8_0);
+        GGML_ASSERT(kv.uniform_type(false) == GGML_TYPE_COUNT);
+    }
+
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_DEEPSEEK2, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.n_embd_head_k_mla_impl = 4;
+        model->hparams.n_embd_head_v_mla_impl = 4;
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv.uniform_type(true) == GGML_TYPE_F16);
+        GGML_ASSERT(kv.uniform_type(false) == GGML_TYPE_COUNT);
+    }
+
+    // CPU SET_ROWS does not apply the scales calibrated by a GPU in the same process.
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        llama_kv_policy policy;
+        policy.innerq = true;
+        llama_kv_policy_scope scope(policy);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        const auto wht = kv.get_turbo_wht(0);
+        GGML_ASSERT(wht.valid() && wht.innerq == nullptr);
     }
 
     // seq_rm removes [p0, p1) of one sequence, a negative bound is open

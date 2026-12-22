@@ -4,7 +4,7 @@
 
 `test-server-quasar-cache --bench-cache-pressure` measures server cache policy with synthetic entries. Each entry has one token and 64 bytes of state. The pressure cases evict the oldest 75% of entries to satisfy a byte cap, satisfy a token cap, or admit a new state. Every sample checks the survivor count and oldest remaining prompt. Fixture construction and logging are outside the timed work.
 
-CPU-only Release build on helios, pinned to CPU 10. Each value is the median of seven interleaved benchmark runs, each reporting the median of 11 samples. Times are microseconds per update or admission.
+CPU-only Release build on the AMD host, pinned to CPU 10. Each value is the median of seven interleaved benchmark runs, each reporting the median of 11 samples. Times are microseconds per update or admission.
 
 | Entries | Workload | Recount after each eviction | Running totals |
 | ---: | --- | ---: | ---: |

@@ -376,6 +376,11 @@ ggml_tensor * llama_model_qwen35::graph::build_norm_gated(
         int           layer) {
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
 
+    // the GLU op wants row-contiguous inputs, the gate can be a view of a fused projection
+    if (!ggml_is_contiguous_1(gate)) {
+        gate = ggml_cont(ctx0, gate);
+    }
+
     // silu(gate) * normalized as one GLU op instead of a unary and a mul
     return ggml_swiglu_split(ctx0, gate, normalized);
 }
@@ -494,7 +499,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
 
-    ggml_tensor * beta_raw = beta;
+    ggml_tensor * beta_raw = ggml_is_contiguous(beta) ? beta : ggml_cont(ctx0, beta);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
@@ -509,7 +514,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         model.layers[il].ssm_dt && model.layers[il].ssm_dt->type == GGML_TYPE_F32 &&
         model.layers[il].ssm_a  && model.layers[il].ssm_a->type  == GGML_TYPE_F32) {
         gdn_raw_beta    = beta_raw;
-        gdn_raw_alpha   = ggml_reshape_4d(ctx0, alpha, 1, num_v_heads, n_seq_tokens, n_seqs);
+        // with the fused beta/alpha projection both are strided views, and the op wants contiguous gates
+        gdn_raw_alpha   = ggml_reshape_4d(ctx0, ggml_cont(ctx0, alpha), 1, num_v_heads, n_seq_tokens, n_seqs);
         gdn_raw_dt_bias = model.layers[il].ssm_dt;
         gdn_raw_a       = model.layers[il].ssm_a;
     } else {

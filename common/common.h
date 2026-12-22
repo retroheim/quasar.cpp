@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <cstdio>
 #include <new>
 
@@ -612,6 +613,8 @@ struct common_params {
     size_t multiple_choice_tasks = 0; // number of tasks to use when computing the TruthfulQA score. If 0, all tasks will be computed
 
     bool   kl_divergence    = false; // compute KL divergence
+    bool   kl_require_identity = false; // reject KL references without fingerprints
+    bool   kl_allow_model_mismatch = false; // compare different weights with the same tokenizer
 
     bool check             = false; // check rather than generate results for llama-results
 
@@ -790,6 +793,7 @@ struct common_params {
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+    std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
 
     bool log_json = false;
 
@@ -1029,6 +1033,7 @@ std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
 std::filesystem::path fs_get_config_directory();
 
+void fs_write_atomic(const std::filesystem::path & path, const std::function<void(std::ostream &)> & write);
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
 
 //

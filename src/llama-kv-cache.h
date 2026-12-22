@@ -209,6 +209,7 @@ public:
 
     ggml_type type_k() const;
     ggml_type type_v() const;
+    ggml_type uniform_type(bool want_k) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -253,10 +254,11 @@ public:
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
     // TurboQuant: WHT rotation constants for the graph (all null when no layer is turbo)
-    llm_turbo_wht get_turbo_wht() const;
+    llm_turbo_wht get_turbo_wht(int32_t il) const;
 
     // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization
-    ggml_tensor * get_turbo_innerq_scale_inv() const { return turbo_innerq_scale_inv; }
+    void update_turbo_innerq();
+
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
@@ -361,6 +363,7 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+        llm_turbo_wht turbo_wht = {};
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -469,18 +472,14 @@ private:
 
     std::vector<kv_layer> layers;
 
-    // TurboQuant WHT constants: normalized Sylvester Hadamard matrices and the sign vectors
-    ggml_tensor * turbo_wht_h64   = nullptr;  // 64x64
-    ggml_tensor * turbo_wht_h128  = nullptr;  // 128x128
-    ggml_tensor * turbo_wht_signs = nullptr;  // [128, 2]: row 0 = s1, row 1 = s2
+    // One set of rotation constants per KV device, shared by its turbo layers.
+    std::map<ggml_context *, llm_turbo_wht> turbo_wht_by_ctx;
+    bool turbo_innerq_applied = false;
 
-    void init_turbo_wht();
+    static void init_turbo_wht(const llm_turbo_wht & wht);
 
     // TurboQuant / attention-rotation policy, copied from the constructing context
     const llama_kv_policy policy = llama_kv_policy_current();
-
-    // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization (128 floats)
-    ggml_tensor * turbo_innerq_scale_inv = nullptr;
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -590,10 +589,8 @@ public:
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
     // TurboQuant WHT rotation constants
-    llm_turbo_wht get_turbo_wht() const;
+    llm_turbo_wht get_turbo_wht(int32_t il) const;
 
-    // TurboQuant InnerQ: per-channel scale_inv for Q/V equalization
-    ggml_tensor * get_turbo_innerq_scale_inv() const;
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 

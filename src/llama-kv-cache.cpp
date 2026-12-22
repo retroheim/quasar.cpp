@@ -94,12 +94,12 @@ static ggml_tensor * ggml_mul_mat_aux(
 #  define TURBO_IQ_IMPORT
 #endif
 extern TURBO_IQ_IMPORT bool  g_innerq_finalized;
-extern TURBO_IQ_IMPORT float g_innerq_scale_inv_host[INNERQ_MAX_CHANNELS];
+TURBO_IQ_IMPORT const float * turbo_innerq_scale_inv(ggml_backend_buffer_type_t buft);
 TURBO_IQ_IMPORT bool turbo_innerq_needs_tensor_update(void);
 TURBO_IQ_IMPORT void turbo_innerq_mark_tensor_updated(void);
 #else
 [[maybe_unused]] static bool  g_innerq_finalized = false;
-[[maybe_unused]] static float g_innerq_scale_inv_host[INNERQ_MAX_CHANNELS] = {};
+static const float * turbo_innerq_scale_inv(ggml_backend_buffer_type_t) { return nullptr; }
 [[maybe_unused]] static bool turbo_innerq_needs_tensor_update(void) { return false; }
 [[maybe_unused]] static void turbo_innerq_mark_tensor_updated(void) {}
 #endif
@@ -239,6 +239,12 @@ llama_kv_cache::llama_kv_cache(
                            __func__, gqa_ratio, n_head, n_head_kv, ggml_type_name(type_k));
             type_k = resolved_type_k;
         }
+    }
+
+    if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN3 && model.type == LLM_TYPE_0_6B &&
+            (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0)) {
+        LLAMA_LOG_WARN("%s: Qwen3 0.6B can lose substantial quality with %s K. Keeping the requested cache. "
+                       "Use -ctk q8_0 for higher quality at the cost of more memory.\n", __func__, ggml_type_name(type_k));
     }
 
     // #24060/MTP fix: iterate ALL layers (incl. nextn) so an all-nextn draft
@@ -735,10 +741,10 @@ llama_kv_cache::llama_kv_cache(
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
 
-        // TurboQuant: WHT rotation constants (once, shared across layers). The rotation
+        // TurboQuant: WHT rotation constants (once per KV device). The rotation
         // s2 * (H/sqrt(g)) * s1 is built in the graph from these with upstream's Hadamard
         // mul_mat hint, so every backend's FWHT path (and PrismML's signed-FWHT fusions) runs it.
-        if (turbo_wht_signs == nullptr && (ggml_is_turbo_type(layer_type_k) || ggml_is_turbo_type(layer_type_v))) {
+        if (ggml_is_turbo_type(layer_type_k) || ggml_is_turbo_type(layer_type_v)) {
             // The KV-stream buffer is host-backed: ops reading these tensors from it get
             // scheduled on the CPU, round-tripping Q and the FA output over PCIe every layer.
             ggml_context * turbo_ctx = ctx;
@@ -751,16 +757,21 @@ llama_kv_cache::llama_kv_cache(
             if (!turbo_ctx) {
                 throw std::runtime_error("failed to create ggml context for turbo rotation tensors");
             }
-            turbo_wht_h64 = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 64, 64);
-            ggml_format_name(turbo_wht_h64, "turbo_wht_h64");
-            turbo_wht_h128 = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 128);
-            ggml_format_name(turbo_wht_h128, "turbo_wht_h128");
-            turbo_wht_signs = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 2);  // row 0: s1, row 1: s2
-            ggml_format_name(turbo_wht_signs, "turbo_wht_signs");
+            auto & wht = turbo_wht_by_ctx[turbo_ctx];
+            if (!wht.valid()) {
+                wht.h64   = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 64, 64);
+                wht.h128  = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 128);
+                wht.signs = ggml_new_tensor_2d(turbo_ctx, GGML_TYPE_F32, 128, 2);
+                ggml_format_name(wht.h64,   "turbo_wht_h64");
+                ggml_format_name(wht.h128,  "turbo_wht_h128");
+                ggml_format_name(wht.signs, "turbo_wht_signs");
 
-            // InnerQ: per-channel scale_inv tensor (128 floats, initialized to all 1.0)
-            turbo_innerq_scale_inv = ggml_new_tensor_1d(turbo_ctx, GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
-            ggml_format_name(turbo_innerq_scale_inv, "turbo_innerq_scale_inv");
+                if (policy.innerq && offload && ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    wht.innerq = ggml_new_tensor_1d(turbo_ctx, GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
+                    ggml_format_name(wht.innerq, "turbo_innerq_scale_inv");
+                }
+            }
+            layers.back().turbo_wht = wht;
         }
     }
 
@@ -820,12 +831,14 @@ llama_kv_cache::llama_kv_cache(
         }
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
 
-        // Fill the TurboQuant WHT constants after the clear in llama_memory_bufs::emplace (it zeroes everything)
-        if (turbo_wht_signs != nullptr && turbo_wht_signs->buffer == buf && !ctxs_bufs.no_alloc) {
-            init_turbo_wht();
-            LLAMA_LOG_INFO("%s: TurboQuant WHT constants initialized (H64, H128, signs)\n", __func__);
+    // The allocation loop clears each buffer, so initialize all copies only after it finishes.
+    if (!turbo_wht_by_ctx.empty() && !ctxs_bufs.no_alloc) {
+        for (const auto & [_, wht] : turbo_wht_by_ctx) {
+            init_turbo_wht(wht);
         }
+        LLAMA_LOG_INFO("%s: TurboQuant WHT constants initialized (H64, H128, signs)\n", __func__);
     }
 
     if (n_kv_vram_cells > 0) {
@@ -1020,14 +1033,17 @@ void llama_kv_cache::clear(bool data) {
         }
 
         // Re-initialize the TurboQuant WHT constants after buffer clear (clear zeroes everything)
-        if (turbo_wht_signs != nullptr && turbo_wht_signs->buffer != nullptr && !ctxs_bufs.no_alloc) {
-            init_turbo_wht();
+        if (!ctxs_bufs.no_alloc) {
+            for (const auto & [_, wht] : turbo_wht_by_ctx) {
+                init_turbo_wht(wht);
+            }
+            turbo_innerq_applied = false;
         }
     }
 }
 
-void llama_kv_cache::init_turbo_wht() {
-    for (ggml_tensor * h : { turbo_wht_h64, turbo_wht_h128 }) {
+void llama_kv_cache::init_turbo_wht(const llm_turbo_wht & wht) {
+    for (ggml_tensor * h : { wht.h64, wht.h128 }) {
         const int64_t n = h->ne[0];
         std::vector<float> data(n*n);
 
@@ -1044,24 +1060,41 @@ void llama_kv_cache::init_turbo_wht() {
         ggml_backend_tensor_set(h, data.data(), 0, ggml_nbytes(h));
     }
 
-    ggml_backend_tensor_set(turbo_wht_signs, ggml_turbo_wht_signs(0), 0,                 128*sizeof(float));
-    ggml_backend_tensor_set(turbo_wht_signs, ggml_turbo_wht_signs(1), 128*sizeof(float), 128*sizeof(float));
+    ggml_backend_tensor_set(wht.signs, ggml_turbo_wht_signs(0), 0,                 128*sizeof(float));
+    ggml_backend_tensor_set(wht.signs, ggml_turbo_wht_signs(1), 128*sizeof(float), 128*sizeof(float));
 
     // InnerQ scale_inv starts as identity; the CUDA calibration overwrites it once finalized
-    if (turbo_innerq_scale_inv != nullptr && turbo_innerq_scale_inv->buffer != nullptr) {
+    if (wht.innerq != nullptr) {
         float ones[INNERQ_MAX_CHANNELS];
         for (int i = 0; i < INNERQ_MAX_CHANNELS; i++) ones[i] = 1.0f;
-        ggml_backend_tensor_set(turbo_innerq_scale_inv, ones, 0, INNERQ_MAX_CHANNELS * sizeof(float));
+        ggml_backend_tensor_set(wht.innerq, ones, 0, INNERQ_MAX_CHANNELS * sizeof(float));
     }
 }
 
-llm_turbo_wht llama_kv_cache::get_turbo_wht() const {
-    llm_turbo_wht res;
-    res.h64    = turbo_wht_h64;
-    res.h128   = turbo_wht_h128;
-    res.signs  = turbo_wht_signs;
-    res.innerq = policy.innerq ? turbo_innerq_scale_inv : nullptr;
-    return res;
+llm_turbo_wht llama_kv_cache::get_turbo_wht(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? llm_turbo_wht{} : layers[it->second].turbo_wht;
+}
+
+void llama_kv_cache::update_turbo_innerq() {
+    if (!policy.innerq || turbo_wht_by_ctx.empty() || ctxs_bufs.no_alloc) {
+        return;
+    }
+
+    // An ISWA sibling cache may already have consumed the global update flag.
+    if (turbo_innerq_needs_tensor_update() || (g_innerq_finalized && !turbo_innerq_applied)) {
+        for (const auto & [_, wht] : turbo_wht_by_ctx) {
+            if (!wht.innerq) {
+                continue;
+            }
+            if (const float * scales = turbo_innerq_scale_inv(ggml_backend_buffer_get_type(wht.innerq->buffer))) {
+                ggml_backend_tensor_set(wht.innerq, scales, 0, INNERQ_MAX_CHANNELS * sizeof(float));
+                LLAMA_LOG_INFO("%s: updated InnerQ scales on %s\n", __func__, ggml_backend_buffer_name(wht.innerq->buffer));
+            }
+        }
+        turbo_innerq_applied = true;
+        turbo_innerq_mark_tensor_updated();
+    }
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -2126,6 +2159,18 @@ ggml_type llama_kv_cache::type_k() const {
 
 ggml_type llama_kv_cache::type_v() const {
     return layers[0].v->type;
+}
+
+ggml_type llama_kv_cache::uniform_type(bool want_k) const {
+    ggml_type type = GGML_TYPE_COUNT;
+    for (const auto & layer : layers) {
+        const ggml_tensor * tensor = want_k ? layer.k : layer.v;
+        if (!tensor || (type != GGML_TYPE_COUNT && type != tensor->type)) {
+            return GGML_TYPE_COUNT;
+        }
+        type = tensor->type;
+    }
+    return type;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -4326,15 +4371,7 @@ bool llama_kv_cache_context::apply() {
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
-    // InnerQ: check if CUDA calibration finalized and tensor needs update
-    if (kv->get_turbo_innerq_scale_inv() != nullptr && turbo_innerq_needs_tensor_update()) {
-        ggml_tensor * t = kv->get_turbo_innerq_scale_inv();
-        if (t->buffer != nullptr) {
-            ggml_backend_tensor_set(t, g_innerq_scale_inv_host, 0, INNERQ_MAX_CHANNELS * sizeof(float));
-            turbo_innerq_mark_tensor_updated();
-            LLAMA_LOG_INFO("%s: InnerQ scale_inv tensor updated\n", __func__);
-        }
-    }
+    kv->update_turbo_innerq();
 
     return true;
 }
@@ -4400,13 +4437,10 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
 }
 
-llm_turbo_wht llama_kv_cache_context::get_turbo_wht() const {
-    return kv->get_turbo_wht();
+llm_turbo_wht llama_kv_cache_context::get_turbo_wht(int32_t il) const {
+    return kv->get_turbo_wht(il);
 }
 
-ggml_tensor * llama_kv_cache_context::get_turbo_innerq_scale_inv() const {
-    return kv->get_turbo_innerq_scale_inv();
-}
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
     return kv->get_k_scale(il);
 }

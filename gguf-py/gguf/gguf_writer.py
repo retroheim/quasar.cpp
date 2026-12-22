@@ -937,9 +937,6 @@ class GGUFWriter:
     def add_swiglu_clamp_shexp(self, values: Sequence[float]) -> None:
         self.add_array(Keys.LLM.SWIGLU_CLAMP_SHEXP.format(arch=self.arch), values)
 
-    def add_swiglu_clamp(self, values: Sequence[float]) -> None:
-        self.add_array(Keys.LLM.SWIGLU_CLAMP.format(arch=self.arch), values)
-
     def add_hidden_act(self, value: str) -> None:
         self.add_string(Keys.LLM.HIDDEN_ACT.format(arch=self.arch), value)
 
@@ -1630,6 +1627,9 @@ class GGUFWriter:
 
     def add_vision_max_pixels(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.IMAGE_MAX_PIXELS, value)
+
+    def add_vision_image_input_max_pixels(self, value: int) -> None:
+        self.add_uint32(Keys.ClipVision.IMAGE_INPUT_MAX_PIXELS, value)
 
     def add_vision_min_pixels(self, value: int) -> None:
         self.add_uint32(Keys.ClipVision.IMAGE_MIN_PIXELS, value)

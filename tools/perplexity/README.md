@@ -15,11 +15,28 @@ The uncertainty is determined empirically by assuming a Gaussian distribution of
 
 More statistics can be obtained by recording the logits from the FP16 version of a model.
 To do this, supply `perplexity` with `--kl-divergence-base path/to/logit/binary/file.kld`.
-The program will then record all logits and save them to the provided path in binary format.
-**The logit file will be very large, 11 GiB for LLaMA 2 or 37 GiB for LLaMA 3 when using the Wikitext-2 test set.**
-Once you have the file, supply `perplexity` with the quantized model, the logits file via `--kl-divergence-base`,
-and finally the `--kl-divergence` argument to indicate that the program should calculate the so-called Kullback-Leibler divergence.
-This is a measure of how similar the FP16 and the quantized logit distributions are with a value of 0 indicating that the distribution are the same.
+For regular files, the program streams the reference to a temporary file in the destination directory and replaces the destination only after a successful run. Allow space for both files when refreshing a reference. The reference includes input tokens, so store it privately.
+
+Use the same `LLAMA_PPL_SCORE_TAIL` setting when writing and reading the reference. The reader checks the full size of seekable inputs even when `--chunks` selects only a prefix.
+
+**Plan for large references.** The WikiText-2 test set needs about 11 GiB for LLaMA 2 or 37 GiB for LLaMA 3.
+
+### Checking the model and tokenizer
+
+Quasar writes versioned `_qkld02_` files with separate XXH3-128 fingerprints for the model and tokenizer. Reading or writing one requires a full scan of the model files. The model check covers all GGUF shards, applied LoRA adapters, control vectors and metadata overrides. File names and paths do not affect the fingerprints. Differences in GGUF metadata, packing or weight precision change the model fingerprint.
+
+Use `--kl-divergence` for a same-model check. For an intentional comparison between different weights, such as an F16 model and its quantization, add `--kl-allow-model-mismatch`.
+
+```sh
+llama-perplexity -m original.gguf -f wiki.test.raw -c 512 --chunks 4 --kl-divergence-base ref.kld
+llama-perplexity -m quantized.gguf -c 512 --kl-divergence-base ref.kld --kl-divergence --kl-allow-model-mismatch
+```
+
+A tokenizer mismatch always stops the comparison. The check covers the serialized GGUF tokenizer fields, including ordered tokens, scores, merge rules, special IDs and tokenizer overrides. It excludes chat templates. Quasar sorts tokenizer fields by name before hashing and preserves array order. Reordering GGUF fields still changes the full model fingerprint. Older `_qkld01_` references retain their original order-sensitive tokenizer check.
+
+Quasar can read older `_logits_` references, including upstream files, with an explicit warning. Those files lack identity information. Use `--kl-require-identity` to reject these files even with `--kl-allow-model-mismatch`. The Quasar gate and model conversion scripts require fingerprints. Regenerate older upstream references with Quasar to run those checks. Older readers cannot read `_qkld02_`. For comparisons with those builds, generate the reference on the older build and read it with Quasar.
+
+These checks detect accidental mismatches. Use trusted inputs. A mean KL divergence near zero indicates similar token probability distributions.
 The uncertainty on the mean KL divergence is calculated by assuming the KL divergence per token follows a Gaussian distribution.
 
 In addition to the KL divergence the following statistics are calculated with `--kl-divergence`:

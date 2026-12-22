@@ -3,6 +3,8 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "ggml-cpp.h"
+#include "hash/xxhash/xxhash.h"
 
 #include <algorithm>
 #include <array>
@@ -448,7 +450,119 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
     return {tokens, std::exp(nll / count), logit_history, prob_history};
 }
 
-static results_perplexity perplexity(llama_context * ctx, const common_params & params, const int32_t n_ctx) {
+static constexpr char kl_magic[] = "_qkld02_";
+
+struct kl_identity {
+    XXH128_hash_t tokenizer;
+    XXH128_hash_t model;
+};
+
+// Hash the file contents, independent of the file names and backend packing.
+static XXH128_hash_t kl_file_hash(const std::string & path) {
+    std::ifstream in(path, std::ios::binary);
+    std::unique_ptr<XXH3_state_t, decltype(&XXH3_freeState)> state(XXH3_createState(), XXH3_freeState);
+    if (!state || XXH3_128bits_reset(state.get()) != XXH_OK) {
+        throw std::runtime_error("failed to initialize model fingerprint");
+    }
+    std::vector<char> buf(1024 * 1024);
+    while (in) {
+        in.read(buf.data(), buf.size());
+        XXH3_128bits_update(state.get(), buf.data(), in.gcount());
+    }
+    if (!in.eof() || in.bad()) {
+        throw std::runtime_error("failed to read model file " + path);
+    }
+    return XXH3_128bits_digest(state.get());
+}
+
+static XXH128_hash_t kl_metadata_hash(const gguf_context * ctx) {
+    std::vector<uint8_t> data(gguf_get_meta_size(ctx));
+    gguf_get_meta_data(ctx, data.data());
+    return XXH3_128bits(data.data(), data.size());
+}
+
+static kl_identity kl_get_identity(const common_params & params, bool sort_keys) {
+    auto paths = params.model.get_paths();
+    gguf_context_ptr meta(gguf_init_from_file(paths.front().c_str(), { true, nullptr }));
+    if (!meta) {
+        throw std::runtime_error("failed to read GGUF metadata for KL comparison");
+    }
+
+    // A single -m can name the first shard of a split model.
+    const int64_t split_key = gguf_find_key(meta.get(), "split.count");
+    const int count = split_key >= 0 && gguf_get_kv_type(meta.get(), split_key) == GGUF_TYPE_UINT16
+            ? gguf_get_val_u16(meta.get(), split_key) : 1;
+    if (count > 1) {
+        std::vector<char> buf(paths.front().size() + 1);
+        if (llama_split_prefix(buf.data(), buf.size(), paths.front().c_str(), 0, count)) {
+            const std::string prefix(buf.data());
+            for (int i = 1; i < count; ++i) {
+                llama_split_path(buf.data(), buf.size(), prefix.c_str(), i, count);
+                const auto name = std::filesystem::path(buf.data()).filename();
+                auto it = std::find_if(paths.begin() + i, paths.end(), [&](const std::string & path) {
+                    return std::filesystem::path(path).filename() == name;
+                });
+                if (it == paths.end()) {
+                    paths.insert(paths.begin() + i, buf.data());
+                } else {
+                    std::iter_swap(paths.begin() + i, it);
+                }
+            }
+        }
+    }
+
+    // Keep the tokenizer tables (including merge ranks) separate from model quantization metadata.
+    for (int64_t i = gguf_get_n_kv(meta.get()); i-- > 0;) {
+        const std::string key = gguf_get_key(meta.get(), i);
+        if (key.find("tokenizer.") != 0 || key.find("tokenizer.chat_template") == 0) {
+            gguf_remove_key(meta.get(), key.c_str());
+        }
+    }
+    gguf_context_ptr tokenizer(gguf_init_empty());
+    gguf_set_kv(tokenizer.get(), meta.get());
+    gguf_context_ptr settings(gguf_init_empty());
+    for (const auto & kv : params.kv_overrides) {
+        if (!kv.key[0]) {
+            break;
+        }
+        auto * ctx = std::strncmp(kv.key, "tokenizer.", 10) == 0 ? tokenizer.get() : settings.get();
+        const auto key = std::string("override.") + kv.key;
+        switch (kv.tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:   gguf_set_val_i64(ctx, key.c_str(), kv.val_i64); break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT: gguf_set_val_f64(ctx, key.c_str(), kv.val_f64); break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:  gguf_set_val_bool(ctx, key.c_str(), kv.val_bool); break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:   gguf_set_val_str(ctx, key.c_str(), kv.val_str); break;
+        }
+    }
+
+    std::vector<XXH128_hash_t> files;
+    for (const auto & path : paths) {
+        files.push_back(kl_file_hash(path));
+    }
+    if (!params.lora_init_without_apply) {
+        for (const auto & adapter : params.lora_adapters) {
+            gguf_set_val_f32(settings.get(), ("lora." + std::to_string(files.size())).c_str(), adapter.scale);
+            files.push_back(kl_file_hash(adapter.path));
+        }
+    }
+    for (const auto & cv : params.control_vectors) {
+        gguf_set_val_f32(settings.get(), ("control." + std::to_string(files.size())).c_str(), cv.strength);
+        files.push_back(kl_file_hash(cv.fname));
+    }
+    if (!params.control_vectors.empty()) {
+        gguf_set_val_i32(settings.get(), "control.start", params.control_vector_layer_start);
+        gguf_set_val_i32(settings.get(), "control.end", params.control_vector_layer_end);
+    }
+    if (gguf_get_n_kv(settings.get()) > 0) {
+        files.push_back(kl_metadata_hash(settings.get()));
+    }
+    if (sort_keys) {
+        gguf_sort_kv(tokenizer.get());
+    }
+    return { kl_metadata_hash(tokenizer.get()), XXH3_128bits(files.data(), files.size()*sizeof(files[0])) };
+}
+
+static results_perplexity perplexity(llama_context * ctx, const common_params & params, const int32_t n_ctx, std::ostream * out = nullptr) {
     if (params.ppl_stride > 0) {
         return perplexity_v2(ctx, params);
     }
@@ -463,18 +577,6 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
     const bool add_bos = llama_vocab_get_add_bos(vocab);
     GGML_ASSERT(!llama_vocab_get_add_eos(vocab));
-
-    std::ofstream logits_stream;
-    if (!params.logits_file.empty()) {
-        logits_stream.open(params.logits_file.c_str(), std::ios::binary);
-        if (!logits_stream.is_open()) {
-            LOG_ERR("%s: failed to open %s for writing\n", __func__, params.logits_file.c_str());
-            return {};
-        }
-        LOG_INF("%s: saving all logits to %s\n", __func__, params.logits_file.c_str());
-        logits_stream.write("_logits_", 8);
-        logits_stream.write(reinterpret_cast<const char *>(&n_ctx), sizeof(n_ctx));
-    }
 
     auto tim1 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenizing the input ..\n", __func__);
@@ -528,10 +630,20 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
 
     std::vector<uint16_t> log_probs;
-    if (!params.logits_file.empty()) {
-        logits_stream.write((const char *)&n_vocab, sizeof(n_vocab));
-        logits_stream.write((const char *)&n_chunk, sizeof(n_chunk));
-        logits_stream.write((const char *)tokens.data(), n_chunk*n_ctx*sizeof(tokens[0]));
+    if (out) {
+        LOG_INF("%s: saving all logits to %s\n", __func__, params.logits_file.c_str());
+        const auto identity = kl_get_identity(params, /* sort_keys */ true);
+        out->write(kl_magic, 8);
+        out->write(reinterpret_cast<const char *>(&n_ctx), sizeof(n_ctx));
+        out->write(reinterpret_cast<const char *>(&n_vocab), sizeof(n_vocab));
+        out->write(reinterpret_cast<const char *>(&n_chunk), sizeof(n_chunk));
+        out->write(reinterpret_cast<const char *>(&first), sizeof(first));
+        out->write(reinterpret_cast<const char *>(&identity.tokenizer), sizeof(identity.tokenizer));
+        out->write(reinterpret_cast<const char *>(&identity.model), sizeof(identity.model));
+        out->write(reinterpret_cast<const char *>(tokens.data()), size_t(n_chunk)*n_ctx*sizeof(tokens[0]));
+        if (!*out) {
+            return {};
+        }
         const int nv = 2*((n_vocab + 1)/2) + 4;
         log_probs.resize(size_t(n_ctx - first) * nv);
     }
@@ -618,10 +730,13 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
             const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
 
             llama_token * tokens_data = tokens.data() + start + seq*n_ctx + first;
-            if (!params.logits_file.empty()) {
-                process_logits(logits_stream, n_vocab, all_logits,
+            if (out) {
+                process_logits(*out, n_vocab, all_logits,
                         tokens_data, n_ctx - 1 - first,
                         workers, log_probs, nll, nll2);
+                if (!*out) {
+                    return {};
+                }
             } else {
                 process_logits(n_vocab, all_logits,
                         tokens_data, n_ctx - 1 - first,
@@ -1682,33 +1797,45 @@ static void multiple_choice_score(llama_context * ctx, const common_params & par
     LOG_INF("\n");
 }
 
-static void kl_divergence(llama_context * ctx, const common_params & params) {
+static bool kl_divergence(llama_context * ctx, const common_params & params) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     if (params.logits_file.empty()) {
         LOG_ERR("%s: you must provide a name of a file containing the log probabilities of the base model\n", __func__);
-        return;
+        return false;
     }
     std::ifstream in(params.logits_file.c_str(), std::ios::binary);
     if (!in) {
         LOG_ERR("%s: failed to open %s\n", __func__, params.logits_file.c_str());
-        return;
+        return false;
     }
-    {
-        char check[9]; check[8] = 0;
-        in.read(check, 8);
-        if (in.fail() || strncmp("_logits_", check, 8) != 0) {
-            LOG_ERR("%s: %s does not look like a file containing log-probabilities\n", __func__, params.logits_file.c_str());
-            return;
-        }
+    char magic[8];
+    if (!in.read(magic, sizeof(magic))) {
+        LOG_ERR("%s: truncated reference header\n", __func__);
+        return false;
+    }
+    const bool legacy = std::memcmp(magic, "_logits_", 8) == 0;
+    const bool v1 = std::memcmp(magic, "_qkld01_", 8) == 0;
+    if (legacy && params.kl_require_identity) {
+        LOG_ERR("%s: legacy KL reference lacks model and tokenizer fingerprints. Regenerate it with Quasar.\n", __func__);
+        return false;
+    }
+    if (!legacy && !v1 && std::memcmp(magic, kl_magic, 8) != 0) {
+        LOG_ERR("%s: unknown KL reference format\n", __func__);
+        return false;
     }
 
     uint32_t n_ctx;
     in.read((char *)&n_ctx, sizeof(n_ctx));
-    if (n_ctx > llama_n_ctx(ctx)) {
-        LOG_ERR("%s: %s has been computed with %u, while the current context is %d. Increase it with -c and retry\n",
-                __func__, params.logits_file.c_str(), n_ctx, params.n_ctx);
+    if (in.fail() || n_ctx < 3) {
+        LOG_ERR("%s: invalid context size in %s\n", __func__, params.logits_file.c_str());
+        return false;
+    }
+    if (n_ctx > llama_n_ctx_seq(ctx)) {
+        LOG_ERR("%s: %s requires %u tokens per sequence, but the context allows %u. Increase -c and retry\n",
+                __func__, params.logits_file.c_str(), n_ctx, llama_n_ctx_seq(ctx));
+        return false;
     }
 
     int n_vocab;
@@ -1717,16 +1844,71 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     in.read((char *)&n_chunk, sizeof(n_chunk));
     if (in.fail()) {
         LOG_ERR("%s: failed reading n_vocab, n_chunk from %s\n", __func__, params.logits_file.c_str());
-        return;
+        return false;
     }
     if (n_vocab != llama_vocab_n_tokens(vocab)) {
         LOG_ERR("%s: inconsistent vocabulary (%d vs %d)\n", __func__, n_vocab, llama_vocab_n_tokens(vocab));
+        return false;
+    }
+    if (n_chunk <= 0 || params.n_chunks == 0) {
+        LOG_ERR("%s: no chunks to compare\n", __func__);
+        return false;
+    }
+
+    const int first = ppl_first_scored(n_ctx);
+    kl_identity saved = {};
+    if (!legacy) {
+        int saved_first;
+        in.read(reinterpret_cast<char *>(&saved_first), sizeof(saved_first));
+        in.read(reinterpret_cast<char *>(&saved.tokenizer), sizeof(saved.tokenizer));
+        in.read(reinterpret_cast<char *>(&saved.model), sizeof(saved.model));
+        if (!in || saved_first != first) {
+            LOG_ERR("%s: truncated reference or different LLAMA_PPL_SCORE_TAIL setting\n", __func__);
+            return false;
+        }
+    }
+
+    // Check the full payload before applying --chunks.
+    const int nv = 2*((n_vocab + 1)/2) + 4;
+    const auto start_data = in.tellg();
+    if (start_data != std::streampos(-1)) {
+        in.seekg(0, std::ios::end);
+        const std::streamoff bytes = in.tellg() - start_data;
+        in.seekg(start_data);
+        const uint64_t chunk_bytes = uint64_t(n_ctx)*sizeof(llama_token) + uint64_t(n_ctx - 1 - first)*nv*sizeof(uint16_t);
+        if (!in || bytes < 0 || bytes % n_chunk != 0 || uint64_t(bytes / n_chunk) != chunk_bytes) {
+            LOG_ERR("%s: invalid reference size in %s. Check for truncation or a different LLAMA_PPL_SCORE_TAIL setting.\n",
+                    __func__, params.logits_file.c_str());
+            return false;
+        }
+    }
+
+    if (legacy) {
+        LOG_WRN("%s: legacy KL reference, model and tokenizer identity unverified\n", __func__);
+    } else {
+        try {
+            const auto current = kl_get_identity(params, /* sort_keys */ !v1);
+            if (!XXH128_isEqual(current.tokenizer, saved.tokenizer)) {
+                LOG_ERR("%s: tokenizer mismatch with KL reference\n", __func__);
+                return false;
+            }
+            if (!XXH128_isEqual(current.model, saved.model)) {
+                if (!params.kl_allow_model_mismatch) {
+                    LOG_ERR("%s: model mismatch with KL reference. Use --kl-allow-model-mismatch for intentional comparisons.\n", __func__);
+                    return false;
+                }
+                LOG_WRN("%s: comparing different models with matching tokenizers\n", __func__);
+            }
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: %s\n", __func__, e.what());
+            return false;
+        }
     }
 
     std::vector<llama_token> tokens(size_t(n_ctx) * n_chunk);
     if (in.read((char *)tokens.data(), tokens.size()*sizeof(tokens[0])).fail()) {
         LOG_ERR("%s: failed reading evaluation tokens from %s\n", __func__, params.logits_file.c_str());
-        return;
+        return false;
     }
 
     if (params.n_chunks >= 0) {
@@ -1743,13 +1925,11 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
                 __func__, n_seq, n_seq_max, n_seq_max);
         n_seq = n_seq_max;
     }
-    const int nv = 2*((n_vocab + 1)/2) + 4;
+
     const bool add_bos = llama_vocab_get_add_bos(vocab);
     GGML_ASSERT(!llama_vocab_get_add_eos(vocab));
-
     common_batch batch(ctx);
 
-    const int first = ppl_first_scored(n_ctx);
     std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - first) * nv);
     std::vector<float>    kld_values(size_t(n_ctx - 1 - first)*n_chunk);
     std::vector<float> p_diff_values(size_t(n_ctx - 1 - first)*n_chunk);
@@ -1758,6 +1938,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         logits.reserve(size_t(n_ctx - first) * n_vocab);
     }
 
+    const ggml_type type_k = llama_get_kv_cache_type_k(ctx);
+    const ggml_type type_v = llama_get_kv_cache_type_v(ctx);
+    LOG("Effective KV: %s/%s\n", type_k == GGML_TYPE_COUNT ? "unknown" : ggml_type_name(type_k),
+                                 type_v == GGML_TYPE_COUNT ? "unknown" : ggml_type_name(type_v));
     LOG_INF("%s: computing over %d chunks, n_ctx=%u, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
 
     std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
@@ -1826,7 +2010,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
                 LOG_ERR("%s : failed to decode\n", __func__);
-                return;
+                return false;
             }
 
             if (num_batches > 1 && n_outputs > 0) {
@@ -1854,7 +2038,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         for (int seq = 0; seq < n_seq_batch; seq++) {
             if (in.read((char *)log_probs_uint16.data(), log_probs_uint16.size()*sizeof(uint16_t)).fail()) {
                 LOG_ERR("%s: failed reading log-probs for chunk %d\n", __func__, i + seq);
-                return;
+                return false;
             }
 
             const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
@@ -1897,7 +2081,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     LOG("\n");
 
-    if (kld.count < 100) return; // we do not wish to do statistics on so few values
+    if (kld.count < 100) return true; // we do not wish to do statistics on so few values
 
     std::sort(kld_values.begin(), kld_values.end());
     std::sort(p_diff_values.begin(), p_diff_values.end());
@@ -1993,6 +2177,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     const double same_top_p = 1.0*kld.n_same_top/kld.count;
     LOG("Same top p: %6.3lf ± %5.3lf %%\n", 100.0*same_top_p, 100.0*sqrt(same_top_p*(1.0 - same_top_p)/(kld.count - 1)));
+    return true;
 }
 
 // satisfies -Wmissing-declarations
@@ -2015,6 +2200,11 @@ int llama_perplexity(int argc, char ** argv) {
     const int32_t n_ctx = params.n_ctx;
     if (n_ctx <= 0) {
         LOG_ERR("%s: perplexity tool requires '--ctx-size' > 0\n", __func__);
+        return 1;
+    }
+
+    if (!params.logits_file.empty() && (n_ctx < 3 || params.n_chunks == 0 || params.ppl_stride > 0)) {
+        LOG_ERR("%s: KL references require context >= 3, nonzero chunks and no stride\n", __func__);
         return 1;
     }
 
@@ -2065,6 +2255,7 @@ int llama_perplexity(int argc, char ** argv) {
         LOG_INF("%s\n", common_params_get_system_info(params).c_str());
     }
 
+    bool success = true;
     struct results_perplexity results;
     if (params.hellaswag) {
         hellaswag_score(ctx, params);
@@ -2073,7 +2264,30 @@ int llama_perplexity(int argc, char ** argv) {
     } else if (params.multiple_choice) {
         multiple_choice_score(ctx, params);
     } else if (params.kl_divergence) {
-        kl_divergence(ctx, params);
+        success = kl_divergence(ctx, params);
+    } else if (!params.logits_file.empty()) {
+        try {
+            auto write = [&](std::ostream & out) {
+                results = perplexity(ctx, params, n_ctx, &out);
+                if (!(results.ppl_value > 0) || !std::isfinite(results.ppl_value)) {
+                    out.setstate(std::ios::failbit);
+                }
+            };
+            const auto status = std::filesystem::status(params.logits_file);
+            if (std::filesystem::is_fifo(status) || std::filesystem::is_character_file(status)) {
+                std::ofstream out(params.logits_file, std::ios::binary);
+                out.exceptions(std::ios::failbit | std::ios::badbit);
+                write(out);
+                out.close();
+            } else if (!std::filesystem::exists(status) || std::filesystem::is_regular_file(status)) {
+                fs_write_atomic(std::filesystem::weakly_canonical(params.logits_file), write);
+            } else {
+                throw std::runtime_error("invalid reference destination");
+            }
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: cannot save reference %s: %s\n", __func__, params.logits_file.c_str(), e.what());
+            success = false;
+        }
     } else {
         results = perplexity(ctx, params, n_ctx);
     }
@@ -2084,5 +2298,5 @@ int llama_perplexity(int argc, char ** argv) {
 
     llama_backend_free();
 
-    return 0;
+    return success ? 0 : 1;
 }

@@ -2,7 +2,6 @@
 
 #include "llama-impl.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <unordered_set>
 
@@ -42,12 +41,4 @@ llama_expert_opts llama_expert_opts::parse(const char * s) {
         res.kv[key] = item.substr(eq + 1);
     }
     return res;
-}
-
-const char * llama_expert_opts::get(const char * key, const char * env) const {
-    const auto it = kv.find(key);
-    if (it != kv.end()) {
-        return it->second.c_str();
-    }
-    return env ? getenv(env) : nullptr;
 }

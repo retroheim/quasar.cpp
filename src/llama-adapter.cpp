@@ -209,7 +209,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
         auto general_arch_str = get_kv_str(llm_kv(LLM_KV_GENERAL_ARCHITECTURE));
         auto general_arch = llm_arch_from_string(general_arch_str);
-        if (general_arch != model.arch) {
+        if (general_arch != model.arch &&
+            !(general_arch == LLM_ARCH_KOLIBRI1 && model.arch == LLM_ARCH_BIENENELFE1) &&
+            !(general_arch == LLM_ARCH_BIENENELFE1 && model.arch == LLM_ARCH_KOLIBRI1)) {
             throw std::runtime_error("model arch and LoRA arch mismatch");
         }
 

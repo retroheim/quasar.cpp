@@ -174,7 +174,9 @@ struct lora_merge_ctx {
 
         auto general_arch_base = get_kv_str(base_model.ctx_gguf, "general.architecture");
         auto general_arch_lora = get_kv_str(adapter->ctx_gguf,   "general.architecture");
-        if (general_arch_base != general_arch_lora) {
+        if (general_arch_base != general_arch_lora &&
+            !(general_arch_base == "kolibri1" && general_arch_lora == "bienenelfe1") &&
+            !(general_arch_base == "bienenelfe1" && general_arch_lora == "kolibri1")) {
             throw std::runtime_error("model arch and LoRA arch mismatch");
         }
     }

@@ -3,12 +3,16 @@
 One JSON file per host, backend and model: `<host>-<backend>-<model>.json`, holding tokens/s for
 pp512 and tg128 with f16, q8_0 and turbo3 KV cache (flash attention on).
 
+The gate accepts either `turbo3/turbo3` or `q8_0/turbo3` for the Turbo3 request. Both workloads and the baseline must use the same pair. If automatic K protection changes a pair, review the new memory and quality tradeoff before refreshing the baseline.
+
 The files are small and committed, so every machine that runs the gate keeps its own history in
-git. A baseline only compares against runs on the same host, backend and model.
+git. A baseline only compares against runs on the same host, backend and model. Keep the thread count fixed with `LLAMA_ARG_THREADS` when comparing runs.
 
 - Record or refresh: `scripts/quasar-gate.sh --build <dir> --backend <dev> --update-baselines`
 - Compare (fails on a drop larger than `--threshold`, default 5%):
   `scripts/quasar-gate.sh --build <dir> --backend <dev>`
+
+Updates replace each backend file atomically after all six speeds pass validation. A failed correctness or [quality check](../../docs/quasar/SUPPORT-MATRIX.md#output-quality) blocks updates. An incomplete existing baseline fails comparison. A first run without a baseline reports speeds without checking for regressions.
 
 Refresh a baseline only on purpose: after an intentional speed change, a driver update, or a
 hardware change. Mention the reason in the commit message.
@@ -19,6 +23,6 @@ only warns on them. Set a real model for meaningful kernel numbers and a failing
 
 Current files:
 
-- `helios-*`: dev box, AMD RX 9070 XT (RDNA4, RADV Vulkan) + CPU, synthetic tiny llama model.
+- `amd-host-*`: dev box, AMD RX 9070 XT (RDNA4, RADV Vulkan) + CPU, synthetic tiny llama model.
   **Provisional:** recorded 2026-11-02 while other builds were loading the CPU (the CPU tg128
   numbers in particular are noise). Re-record with `--update-baselines` on an idle machine.

@@ -11,7 +11,10 @@
 #   --quick                smaller test-backend-ops subsets (FLASH_ATTN_EXT head size 128 only)
 #   --no-correctness       skip the test suite
 #   --no-speed             skip the benchmark
-#   --model <gguf>         model for the speed check (default: $QUASAR_GATE_MODEL, else a generated tiny model)
+#   --model <gguf>         model for speed and KLD checks (default: $QUASAR_GATE_MODEL, else a generated tiny model)
+#   --kl-base <file>       compare with fingerprinted Quasar logits (512 context, requires --model)
+#   --kl-allow-model-mismatch  compare different weights with a matching tokenizer
+#   --max-kld <value>      maximum mean KL divergence, required with --kl-base
 #   --threshold <pct>      allowed speed regression before failing (default: 5); without a real
 #                          model the generated tiny model is too noisy, so speed only warns
 #   --reps <n>             llama-bench repetitions (default: 5)
@@ -28,7 +31,7 @@
 set -uo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 1
 
 build="build"
 backends=""
@@ -36,6 +39,9 @@ quick=0
 do_correct=1
 do_speed=1
 model="${QUASAR_GATE_MODEL:-}"
+kl_base=''
+kl_args=()
+max_kld=''
 threshold=5
 reps=5
 update=0
@@ -51,16 +57,24 @@ while [ $# -gt 0 ]; do
         --no-correctness)   do_correct=0; shift ;;
         --no-speed)         do_speed=0; shift ;;
         --model)            model="$2"; shift 2 ;;
+        --kl-base)          kl_base="$2"; shift 2 ;;
+        --kl-allow-model-mismatch) kl_args=("$1"); shift ;;
+        --max-kld)          max_kld="$2"; shift 2 ;;
         --threshold)        threshold="$2"; shift 2 ;;
         --reps)             reps="$2"; shift 2 ;;
         --update-baselines) update=1; shift ;;
         --baseline-dir)     baseline_dir="$2"; shift 2 ;;
         --log-dir)          log_dir="$2"; shift 2 ;;
         --dry-run)          dry=1; shift ;;
-        -h|--help)          sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)          sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+if [ -n "$kl_base$max_kld${kl_args[*]}" ] && { [ -z "$kl_base" ] || [ -z "$max_kld" ] || [ -z "$model" ]; }; then
+    echo "KLD requires --kl-base, --max-kld and --model" >&2
+    exit 2
+fi
 
 bin="$build/bin"
 log_dir="${log_dir:-$build/quasar-gate-logs}"
@@ -68,7 +82,7 @@ host="$(hostname -s 2> /dev/null || echo host)"
 
 if [ "$dry" = "0" ]; then
     [ -d "$bin" ] || { echo "no $bin; build first or pass --build" >&2; exit 2; }
-    mkdir -p "$log_dir"
+    mkdir -p "$log_dir" || exit 1
 fi
 
 have() { [ -x "$bin/$1" ]; }
@@ -83,6 +97,7 @@ fi
 IFS=',' read -r -a backend_list <<< "$backends"
 
 failures=0
+checks=0
 report_rows=()
 
 # markdown table row; escape | inside cells
@@ -95,6 +110,7 @@ run() {
         echo "+ $*" >&2
         return 0
     fi
+    checks=$((checks + 1))
     "$@" > "$log_dir/$name.log" 2>&1
 }
 
@@ -115,11 +131,9 @@ check_tbo() {
     rc=$?
     [ "$dry" = "1" ] && return
     counts="$(tbo_counts "$log_dir/$log.log")"
-    if [ "$rc" -ne 0 ] || grep -q "FAIL" "$log_dir/$log.log"; then
+    if [ "$rc" -ne 0 ] || [ "${counts%/*}" != "${counts#*/}" ] || [ "${counts:-0/0}" = "0/0" ] || grep -q "FAIL" "$log_dir/$log.log"; then
         row "$backend · $label" "**FAIL**" "$counts passed, see $log.log"
         failures=$((failures + 1))
-    elif [ "$counts" = "0/0" ]; then
-        row "$backend · $label" "n/a" "no matching cases"
     else
         row "$backend · $label" "ok" "$counts"
     fi
@@ -136,7 +150,7 @@ check_bin() {
     run "$log" "$bin/$exe" "$@"
     local rc=$?
     [ "$dry" = "1" ] && return
-    if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -ne 0 ] || grep -q 'Summary: all 0 test(s) passed' "$log_dir/$log.log"; then
         row "$label" "**FAIL**" "exit $rc, see $log.log"
         failures=$((failures + 1))
     else
@@ -145,11 +159,16 @@ check_bin() {
 }
 
 correctness() {
-    local fa_filter='type_K=(f16|q8_0|q4_0|turbo[0-9]_0)'
-    [ "$quick" = "1" ] && fa_filter='hsk=128,.*type_K=(f16|q8_0|q4_0|turbo[0-9]_0)'
+    local fa_filter='type_K=(f16|q8_0|q4_0|turbo[2-6](_0)?),'
+    [ "$quick" = "1" ] && fa_filter="hsk=128,.*$fa_filter"
     local b
     for b in "${backend_list[@]}"; do
-        if [ "$b" != "CPU" ] && { have test-backend-ops || [ "$dry" = "1" ]; }; then
+        if [ "$b" != "CPU" ]; then
+            if [ "$dry" = 0 ] && ! have test-backend-ops; then
+                row "$b" "**FAIL**" "test-backend-ops not built"
+                failures=$((failures + 1))
+                continue
+            fi
             check_tbo "$b" FLASH_ATTN_EXT "$fa_filter"
             local op
             for op in MUL_MAT MUL_MAT_ID GET_ROWS CPY SET_ROWS TURBO_WHT GATED_DELTA_NET; do
@@ -167,12 +186,70 @@ correctness() {
             check_bin "$b · test-llama-archs" "archs-$b" test-llama-archs "${archs_args[@]}"
         fi
     done
+    check_bin "test-turbo-quant" "turbo-quant" test-turbo-quant
+    check_bin "test-kv-cache" "kv-cache" test-kv-cache
     check_bin "test-quantize-fns" "quantize-fns" test-quantize-fns
     check_bin "test-arg-parser" "arg-parser" test-arg-parser
     check_bin "test-expert-residency" "expert-residency" test-expert-residency
+    if [ "$checks" = 0 ] && [ "$dry" = 0 ]; then
+        row "correctness" "**FAIL**" "no tests ran"
+        failures=$((failures + 1))
+    fi
 }
 
-# ---- speed ------------------------------------------------------------------
+# ---- quality and speed ------------------------------------------------------------------
+
+quality() {
+    local b log mean types effective k="${LLAMA_ARG_CACHE_TYPE_K:-f16}" v="${LLAMA_ARG_CACHE_TYPE_V:-f16}"
+    for b in "${backend_list[@]}"; do
+        local dev_args=(-dev "$b" -ngl 99)
+        [ "$b" = "CPU" ] && dev_args=(-dev none -ngl 0)
+        log="kld-$b"
+        types="requested $k/$v"
+        if run "$log" "$bin/llama-perplexity" -m "$model" "${dev_args[@]}" -c 512 -b 512 -ub 512 \
+                -fa on -ctk "$k" -ctv "$v" --kl-divergence --kl-require-identity --kl-divergence-base "$kl_base" "${kl_args[@]}"; then
+            [ "$dry" = "1" ] && continue
+            if grep -q 'comparing different models' "$log_dir/$log.log"; then
+                row "$b · KL reference" "note" "different models, matching tokenizer"
+            fi
+            effective="$(sed -n 's/^Effective KV: //p' "$log_dir/$log.log")"
+            if [ "$effective" = "$k/$v" ]; then
+                types="$effective"
+            elif [ -n "$effective" ]; then
+                types="$effective (requested $k/$v)"
+            fi
+            if mean="$(python3 - "$log_dir/$log.log" "$max_kld" <<'PY'
+import math, re, sys
+
+with open(sys.argv[1]) as log:
+    values = re.findall(r"\bMean\s+KLD:\s+(\S+)", log.read())
+if len(values) != 1:
+    sys.exit("expected one mean KLD")
+mean, limit = float(values[0]), float(sys.argv[2])
+print(values[0])
+# Quantized log probabilities can put a self-comparison one printed unit below zero.
+sys.exit(not (0 <= limit < math.inf and -0.000001 <= mean <= limit))
+PY
+)"; then
+                row "$b · KLD $types" "ok" "$mean <= $max_kld"
+                continue
+            fi
+        else
+            mean=""
+            if grep -q 'legacy KL reference' "$log_dir/$log.log"; then
+                row "$b · KLD $types" "**FAIL**" "unverified reference, regenerate with Quasar"
+                failures=$((failures + 1))
+                continue
+            elif grep -q 'mismatch with KL reference' "$log_dir/$log.log"; then
+                row "$b · KLD $types" "**FAIL**" "reference identity mismatch, see $log.log"
+                failures=$((failures + 1))
+                continue
+            fi
+        fi
+        row "$b · KLD $types" "**FAIL**" "mean ${mean:-unavailable}, limit $max_kld, see $log.log"
+        failures=$((failures + 1))
+    done
+}
 
 speed_model() {
     if [ -n "$model" ]; then
@@ -190,7 +267,8 @@ speed_model() {
 
 speed() {
     if ! have llama-bench && [ "$dry" = "0" ]; then
-        row "speed" "skip" "llama-bench not built"
+        row "speed" "**FAIL**" "llama-bench not built"
+        failures=$((failures + 1))
         return
     fi
     local m tag
@@ -199,7 +277,8 @@ speed() {
     else
         m="$(speed_model)"
         if [ -z "$m" ]; then
-            row "speed" "skip" "no model: set QUASAR_GATE_MODEL or --model"
+            row "speed" "**FAIL**" "no model: set QUASAR_GATE_MODEL or --model"
+            failures=$((failures + 1))
             return
         fi
     fi
@@ -212,8 +291,12 @@ speed() {
     for b in "${backend_list[@]}"; do
         local dev_args=(-dev "$b" -ngl 99)
         [ "$b" = "CPU" ] && dev_args=(-dev none -ngl 0)
+        [ -n "${LLAMA_ARG_THREADS:-}" ] && dev_args+=(-t "$LLAMA_ARG_THREADS")
         local out="$log_dir/bench-$b.jsonl"
-        [ "$dry" = "0" ] && : > "$out"
+        if [ "$dry" = "0" ]; then
+            : > "$out" || exit 1
+            : > "$log_dir/bench-$b.err" || exit 1
+        fi
         for kv in f16 q8_0 turbo3; do
             if [ "$dry" = "1" ]; then
                 echo "+ $bin/llama-bench -m $m ${dev_args[*]} -fa 1 -p 512 -n 128 -r $reps -ctk $kv -ctv $kv -o jsonl" >&2
@@ -227,49 +310,68 @@ speed() {
 
         local base_file="$baseline_dir/$host-$b-$tag.json"
         local verdict
-        verdict="$(python3 - "$out" "$base_file" "$threshold" "$update" "$host" "$b" "$m" "$(git rev-parse --short HEAD)" <<'PY'
-import json, os, sys, datetime
-out, base_file, thr, update, host, backend, model, commit = sys.argv[1:9]
+        if ! verdict="$(python3 - "$out" "$base_file" "$threshold" "$update" "$host" "$b" "$m" "$(git rev-parse --short HEAD)" <<'PY'
+import datetime, json, math, os, sys, tempfile
+
+out, base_file, thr, update, host, backend, model, commit = sys.argv[1:]
 thr = float(thr)
+if not 0 <= thr < math.inf:
+    sys.exit("invalid speed threshold")
+
+def validate(scores, expected):
+    if scores.keys() != expected or not all(0 < v < math.inf for v in scores.values()):
+        sys.exit("incomplete, mismatched or invalid speed results")
+
 cur = {}
-failed = []
-for line in open(out):
-    line = line.strip()
-    if not line:
-        continue
-    r = json.loads(line)
-    if "failed" in r:
-        failed.append(r["failed"])
-        continue
-    test = f"pp{r['n_prompt']}" if r.get("n_prompt", 0) > 0 else f"tg{r['n_gen']}"
-    cur[f"{test} {r['type_k']}/{r['type_v']}"] = round(r["avg_ts"], 2)
+with open(out) as results:
+    for line in results:
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        if "failed" in r:
+            sys.exit(f"benchmark failed for {r['failed']}")
+        test = {(512, 0): "pp512", (0, 128): "tg128"}[r["n_prompt"], r["n_gen"]]
+        key = f"{test} {r['type_k']}/{r['type_v']}"
+        if key in cur:
+            sys.exit(f"duplicate speed result for {key}")
+        cur[key] = round(r["avg_ts"], 2)
+# llama-bench reports the effective K type after auto-asymmetric selection.
+turbo = "q8_0/turbo3" if "pp512 q8_0/turbo3" in cur else "turbo3/turbo3"
+expected = {f"{test} {pair}" for test in ("pp512", "tg128") for pair in ("f16/f16", "q8_0/q8_0", turbo)}
+validate(cur, expected)
 if update == "1":
-    os.makedirs(os.path.dirname(base_file), exist_ok=True)
-    json.dump({"host": host, "backend": backend, "model": os.path.basename(model),
-               "commit": commit, "date": datetime.date.today().isoformat(), "tok_s": cur},
-              open(base_file, "w"), indent=2, sort_keys=True)
-    print("UPDATED")
+    directory = os.path.dirname(base_file)
+    os.makedirs(directory, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        path = os.path.join(tmp, "baseline.json")
+        with open(path, "w") as f:
+            json.dump({"host": host, "backend": backend, "model": os.path.basename(model),
+                       "commit": commit, "date": datetime.date.today().isoformat(), "tok_s": cur},
+                      f, indent=2, sort_keys=True)
+        os.replace(path, base_file)
     for k, v in sorted(cur.items()):
         print(f"ROW|{k}|{v:.2f}|baseline written|ok")
-    for f in failed:
-        print(f"ROW|{f}/{f}|-|benchmark failed|fail")
     sys.exit(0)
 base = {}
 if os.path.exists(base_file):
-    base = json.load(open(base_file)).get("tok_s", {})
+    with open(base_file) as f:
+        base = json.load(f)["tok_s"]
+    validate(base, expected)
 else:
     print("NOBASE")
 for k, v in sorted(cur.items()):
     if k in base:
         d = (v / base[k] - 1.0) * 100.0
-        status = "fail" if d < -thr else "ok"
+        status = "fail" if d < -thr and not math.isclose(d, -thr, abs_tol=1e-12) else "ok"
         print(f"ROW|{k}|{v:.2f}|{d:+.1f}% vs {base[k]:.2f}|{status}")
     else:
         print(f"ROW|{k}|{v:.2f}|no baseline|ok")
-for f in failed:
-    print(f"ROW|{f}/{f}|-|benchmark failed|fail")
 PY
-)"
+)"; then
+            row "$b · speed" "**FAIL**" "invalid results or baseline, see $out and $base_file"
+            failures=$((failures + 1))
+            continue
+        fi
         if grep -q '^NOBASE' <<< "$verdict"; then
             row "$b · speed baseline" "note" "none at $base_file; run with --update-baselines"
         fi
@@ -293,7 +395,10 @@ PY
 
 start=$(date +%s)
 [ "$do_correct" = "1" ] && correctness
-[ "$do_speed" = "1" ] && speed
+[ -n "$kl_base" ] && quality
+if [ "$do_speed" = "1" ] && { [ "$update" = "0" ] || [ "$failures" = "0" ]; }; then
+    speed
+fi
 
 [ "$dry" = "1" ] && exit 0
 
@@ -305,6 +410,10 @@ echo "| check | result | detail |"
 echo "|---|---|---|"
 printf '%s\n' "${report_rows[@]}"
 echo
+if [ "${#report_rows[@]}" = 0 ]; then
+    echo "**No checks ran.**"
+    exit 1
+fi
 if [ "$failures" -gt 0 ]; then
     echo "**$failures check(s) failed.**"
     exit 1

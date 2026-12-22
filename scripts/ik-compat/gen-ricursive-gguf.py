@@ -7,7 +7,7 @@ import os
 import sys
 import numpy as np
 sys.path.insert(0, sys.argv[1])  # gguf-py
-import gguf
+import gguf  # noqa: E402
 
 out, seed = sys.argv[2], int(sys.argv[3])
 rng = np.random.default_rng(seed)

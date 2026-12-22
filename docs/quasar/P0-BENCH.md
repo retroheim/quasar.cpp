@@ -3,7 +3,7 @@
 The first measurements on the inference server, before any further residency tuning. Every later phase is judged
 against these numbers.
 
-**Hardware:** 2x RTX 3090 (x16 Gen4) + RTX A4000 (x8), Ryzen 9 5950X (AVX2), 128 GB DDR4-3600, Optane (T2), WD Black
+**Hardware:** 2x RTX 3090 (x16 Gen4) + RTX A4000 (x8), a 16-core AVX2 desktop CPU (AVX2), 128 GB DDR4-3600, Optane (T2), NVMe
 4 TB (T3, model files).
 **Models:** DeepSeek-V4.1-Flash and Kimi K3, same GGUF file for every engine where possible.
 **Two workloads:**
@@ -14,7 +14,7 @@ against these numbers.
 
 ```bash
 # Optane as the T2 blob cache instead of swap (once)
-sudo swapoff /dev/<optane>            # keep swap on a WD Black partition instead
+sudo swapoff /dev/<optane>            # keep swap on a NVMe partition instead
 sudo mkfs.xfs -f /dev/<optane> && sudo mount -o noatime /dev/<optane> /mnt/optane
 
 export MODEL_DS=/models/DeepSeek-V4.1-Flash/<file>.gguf
@@ -97,11 +97,11 @@ From every quasar run (the script greps them into `summary.txt`):
 - whether pipeline parallelism is on (`llama_context: pipeline parallelism enabled`)
 
 From every engine: prompt t/s, generation t/s (single stream and aggregate at 4 / 8), peak RSS, iostat read MB/s on the
-Optane and the WD Black, GPU PCIe RX MB/s.
+Optane and the NVMe, GPU PCIe RX MB/s.
 
 ## Reading the results
 
-- Decode bound by T3: WD Black read MB/s near its limit while GPUs idle. Fix with a larger T2 / better prefetch.
+- Decode bound by T3: NVMe read MB/s near its limit while GPUs idle. Fix with a larger T2 / better prefetch.
 - Decode bound by the CPU miss path: high `CPU experts`, low PCIe, CPU at 100%. The cost model may be sending too much
   to the CPU; compare `res` with `res-zc`.
 - Prefill: compare `res` and `res-cpu`; the upload route should win for large ubatches.

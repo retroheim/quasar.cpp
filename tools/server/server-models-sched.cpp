@@ -88,6 +88,12 @@ bool server_models_sched::has_capacity(std::unique_lock<std::mutex> & lk) {
         || count_running() < (size_t) models.base_params.models_max;
 }
 
+static void mark_evicted(server_model_meta & meta) {
+    if (meta.is_spawned()) {
+        meta.evicted = true;
+    }
+}
+
 std::string server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk) {
     check_lock(lk);
     std::string victim;
@@ -201,6 +207,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
             return; // all remaining models are busy, wait for a request to end
         }
         SRV_INF("evicting idle LRU name=%s for a queued request\n", victim.c_str());
+        mark_evicted(models.mapping[victim].meta);
         models.request_stop(victim);
         n_free++;
     }
@@ -289,6 +296,9 @@ void server_models_sched::make_room(const std::string & name) {
                 return;
             }
             lru_model_name = pick_victim(lk);
+            if (!lru_model_name.empty()) {
+                mark_evicted(models.mapping[lru_model_name].meta);
+            }
         }
         if (lru_model_name.empty()) {
             return; // every running model is busy, load() reports the limit
@@ -419,12 +429,12 @@ void server_models_sched::measure_next() {
         // same args as the instance, --offline: never download
         std::vector<std::string> child_args = meta.args;
         child_args.push_back("--offline");
-        std::vector<std::string> child_env = models.base_env;
-        child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(models.base_params.port));
+        auto child_env = models.child_environment(meta);
         child_env.push_back(std::string(SERVER_ENV_CHILD_ROLE) + "=" + server_role_type_to_str(SERVER_ROLE_MEASURE));
 
         auto proc = std::make_shared<server_subproc>();
-        if (!proc->sproc.create(child_args, subprocess_option_no_window, child_env)) {
+        const char * cwd = meta.spawn_cwd.empty() ? nullptr : meta.spawn_cwd.c_str();
+        if (!proc->sproc.create(child_args, subprocess_option_no_window, child_env, cwd)) {
             SRV_ERR("failed to spawn measure process for model name=%s\n", name.c_str());
             meta.memory.status = SERVER_MODEL_MEMORY_FAILED;
             continue;

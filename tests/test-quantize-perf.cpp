@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "../ggml/src/ggml-iqk-quants.h"
 
 #undef NDEBUG
 #include <algorithm>
@@ -125,7 +126,7 @@ static void usage(char * argv[]) {
         const auto * qfns     = ggml_get_type_traits(type);
         const auto * qfns_cpu = ggml_get_type_traits_cpu(type);
         if (ggml_type_name(type) != NULL) {
-            if (qfns_cpu->from_float && qfns->to_float) {
+            if (qfns_cpu->from_float && qfns->to_float && ggml_iqk_quantize_supported(type)) {
                 printf(" %s", ggml_type_name(type));
             }
         }
@@ -270,7 +271,7 @@ int main(int argc, char * argv[]) {
             continue;
         }
 
-        if (qfns_cpu->from_float && qfns->to_float) {
+        if (qfns_cpu->from_float && qfns->to_float && ggml_iqk_quantize_supported(type)) {
             printf("%s\n", ggml_type_name(type));
 
             ggml_quantize_init(type);

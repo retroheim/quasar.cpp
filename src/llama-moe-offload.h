@@ -49,9 +49,10 @@ public:
     //   selected - [n_used, n_tokens] expert ids, weights - [1, n_used, n_tokens] (optional),
     //   x - the FFN input [n_embd, n_tokens] (optional), w_* - the expert tensors of the layer (nullptr if absent)
     //   weight_before_ffn - the router weights scale the expert input
+    //   biases - the gate or up projection of the experts has a bias
     virtual layer begin_layer(const build_ctx & b, int il, ggml_tensor * selected, ggml_tensor * weights,
             ggml_tensor * x, int gating_op, bool weight_before_ffn,
-            ggml_tensor * w_up, ggml_tensor * w_gate, ggml_tensor * w_down, ggml_tensor * w_gate_up) = 0;
+            ggml_tensor * w_up, ggml_tensor * w_gate, ggml_tensor * w_down, ggml_tensor * w_gate_up, bool biases) = 0;
 
     // the routed experts of a layer up to the down projection [n_embd, n_used, n_tokens]: build(l) builds them with the
     // expert matmuls of layer state l; the MoE cache with a CPU share builds them twice (cache and host experts) and adds

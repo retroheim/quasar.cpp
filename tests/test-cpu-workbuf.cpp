@@ -25,14 +25,11 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
-#endif
 
 static int n_failed = 0;
 static int n_run    = 0;
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); n_failed++; } } while (0)
-
-#if defined(__linux__)
 
 // a work buffer that ends at a guard page
 struct guarded_buffer {

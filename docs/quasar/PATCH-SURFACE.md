@@ -338,8 +338,8 @@ appendix for touch counts.
 | file | st | area | origin | churn | quasar commits |
 |---|---|---|---|---:|---|
 | `AGENTS.md` | M | docs | turboquant+quasar | 35 | 6c0e7a170 02a29255e 87327f381 750c8585b cef9e272b 181a8800d 05fec613f 466e388a4 657a71765 07fa589ac 58f87bded 0426538ca ccc3f8404 |
-| `bench/baselines/helios-CPU-llama-dense.json` | A | other | quasar | 1 | 19f423bfb |
-| `bench/baselines/helios-Vulkan0-llama-dense.json` | A | other | quasar | 1 | 19f423bfb |
+| `bench/baselines/amd-host-CPU-llama-dense.json` | A | other | quasar | 1 | 19f423bfb |
+| `bench/baselines/amd-host-Vulkan0-llama-dense.json` | A | other | quasar | 1 | 19f423bfb |
 | `bench/baselines/README.md` | A | docs | quasar | 1 | 19f423bfb |
 | `benchmarks/benchmark_kv_memory.py` | A | other | turboquant | 1 |  |
 | `benchmarks/benchmark_kv_stream.py` | A | other | turboquant | 4 |  |
@@ -397,8 +397,8 @@ appendix for touch counts.
 | `docs/quasar/AUDIT-2026-11-25.md` | A | docs | quasar | 1 | 28cb9fc14 |
 | `docs/quasar/BENCH-GENERATION.md` | A | docs | quasar | 1 | 8fa327aac |
 | `docs/quasar/BENCH-GPU-VRAM.md` | A | docs | quasar | 1 | 8fa327aac |
-| `docs/quasar/BENCH-HOST-HELIOS.md` | A | docs | quasar | 2 | 97671d5a1 b9385027a |
-| `docs/quasar/BENCH-MOE-HELIOS.md` | A | docs | quasar | 5 | bb133c04c c2419cc81 a9635206a 29ab0eec3 dc8c87508 |
+| `docs/quasar/BENCH-HOST-AMD.md` | A | docs | quasar | 2 | 97671d5a1 b9385027a |
+| `docs/quasar/BENCH-MOE-AMD-HOST.md` | A | docs | quasar | 5 | bb133c04c c2419cc81 a9635206a 29ab0eec3 dc8c87508 |
 | `docs/quasar/BENCH-PROMPT-CACHE.md` | A | docs | quasar | 1 | 8fa327aac |
 | `docs/quasar/BENCH-SERVING-HASH.md` | A | docs | quasar | 1 | 8fa327aac |
 | `docs/quasar/CPU-THREADING.md` | A | docs | quasar | 1 | a2952bb84 |

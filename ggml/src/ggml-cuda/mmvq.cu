@@ -434,6 +434,15 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
         }
     }
+    if (GGML_CUDA_CC_IS_RDNA2(cc)) {
+        switch (type) { // tuned on Radeon RX 6600M (gfx1032)
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+                return ne11 <= 6;
+            default:
+                return ne11 <= MMVQ_MAX_BATCH_SIZE;
+        }
+    }
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
         if (GGML_CUDA_CC_IS_CDNA1(cc)) {
             switch (type) {
@@ -1106,7 +1115,12 @@ static __global__ void mul_mat_vec_q(
             std::conditional_t<type == GGML_TYPE_Q2_0, block_q2_0, block_pq2_0>>;
         // These packed AoS formats are scoreboard-latency bound on GB10. Prefetch one
         // K iteration ahead; only the first lane that consumes a quant block issues it.
+#if defined(GGML_USE_HIP)
+// clang rejects a parenthesized unroll count in HIP
+#pragma unroll 1
+#else
 #pragma unroll (type == GGML_TYPE_Q2_0 ? 2 : 1)
+#endif
         for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
             const int kby = kbx * (qk/QK8_1);
             const int kqs = vdr * (tid % (qi/vdr));

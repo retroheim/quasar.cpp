@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -133,6 +134,31 @@ float parse_rational(const char * s) {
     return 0.0f;
 }
 
+static bool ffmpeg_has_fps_mode(const std::string & bin, const std::string & version) {
+    int major, minor;
+    const char * v = version.c_str();
+    if (sscanf(*v == 'n' ? v + 1 : v, "%d.%d", &major, &minor) == 2) {
+        return major > 5 || (major == 5 && minor >= 1);
+    }
+
+    // Git snapshots and vendor builds do not have a reliable release number.
+    const char * cmd[] = { bin.c_str(), "-nostdin", "-hide_banner", "-h", "full", nullptr };
+    subprocess_handle help;
+    if (subprocess_create(cmd, subprocess_option_search_user_path | subprocess_option_inherit_environment |
+                              subprocess_option_combined_stdout_stderr, &help.proc) != 0) {
+        return false;
+    }
+    help.created = true;
+    char line[1024];
+    while (fgets(line, sizeof(line), help.stdout_pipe())) {
+        const char * option = line + strspn(line, " \t");
+        if (strncmp(option, "-fps_mode", 9) == 0 && strchr("[: \t\r\n", option[9])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct ffmpeg_video {
     std::string path;
     std::vector<uint8_t> input_buf; // non-empty when opened from a buffer
@@ -150,6 +176,8 @@ struct ffmpeg_video {
     // must be destroyed before input_buf, which its feeder thread reads
     subprocess_handle sp;
 
+    bool has_fps_mode = true;
+
     bool is_buf_input() const {
         return !input_buf.empty();
     }
@@ -161,6 +189,7 @@ struct ffmpeg_video {
         std::vector<const char *> cmd = {
             ffprobe_bin.c_str(),
             "-v", "quiet",
+            "-show_program_version",
             "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation",
             "-select_streams", "v:0",
             "-of", "default=noprint_wrappers=1",
@@ -189,6 +218,7 @@ struct ffmpeg_video {
             probe_sp.start_feeder(input_buf);
         }
 
+        std::string version;
         int sar_num  = 1;
         int sar_den  = 1;
         int rotation = 0;
@@ -222,10 +252,13 @@ struct ffmpeg_video {
                 }
             } else if (strcmp(key, "rotation") == 0) {
                 rotation = atoi(val);
+            } else if (strcmp(key, "version") == 0) {
+                version = val;
             }
         }
 
         probe_sp.stop();
+        has_fps_mode = ffmpeg_has_fps_mode(ffmpeg_bin, version);
 
         // ffmpeg gives frames of the encoded size; the displayed size also has the pixel aspect ratio applied
         src_width  = info.width;
@@ -239,6 +272,8 @@ struct ffmpeg_video {
             std::swap(src_width, src_height);
             std::swap(info.width, info.height);
         }
+        info.stored_width  = src_width;
+        info.stored_height = src_height;
         return info.width > 0 && info.height > 0 && info.fps > 0.0f;
     }
 
@@ -305,6 +340,11 @@ struct ffmpeg_video {
         if (vf[0]) {
             cmd.push_back("-vf");
             cmd.push_back(vf);
+        }
+        if (fps <= 0.0f) {
+            // the frames are picked by index: the decoded ones, without the frames a constant frame rate would duplicate or drop
+            cmd.push_back(has_fps_mode ? "-fps_mode" : "-vsync");
+            cmd.push_back("passthrough");
         }
 
         cmd.push_back("-f");

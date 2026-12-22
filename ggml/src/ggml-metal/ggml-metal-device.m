@@ -1834,7 +1834,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_CONV_2D_DW:
             return op->src[1]->type == GGML_TYPE_F32 &&
                    op->type == GGML_TYPE_F32 &&
-                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
+                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 || op->src[0]->type == GGML_TYPE_F32);
         case GGML_OP_UPSCALE:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_1D:
@@ -1854,7 +1854,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+            if (ggml_flash_attn_ext_bias_is_indexed(op)) {
                 return false;
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
@@ -2066,6 +2066,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->src[0]->type == GGML_TYPE_Q8_CR ||
                     op->src[0]->type == GGML_TYPE_Q5_CR ||
                     op->src[0]->type == GGML_TYPE_Q6_CR) {
+                return false;
+            }
+            // the id kernels read ids[i1*nb21 + i0]: packed ids rows only
+            if (op->src[2]->nb[0] != ggml_type_size(op->src[2]->type)) {
                 return false;
             }
             return ggml_metal_supports_mul_mat_op(

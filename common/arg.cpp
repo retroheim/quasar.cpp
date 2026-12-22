@@ -2644,6 +2644,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
+        {"--kl-require-identity"},
+        "reject KL references without model and tokenizer fingerprints",
+        [](common_params & params) {
+            params.kl_require_identity = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
+        {"--kl-allow-model-mismatch"},
+        "compare a different model or quantization against a KL reference with the same tokenizer",
+        [](common_params & params) {
+            params.kl_allow_model_mismatch = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--save-all-logits", "--kl-divergence-base"}, "FNAME",
         "set logits file",
         [](common_params & params, const std::string & value) {
@@ -4012,6 +4026,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.models_memory_margin = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_MEMORY_MARGIN"));
+    add_opt(common_arg(
+        {"--service-sock"}, "PATH",
+        "for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            if (!string_ends_with(value, ".sock")) {
+                throw std::invalid_argument("--service-sock path must end with .sock");
+            }
+            // service.json keeps the path for clients started from any directory
+            params.service_sock = std::filesystem::absolute(value).string();
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SERVICE_SOCK"));
     add_opt(common_arg(
         {"--models-autoload"},
         {"--no-models-autoload"},

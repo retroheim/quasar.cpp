@@ -20,9 +20,9 @@ import argparse
 import json
 import os
 import statistics
-import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -124,28 +124,19 @@ def main():
     ap.add_argument("--label", default="")
     args = ap.parse_args()
 
+    if args.concurrency < 1 or args.requests < (2 if args.scenario == "shared" else 1):
+        ap.error("use positive concurrency and request counts, with at least two requests for shared prompts")
+
+    def worker(request):
+        return call(args.url, request[0], request[1], args)
+
     reqs = build_requests(args.scenario, args.requests)
-    results = [None] * len(reqs)
-    sem = threading.Semaphore(args.concurrency)
-    lock = threading.Lock()
-
-    def worker(i):
-        with sem:
-            r = call(args.url, reqs[i][0], reqs[i][1], args)
-            with lock:
-                results[i] = r
-
     t0 = time.time()
+    results = []
     if args.scenario == "shared":
-        worker(0)  # cold request first, then the rest reuse the prefix
-        rest = range(1, len(reqs))
-    else:
-        rest = range(len(reqs))
-    ths = [threading.Thread(target=worker, args=(i,)) for i in rest]
-    for t in ths:
-        t.start()
-    for t in ths:
-        t.join()
+        results.append(worker(reqs.pop(0)))  # cold request first, then the rest reuse the prefix
+    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        results.extend(pool.map(worker, reqs))
     total = time.time() - t0
 
     gen = sum(r["predicted_n"] for r in results)

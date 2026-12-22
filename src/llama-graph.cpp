@@ -111,7 +111,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -148,7 +148,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -2762,7 +2762,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     llama_moe_offload_layer moe_layer;
     if (moe_offload != nullptr) {
         moe_layer = moe_offload->begin_layer(moe_build_ctx(), il, selected_experts, weights, cur, (int) gating_op, weight_before_ffn,
-                up_exps, gate_exps, down_exps, gate_up_exps);
+                up_exps, gate_exps, down_exps, gate_up_exps, up_exps_b || gate_exps_b || gate_up_exps_b);
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -3879,7 +3879,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     // TurboQuant: pre-rotate Q into the WHT basis of a turbo K cache
-    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht(il);
     q = build_turbo_rotate_q(q, k, turbo_wht);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
@@ -3994,7 +3994,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     // TurboQuant: pre-rotate Q into the WHT basis of a turbo K cache
-    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht(il);
     q = build_turbo_rotate_q(q, k, turbo_wht);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il, nullptr, nullptr, &turbo_wht);
@@ -4136,7 +4136,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
     ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht(il);
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il, nullptr, nullptr, &turbo_wht);
     cb(cur, "kqv_out", il);
 
@@ -4234,7 +4234,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     // TurboQuant: pre-rotate Q into the WHT basis of a turbo K cache
-    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht(il);
     q = gctx.build_turbo_rotate_q(q, k, turbo_wht);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
@@ -4354,7 +4354,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht();
+    const llm_turbo_wht turbo_wht = mctx_cur->get_turbo_wht(il);
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il, nullptr, nullptr, &turbo_wht);
     cb(cur, "kqv_out", il);
 

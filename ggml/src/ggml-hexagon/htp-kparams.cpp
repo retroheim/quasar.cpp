@@ -1295,6 +1295,7 @@ static bool htp_matmul_check_types(
             case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_MXFP4:
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_NVFP4:
@@ -1347,6 +1348,7 @@ static bool htp_matmul_check_types(
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_NVFP4:
@@ -5723,7 +5725,11 @@ static bool htp_kparams_solve_conv2d_dw(
 
     const size_t vtcm_budget = htp_session_vtcm_size(sess);
 
-    const uint32_t w_size = (uint32_t) ggml_nbytes(src0);
+    const size_t w_bytes = ggml_nbytes(src0);
+    if (w_bytes > vtcm_budget || w_bytes > UINT32_MAX - 127) {
+        return false;
+    }
+    const uint32_t w_size = (uint32_t) w_bytes;
 
     uint32_t max_hvx_sess = (uint32_t) htp_session_n_hvx(sess);
     uint32_t oh_chunk = oh_u;

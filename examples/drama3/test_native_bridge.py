@@ -56,6 +56,7 @@ def main():
             path = Path(directory) / f"{kind.name}.gguf"
             expected_embeddings, head, norm_weights = fixture(path, kind)
             process = subprocess.Popen([str(args.binary.resolve()), str(path), "0", "32"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            assert process.stdin is not None and process.stdout is not None
             try:
                 ready = json.loads(process.stdout.readline())
                 assert ready["ready"] and ready["n_embd"] == 32

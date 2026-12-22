@@ -10,15 +10,15 @@ server = ServerPreset.tinyllama2()
 
 cache_dir: str = ""
 
-TAG_DISK_LOAD = "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__"
+TAG_DISK_LOAD = b"__TEST_TAG_PROMPT_CACHE_DISK_LOAD__"
 
 # longer than a few hash blocks (64 tokens each), the token ids fit the small vocab of the test model
 PROMPT_A = [10 + i for i in range(200)]
 PROMPT_B = [300 + i for i in range(200)]
 
 
-def read_log() -> str:
-    with open(server.log_path) as f:
+def read_log() -> bytes:
+    with open(server.log_path, "rb") as f:
         return f.read()
 
 
@@ -55,6 +55,7 @@ def create_server_preset(preset):
     server.temperature = 0.0
     server.debug = True
     server.server_metrics = True
+    server.share_console = True  # Windows needs CTRL_BREAK_EVENT to flush idle slots on shutdown
     server.cache_disk = cache_dir
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
@@ -174,6 +175,7 @@ def test_cache_disk_shared_dir():
     other.server_port = server.server_port + 1
     other.n_slots = 1
     other.n_ctx = 512
+    other.share_console = True
     other.cache_disk = cache_dir
 
     server.start()

@@ -13,7 +13,7 @@ if [ -z "$QUANTIZED_MODEL" ]; then
     exit 1
 fi
 
-if [ ! -f ${LOGITS_FILE} ]; then
+if [ ! -f "$LOGITS_FILE" ]; then
     echo "Error: logits file '${LOGITS_FILE} was not found"
     echo "Did you run the perplexity-gen.sh script?"
     exit 1
@@ -26,8 +26,8 @@ fi
 echo "Model: $QUANTIZED_MODEL"
 echo "Data file: $LOGITS_FILE"
 
-cmake --build $BUILD_DIR --target llama-perplexity -j8
+cmake --build "$BUILD_DIR" --target llama-perplexity -j8
 
-${BUILD_DIR}/bin/llama-perplexity -m $QUANTIZED_MODEL \
-    --kl-divergence-base $LOGITS_FILE \
-    --kl-divergence
+"$BUILD_DIR/bin/llama-perplexity" -m "$QUANTIZED_MODEL" \
+    --kl-divergence-base "$LOGITS_FILE" \
+    --kl-divergence --kl-require-identity --kl-allow-model-mismatch

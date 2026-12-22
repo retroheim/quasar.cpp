@@ -34,6 +34,8 @@ def benchmark(url, filename, slot, repetitions, expected_bytes):
             raise ValueError("restore token or byte counts changed across samples")
         restored = current
 
+    if restored is None:
+        raise ValueError("at least one restore sample is required")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("filename", "slot", "samples", "tokens", "bytes", "median_server_ms", "median_wall_ms"))
     writer.writerow((filename, slot, repetitions, *restored, f"{statistics.median(server_ms):.3f}",

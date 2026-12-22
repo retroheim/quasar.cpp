@@ -201,7 +201,7 @@ perplexity-data-gen:
 	CONVERTED_MODEL="$(CONVERTED_MODEL)" ./scripts/utils/perplexity-gen.sh
 
 perplexity-run-full:
-	QUANTIZED_MODEL="$(QUANTIZED_MODEL)" LOOGITS_FILE="$(LOGITS_FILE)" \
+	QUANTIZED_MODEL="$(QUANTIZED_MODEL)" LOGITS_FILE="$(LOGITS_FILE)" \
 	./scripts/utils/perplexity-run.sh
 
 perplexity-run:

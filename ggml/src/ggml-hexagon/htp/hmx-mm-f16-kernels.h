@@ -2100,4 +2100,3 @@ static inline bool resolve_fp16_output_glu_fns(
     }
     return true;
 }
-

@@ -222,7 +222,6 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-    llama_build_and_test(test-dfly-fusion.cpp LABEL behavior)
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
@@ -328,7 +327,10 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
-llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
+# calls llama_kv_cache members that are not exported from the Windows DLL
+if (NOT WIN32)
+    llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
+endif()
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
@@ -346,6 +348,14 @@ llama_test_cmd(python3
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
 )
+if (UNIX)
+    llama_test_cmd(python3
+        NAME test-quasar-gate
+        LABEL "python behavior"
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS -m unittest discover -s tests -p test_quasar_gate.py -v
+    )
+endif()
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -381,6 +391,15 @@ add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
     -P ${PROJECT_SOURCE_DIR}/cmake/download-models.cmake
 )
 set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
+
+if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    llama_test_cmd(python3
+        NAME test-perplexity-kld
+        LABEL "model python behavior"
+        ARGS ${CMAKE_CURRENT_SOURCE_DIR}/perplexity-kld.py $<TARGET_FILE:llama-perplexity> "${MODEL_DEST}"
+    )
+    set_tests_properties(test-perplexity-kld PROPERTIES FIXTURES_REQUIRED test-download-model)
+endif()
 
 # the context state cases against a real model, the sweep above uses the generated dummy ones
 llama_test(test-llama-context  NAME test-llama-context-model  LABEL "model behavior backend"  ARGS -m "${MODEL_DEST}")
@@ -469,6 +488,12 @@ endif()
 
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
+    llama_build_and_test(test-dfly-fusion.cpp LABEL behavior)
+    llama_build_and_test(test-mul-mat-id-table.cpp LINK ggml)
+    llama_build_and_test(test-ser.cpp ${PROJECT_SOURCE_DIR}/src/llama-ser.cpp LINK ggml)
+    target_include_directories(test-ser PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+    llama_build_and_test(test-cpu-workbuf.cpp LINK ggml)
+    llama_build_and_test(test-turbo-set-rows.cpp LABEL "turbo" LINK ggml)
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     # the test reads the TQ3_1S block layout and the int8 centroid table from here
@@ -519,7 +544,6 @@ target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 # TurboQuant WHT round-trip test (links ggml turbo codec symbols via llama)
 llama_build_and_test(test-turbo-quant.c LABEL "turbo")
-llama_build_and_test(test-turbo-set-rows.cpp LABEL "turbo")
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
@@ -536,19 +560,17 @@ if (TARGET gguf-model-data)
 endif()
 
 # tiered expert residency (host tiers)
-llama_build_and_test(test-expert-residency.cpp)
-llama_build_and_test(test-mul-mat-id-table.cpp LINK ggml)
-llama_build_and_test(test-ser.cpp ${PROJECT_SOURCE_DIR}/src/llama-ser.cpp LINK ggml)
-target_include_directories(test-ser PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+# the RAM cache is not exported from the llama DLL on Windows, so build it into the test
+llama_build_and_test(test-expert-residency.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-cache.cpp)
 llama_build_and_test(test-quant-estimate.cpp ${PROJECT_SOURCE_DIR}/src/llama-quant-estimate.cpp LINK ggml)
 target_include_directories(test-quant-estimate PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-repack-lossless.cpp LINK ggml)
 llama_build_and_test(test-cuda-graph-prefill.cpp LINK ggml)
 target_include_directories(test-expert-residency PRIVATE ${PROJECT_SOURCE_DIR}/src)
-llama_build_and_test(test-expert-cost.cpp)
+# llama-expert-cost.cpp is not exported from the llama DLL on Windows, so build it into the test
+llama_build_and_test(test-expert-cost.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-cost.cpp LINK ggml)
 target_include_directories(test-expert-cost PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-moe-cache-policy.cpp LINK ggml)
 target_include_directories(test-moe-cache-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
-llama_build_and_test(test-cpu-workbuf.cpp LINK ggml)
-llama_build_and_test(test-expert-prefetch.cpp)
+llama_build_and_test(test-expert-prefetch.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-prefetch.cpp)
 target_include_directories(test-expert-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src)

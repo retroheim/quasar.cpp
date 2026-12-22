@@ -3,6 +3,7 @@
 #include "binbcast.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 // mul_mat(gate) + mul_mat(up) + GLU: graph shape and tensor properties only. Backend state
 // (weight layout, split buffers, DMMV) is checked by ggml_sycl_op_mul_mat_glu_fused().
@@ -194,7 +195,7 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             return false;
         }
 
-        if (!ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
+        if (rms_norm->src[0]->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
             return false;
         }
 
@@ -207,7 +208,7 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
 
             // the fused kernel indexes the residual as add[col] and does not broadcast it
             const ggml_tensor * add_w = (add->src[0] == mul) ? add->src[1] : add->src[0];
-            if (!ggml_are_same_shape(add_w, add)) {
+            if (!ggml_are_same_shape(add_w, add) || add_w->nb[0] != sizeof(float)) {
                 return false;
             }
 
@@ -382,7 +383,14 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             return false;
         }
         // the fused kernel reads/writes rows flat like the unfused pair
-        if (!ggml_is_contiguous_rows(rms_norm) || !ggml_is_contiguous_rows(scale)) {
+        if (!ggml_is_contiguous_rows(rms_norm->src[0]) || !ggml_is_contiguous_rows(rms_norm) || !ggml_is_contiguous_rows(scale)) {
+            return false;
+        }
+        // the fused kernel applies only a non-negative factor, no bias
+        float scale_mul, scale_bias;
+        memcpy(&scale_mul,  (const float *) scale->op_params + 0, sizeof(float));
+        memcpy(&scale_bias, (const float *) scale->op_params + 1, sizeof(float));
+        if (!(scale_mul >= 0.0f) || scale_bias != 0.0f) {
             return false;
         }
         return true;

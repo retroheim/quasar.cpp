@@ -6,6 +6,7 @@ import hashlib
 import sys
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -13,6 +14,7 @@ import numpy as np
 
 from conversion import get_model_class
 from conversion.base import ModelBase, gguf
+from conversion.drama3 import Drama3TextModel
 from conversion.fish_omni import FishOmniBackboneModel
 from conversion.qwen import Qwen3_5MoeTextModel
 from external_audio import DenseAttention, move_decode_modules, validate_single_speaker
@@ -21,7 +23,7 @@ import packed_to_gguf
 from safetensors.torch import save_file
 
 
-CONFIG = {
+CONFIG: dict = {
     "architectures": ["FishOmniModel"], "model_type": "fish_omni",
     "quantization_config": {"quant_method": "bsgemm-moe", "weight_block_size": [128, 128], "activation_scheme": "dynamic"},
     "text_config": {
@@ -53,8 +55,7 @@ class ConversionTests(unittest.TestCase):
 
     def test_explicit_architecture_only(self):
         self.assertIs(get_model_class("FishOmniBackboneForCausalLM"), FishOmniBackboneModel)
-        with self.assertRaises(NotImplementedError):
-            get_model_class("FishOmniModel")
+        self.assertIs(get_model_class("FishOmniModel"), Drama3TextModel)
 
     def test_rope_and_linear_metadata(self):
         model = self.model()
@@ -80,7 +81,9 @@ class ConversionTests(unittest.TestCase):
         generator = lambda: torch.ones(1)
         for suffix in ("weight", "weight_scale_inv"):
             name = f"model.language_model.layers.0.mlp.experts.0.down_proj.{suffix}"
-            renamed, value = FishOmniBackboneModel.filter_tensors((name, generator))
+            filtered = FishOmniBackboneModel.filter_tensors((name, generator))
+            assert filtered is not None
+            renamed, value = filtered
             self.assertEqual(renamed, f"model.layers.0.mlp.experts.0.down_proj.{suffix}")
             self.assertIs(value, generator)
         self.assertIsNone(FishOmniBackboneModel.filter_tensors(("audio_decoder.codebook_embeddings.weight", generator)))
@@ -144,10 +147,10 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(len(attention.cache[0]), 2)
 
     def test_codec_keeps_encode_only_weights_off_device(self):
-        codec = torch.nn.Module()
+        codec = SimpleNamespace()
         codec.encoder = torch.nn.Linear(2, 2)
         codec.decoder = torch.nn.Linear(2, 2)
-        codec.quantizer = torch.nn.Module()
+        codec.quantizer = SimpleNamespace()
         for name in ("semantic_quantizer", "quantizer", "post_module", "upsample", "pre_module", "downsample"):
             setattr(codec.quantizer, name, torch.nn.Linear(2, 2))
         move_decode_modules(codec, "meta")
@@ -173,7 +176,7 @@ class ConversionTests(unittest.TestCase):
                 [tensor] = gguf.GGUFReader(path).tensors
                 self.assertEqual(tensor.tensor_type, dtype)
                 self.assertEqual(list(tensor.shape), [block, 4, 2])
-                self.assertEqual(hashlib.sha256(tensor.data).hexdigest(), hashlib.sha256(packed).hexdigest())
+                self.assertEqual(tensor.data.tobytes(), packed.tobytes())
 
     def test_complete_toy_candidate_import(self):
         with tempfile.TemporaryDirectory() as temp:

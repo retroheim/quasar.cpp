@@ -1,9 +1,9 @@
 # Tuning quasar.cpp for your rig
 
-Quasar's defaults were tuned on two machines: **helios** (RX 9070 XT 16 GB, Vulkan, Ryzen 9 5950X)
-and **aurora** (2× RTX 3090 + RTX A4000, 128 GB RAM, Optane + NVMe). Everything below is how to carry
-that to a different box. Numbers marked *measured* come from helios and are listed in
-[BENCH-MOE-HELIOS.md](BENCH-MOE-HELIOS.md), [CPU-THREADING.md](CPU-THREADING.md) and
+Quasar's defaults were tuned on two machines: **the AMD host** (RX 9070 XT 16 GB, Vulkan, a 16-core AVX2 desktop CPU)
+and **the multi-GPU host** (2× RTX 3090 + RTX A4000, 128 GB RAM, Optane + NVMe). Everything below is how to carry
+that to a different box. Numbers marked *measured* come from the AMD host and are listed in
+[BENCH-MOE-AMD-HOST.md](BENCH-MOE-AMD-HOST.md), [CPU-THREADING.md](CPU-THREADING.md) and
 [LOCAL-SERVING.md](LOCAL-SERVING.md). Planner numbers are estimates from a bandwidth model.
 Nothing here has run on an NVIDIA GPU yet.
 
@@ -31,7 +31,7 @@ a browser with hardware acceleration open.
 ### Pinned load
 
 When the model's expert weights fit in free RAM with headroom (the larger of 4 GiB or 12.5% of RAM),
-`-lm auto` loads them into pinned host memory. In the helios test this took prefill from 565 to 1,163
+`-lm auto` loads them into pinned host memory. On the AMD host test this took prefill from 565 to 1,163
 t/s (pp4096) at the same decode speed (measured). The costs:
 
 - Loading reads the whole file up front (about 23 s for 15.6 GB, against an instant mmap).
@@ -80,7 +80,7 @@ Example hardware files in `tools/quant-plan/hardware/`:
 | `single-gpu-16g.json` | one 16 GB GPU, 8 cores, 64 GB RAM, one NVMe |
 | `dual-gpu-128g.json` | two 24 GB NVIDIA GPUs, 16 cores, 128 GB RAM, one NVMe |
 | `amd-rdna-24g.json` | one 24 GB RDNA GPU, 12 cores, 64 GB RAM, one NVMe |
-| `quasar-server.json` | aurora: 2× RTX 3090 + A4000, 128 GB RAM, Optane + NVMe |
+| `quasar-server.json` | the multi-GPU host: 2× RTX 3090 + A4000, 128 GB RAM, Optane + NVMe |
 
 To describe your own rig, copy the closest file and edit `gpus`, `cpu`, `ram` and `tiers`. Replace the
 nominal link and SSD rates with measured ones. Example models: `deepseek-v4.1-flash.json`,
@@ -101,7 +101,7 @@ upper bound and compare against `llama-bench`.
 
 ### One 16 GB GPU, 64 GB RAM
 
-Measured on helios with Qwen3-30B-A3B-Instruct-2507 IQ4_XS (16.4 GB), RX 9070 XT shared with the
+Measured on the AMD host with Qwen3-30B-A3B-Instruct-2507 IQ4_XS (16.4 GB), RX 9070 XT shared with the
 desktop (Vulkan), median of runs:
 
 | Config | pp512 | pp4096 | decode |
@@ -118,7 +118,7 @@ llama-server -m Qwen3-30B-A3B-Instruct-2507-IQ4_XS.gguf -ngl 99 \
 
 The planner for `single-gpu-16g.json` and the quality profile suggests `iq4_ks` experts (10.9 GiB
 in VRAM, 3.5 GiB in RAM, 96% of expert reads from VRAM) with an estimate of 146 tok/s. That is not a
-prediction for helios: it assumes the whole 16 GB is free and the bandwidth model is optimistic. On a
+prediction for the AMD host: it assumes the whole 16 GB is free and the bandwidth model is optimistic. On a
 Vulkan card use `iq4_xs` or `q4_K` instead of `iq4_ks`.
 
 A DeepSeek-V4.1-Flash-class model (about 470 GB) on this rig is SSD-bound: the planner's aggressive
@@ -139,7 +139,7 @@ python3 tools/quant-plan/llama-quant-plan.py \
 |---|---|---|---|---|
 | 2× 24 GB, 128 GB RAM, NVMe | aggressive | `iq2_ks` | 37.7 GiB VRAM, 100 GiB RAM, 0.7 GiB NVMe (82% / 18% / 0.1% of reads) | 42 tok/s |
 | 2× 24 GB, 128 GB RAM, NVMe | balanced | `iq3_ks` | 35.9 GiB VRAM, 100 GiB RAM, 65.8 GiB NVMe (77% / 17% / 5.8%) | 13.5 tok/s, SSD-bound |
-| aurora (3 GPUs, Optane) | aggressive | `iq2_ks` | 38.2 GiB VRAM, 100 GiB RAM, 0.3 GiB Optane | 39 tok/s |
+| the multi-GPU host (3 GPUs, Optane) | aggressive | `iq2_ks` | 38.2 GiB VRAM, 100 GiB RAM, 0.3 GiB Optane | 39 tok/s |
 
 The pattern: if the experts fit in VRAM plus RAM, decode is fast; a few percent of reads that fall to
 the SSD set the speed, so a smaller expert quant often beats a better one that spills. Aggressive
@@ -154,7 +154,7 @@ slowest PCIe link (an x8 slot, a chipset-attached slot) to set that card's refil
 
 Tested on one RDNA4 card, not on RDNA2 or RDNA3. Vulkan has no expert pointer tables, so with a MoE
 model the GPU cache comes from the upstream MoE cache (`--moe-cache-mib`), and the RAM and SSD tiers
-run on the CPU. The helios table above is this case.
+run on the CPU. The AMD host table above is this case.
 
 A 24 GB card changes the picture because a 30B-class MoE can fit entirely in VRAM. The planner for
 `amd-rdna-24g.json` and the quality profile puts all 14.3 GiB of `iq4_ks` experts in VRAM; since Vulkan
@@ -168,7 +168,7 @@ and prompt-cache settings for dense models are in [LOCAL-SERVING.md](LOCAL-SERVI
 ### CPU only
 
 No planner file (it needs a GPU), so size by hand. Run with `-ngl 0 -t <physical cores>`. On the CPU
-expert path decode is memory-bandwidth bound: measured on a 5950X, Qwen3-30B-A3B IQ4_XS gave about
+expert path decode is memory-bandwidth bound: measured on a 16-core AVX2 desktop CPU, Qwen3-30B-A3B IQ4_XS gave about
 13.7 tok/s with plain mmap, and `MUL_MAT_ID` ran at roughly 27 GB/s. Faster RAM and fewer, larger
 quantized experts help; more threads past the memory-bandwidth limit do not. For ik quant types the AVX2
 tile kernels apply (`GGML_CPU_IQK=0` turns them off for comparison). Q3_K, Q5_K, Q6_K, IQ4_XS and the

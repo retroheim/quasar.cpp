@@ -713,6 +713,36 @@ static int cpy_transpose(struct htp_ops_context * octx, const struct htp_copy_ke
     }
 
     const struct htp_copy_transpose_params * tp = &kparams->u.transpose;
+    const size_t tab_bytes = (size_t) tp->packed * sizeof(HVX_Vector);
+    const bool have_tab = octx->ctx->ddr_spad_base && octx->ctx->ddr_spad_size >= tab_bytes;
+
+    // Retiling changes device partitions, so only a single device can switch to per-row gathers.
+    struct htp_copy_kernel_params fallback;
+    if (tp->packed > 1 && !have_tab && octx->ctx->mdev.count <= 1) {
+        fallback = *kparams;
+        struct htp_copy_transpose_params * plain = &fallback.u.transpose;
+        plain->packed = 0;
+        for (uint32_t bytes = HTP_COPY_TRANSPOSE_BLK_BYTES; bytes > 0; bytes /= 2) {
+            if (!htp_copy_transpose_layout_build(plain, bytes)) {
+                break;
+            }
+            const size_t size = (size_t) kparams->n_hvx * 2 * (plain->in_buf_size + plain->out_buf_size);
+            if (size > octx->ctx->vtcm_size) {
+                continue;
+            }
+            const uint64_t tiles = (uint64_t) (tp->total_tiles / tp->nkb / tp->n0b) * plain->nkb * plain->n0b;
+            if (tiles > UINT32_MAX) {
+                break;
+            }
+            plain->total_tiles = (uint32_t) tiles;
+            plain->div_nkb = init_fastdiv_values(plain->nkb);
+            plain->div_n0b = init_fastdiv_values(plain->n0b);
+            fallback.vtcm_size = (uint32_t) size;
+            kparams = &fallback;
+            tp = plain;
+            break;
+        }
+    }
 
     uint32_t tile_start = 0;
     uint32_t ntiles     = tp->total_tiles;
@@ -745,12 +775,12 @@ static int cpy_transpose(struct htp_ops_context * octx, const struct htp_copy_ke
     ct.vtcm_src0      = vtcm_base;
     ct.vtcm_dst       = vtcm_base + (size_t) n_hvx * 2 * tp->in_buf_size;
     ct.packed_offsets = NULL;
+    HVX_Vector local_offsets[HTP_COPY_TRANSPOSE_MAX_PERIOD];
     if (tp->packed > 1) {
-        const size_t tab_bytes = (size_t) tp->packed * sizeof(HVX_Vector);
-        if (!octx->ctx->ddr_spad_base || octx->ctx->ddr_spad_size < tab_bytes) {
-            return HTP_STATUS_INTERNAL_ERR;
+        if (tp->packed > HTP_COPY_TRANSPOSE_MAX_PERIOD) {
+            return HTP_STATUS_INVAL_PARAMS;
         }
-        HVX_Vector * tab = (HVX_Vector *) octx->ctx->ddr_spad_base;
+        HVX_Vector * tab = have_tab ? (HVX_Vector *) octx->ctx->ddr_spad_base : local_offsets;
         cpy_transpose_offsets_packed(tab, tp);
         ct.packed_offsets = tab;
     }

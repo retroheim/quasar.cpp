@@ -2,7 +2,7 @@
 
 Measured settings for running Ternary Bonsai 2 as a local code-generation worker (Claude
 writes the spec, the local model writes the code). Hardware: RX 9070 XT (RDNA4, Vulkan/RADV),
-Ryzen 9 5950X. Build: `quasar/residency` @09569f155 plus `--spec-draft-max-slots`
+a 16-core AVX2 desktop CPU. Build: `quasar/residency` @09569f155 plus `--spec-draft-max-slots`
 (this branch).
 
 Launch:

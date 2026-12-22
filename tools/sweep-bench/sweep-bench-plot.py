@@ -46,6 +46,9 @@ for md_file in args.file:
     df_part['label'] = md_file
     df = pd.concat([df, df_part]) if df is not None else df_part
 
+if df is None:
+    raise SystemExit("No benchmark data found")
+
 # Group by label and n_kv, calculate mean and std for both speed metrics
 df_grouped = df.groupby(['label', 'n_kv']).agg({
     'speed_pp': ['mean', 'std'],

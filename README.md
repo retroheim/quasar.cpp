@@ -21,7 +21,7 @@
 
 **Linux first** · **Vulkan, CUDA and CPU** · **one 16 GB GPU to a multi-GPU server**
 <br/>
-<sub>Developed on <code>helios</code> (RX 9070 XT, 16 GB, Ryzen 9 5950X) and <code>aurora</code> (2× RTX 3090 + RTX A4000, 128 GB RAM, Optane + NVMe). See <a href="#-reference-rigs">reference rigs</a> for what to expect on yours.</sub>
+<sub>Developed on an AMD desktop (RX 9070 XT, 16 GB, a 16-core AVX2 desktop CPU) and a multi-GPU server (2× RTX 3090 + RTX A4000, 128 GB RAM, Optane + NVMe). See <a href="#-reference-rigs">reference rigs</a> for what to expect on yours.</sub>
 
 <br/>
 
@@ -79,7 +79,7 @@ Three ideas, applied everywhere:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/tiers-dark.svg">
-  <img src="docs/quasar/assets/tiers.svg" alt="Example rig (aurora): VRAM 64 GB at about 936 GB/s, pinned DDR4 about 100 GB at 50 GB/s, Optane about 110 GB at 2 GB/s, NVMe 4 TB at 5 GB/s" width="100%">
+  <img src="docs/quasar/assets/tiers.svg" alt="Example rig (the multi-GPU host): VRAM 64 GB at about 936 GB/s, pinned DDR4 about 100 GB at 50 GB/s, Optane about 110 GB at 2 GB/s, NVMe 4 TB at 5 GB/s" width="100%">
 </picture>
 
 For each routed expert, a cost model measured at startup picks the cheapest way to get the work
@@ -207,12 +207,14 @@ tested batch size and with each route forced. The one deliberate exception is th
 | Qwen3-30B-A3B `IQ4_XS` (16.4 GB, MoE) | prefill pp4096, t/s | 565 (upstream `--moe-cache-mib 8192`, mmap) | 1,225 (residency + cache, pinned load) | 2.2× |
 | Qwen3-30B-A3B `IQ4_XS` (16.4 GB, MoE) | decode, tok/s | 40.4 (upstream `--moe-cache-mib 8192`) | 47.6 | 1.18× |
 
-All rows: RX 9070 XT (16 GB, Vulkan/RADV) on Ryzen 9 5950X, desktop sharing the GPU, `llama-bench -fa 1 -r 3..5`; codegen numbers from 4.2k-token
+All rows: RX 9070 XT (16 GB, Vulkan/RADV) on a 16-core AVX2 desktop CPU, desktop sharing the GPU, `llama-bench -fa 1 -r 3..5`; codegen numbers from 4.2k-token
 repo-context prompts with 384-token answers (`scripts/quasar-codegen-bench.py`). KL divergence
 against stock PrismML is ≈ 0 for every quasar change measured here. Details in
 [LOCAL-SERVING.md](docs/quasar/LOCAL-SERVING.md).
 
 </details>
+
+The [Qwen3 0.6B CPU comparison](docs/quasar/QWEN3-CPU-2026-12-22.md) covers upstream llama.cpp and Quasar with identical weights, including output quality and raw timing samples.
 
 > [!NOTE]
 > The CUDA paths (expert residency, fused turbo decode, ik MMQ, CUDA-graph prefill) compile and
@@ -234,11 +236,11 @@ Vulkan single-GPU row has measurements behind it.
 
 | Rig class | Expect | Start with | Read |
 |---|---|---|---|
-| **One 16 GB GPU, 64 GB RAM** (helios class) | Models up to ~16 GB run fully on GPU; 30B-class MoEs run with experts in RAM and a VRAM cache. Measured: Qwen3-30B IQ4_XS 47.6 tok/s decode, 1,225 t/s prefill. | `-ngl 99 -ot exps=CPU --moe-cache-mib <≤ free VRAM>` plus `--expert-ram-mib` | [TUNING.md](docs/quasar/TUNING.md#one-16-gb-gpu-64-gb-ram) |
-| **2 to 4 consumer NVIDIA GPUs, 128 GB RAM, NVMe** (aurora class) | The target of the residency work: experts spread over every GPU's VRAM, then RAM, then NVMe. Compiles; **not yet run**. | `--moe-cache-mib` per device, `--expert-ram-mib`, optional `--expert-blob-dir` | [TUNING.md](docs/quasar/TUNING.md#two-to-four-nvidia-gpus-128-gb-ram), [P0-BENCH.md](docs/quasar/P0-BENCH.md) |
+| **One 16 GB GPU, 64 GB RAM** (the AMD host class) | Models up to ~16 GB run fully on GPU; 30B-class MoEs run with experts in RAM and a VRAM cache. Measured: Qwen3-30B IQ4_XS 47.6 tok/s decode, 1,225 t/s prefill. | `-ngl 99 -ot exps=CPU --moe-cache-mib <≤ free VRAM>` plus `--expert-ram-mib` | [TUNING.md](docs/quasar/TUNING.md#one-16-gb-gpu-64-gb-ram) |
+| **2 to 4 consumer NVIDIA GPUs, 128 GB RAM, NVMe** (the multi-GPU host class) | The target of the residency work: experts spread over every GPU's VRAM, then RAM, then NVMe. Compiles; **not yet run**. | `--moe-cache-mib` per device, `--expert-ram-mib`, optional `--expert-blob-dir` | [TUNING.md](docs/quasar/TUNING.md#two-to-four-nvidia-gpus-128-gb-ram), [P0-BENCH.md](docs/quasar/P0-BENCH.md) |
 | **AMD RDNA GPU (Vulkan), 24 GB class** | Same model as the 16 GB case, more VRAM for experts. Vulkan has no expert tables, so VRAM caching goes through the upstream MoE cache; the RAM and SSD tiers still apply. Tested on RDNA4 only. | as above, `--moe-cache-mib` | [TUNING.md](docs/quasar/TUNING.md#amd-rdna-gpu-vulkan), [VULKAN-RDNA4-MATMUL-TUNING.md](docs/quasar/VULKAN-RDNA4-MATMUL-TUNING.md) |
-| **CPU only** | Works through the CPU expert path with AVX2 kernels; decode is set by memory bandwidth. Measured: Qwen3-30B IQ4_XS about 13.7 tok/s with `-ngl 0` plain mmap on a 5950X. | `-ngl 0 -t <physical cores>` | [TUNING.md](docs/quasar/TUNING.md#cpu-only), [CPU-THREADING.md](docs/quasar/CPU-THREADING.md) |
-| **Apple / Metal** | Metal kernels for the turbo and ternary types were ported by hand and **never compiled**. Treat as untested. | n/a | [SUPPORT-MATRIX.md](docs/quasar/SUPPORT-MATRIX.md) |
+| **CPU only** | Works through the CPU expert path with AVX2 kernels; decode is set by memory bandwidth. Measured: Qwen3-30B IQ4_XS about 13.7 tok/s with `-ngl 0` plain mmap on a 16-core AVX2 desktop CPU. | `-ngl 0 -t <physical cores>` | [TUNING.md](docs/quasar/TUNING.md#cpu-only), [CPU-THREADING.md](docs/quasar/CPU-THREADING.md) |
+| **Apple / Metal** | Apple CI runs top-k and depthwise convolution on a virtual Metal device. Turbo and ternary kernels still need runtime validation. | n/a | [SUPPORT-MATRIX.md](docs/quasar/SUPPORT-MATRIX.md) |
 
 Backend and feature status for every cell is in the [support matrix](#-support-matrix).
 
@@ -262,9 +264,7 @@ cmake --build build -j
 ```
 
 `LLAMA_IO_URING` needs liburing on Linux. Without it, or on other systems, expert reads fall back to
-`pread` on a thread pool. **Linux is the tested platform.** Windows and macOS are untested: the
-generic CPU and Vulkan builds should work, the io_uring and pinned-memory paths are Linux-oriented,
-and the Metal kernels have never been compiled.
+`pread` on a thread pool. The io_uring and pinned-memory paths target Linux. See the [support matrix](docs/quasar/SUPPORT-MATRIX.md) for backend coverage.
 
 **A local coding worker** on one 16 GB GPU, OpenAI-compatible (Ternary Bonsai 2 models from
 [Hugging Face](https://huggingface.co/collections/prism-ml/bonsai-2)):
@@ -279,6 +279,8 @@ curl -s localhost:8091/v1/chat/completions -H 'Content-Type: application/json' -
   "messages": [{"role": "user", "content": "Write a C function that clamps x to [lo, hi]."}]
 }' | jq -r '.choices[0].message.content'
 ```
+
+`TQ3_4S` (3.50 bpw) is `TQ3_1S` with four 32-value sub-blocks sharing one fp16 scale and 6-bit sub-scales. It is a `llama-quantize` target (`llama-quantize model-f16.gguf model-tq3_4s.gguf TQ3_4S`) with CPU and CUDA/HIP kernels (fused decode, and int8 MMQ prefill on CDNA, RDNA2 and RDNA3; `GGML_TQ_MMQ=0` turns it off). Metal, Vulkan and SYCL do not claim its ops, so they run on the CPU.
 
 **A MoE model bigger than your VRAM.** The measured example, a 16.4 GB 30B MoE on one 16 GB GPU
 (see [Numbers](#-numbers)): experts stay in RAM, the GPU keeps a cache of the hot ones.
@@ -385,7 +387,7 @@ Everything measured here ran on one AMD RDNA4 + Vulkan machine and one x86 CPU.
 | CUDA-graph prefill (opt-in) | n/a | Compiles | n/a | n/a | n/a | n/a |
 | Speculative decoding (MTP, n-gram, draft) | Untested ⁵ | Untested ⁵ | Tested | Untested ⁵ | Untested ⁵ | Untested ⁵ |
 
-<sub>¹ Vulkan has no expert tables: the RAM and SSD tiers run on the CPU and VRAM caching goes through upstream's MoE cache. ² The fused turbo MMA decode kernel is excluded from HIP builds. ³ Metal kernels were ported by hand and never compiled. ⁴ Metal reports these types unsupported instead of failing. ⁵ Host-side logic that should be backend independent; only run on Vulkan and CPU.</sub>
+<sub>¹ Vulkan has no expert tables: the RAM and SSD tiers run on the CPU and VRAM caching goes through upstream's MoE cache. ² The fused turbo MMA decode kernel is excluded from HIP builds. ³ The Metal build passes CI. Turbo and ternary kernels still need runtime validation. ⁴ Metal reports these types unsupported instead of failing. ⁵ Host-side logic that should be backend independent; only run on Vulkan and CPU.</sub>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/divider-dark.svg">
@@ -442,7 +444,7 @@ Upstream llama.cpp documentation still applies: [build](docs/build.md),
 - [x] One tree: PrismML + TurboQuant + ik_llama ports + upstream PRs
 - [x] Tiered expert residency P1–P4: catalog, tiers, pointer tables, cost model, wave prefill, prefetch
 - [x] Local serving on RDNA4: ternary prefill, MTP + n-gram drafting, prompt cache
-- [ ] Server bring-up on aurora: kernel tests, single and multi-GPU, DeepSeek-V4.1-Flash P0 baseline
+- [ ] Server bring-up on the multi-GPU host: kernel tests, single and multi-GPU, DeepSeek-V4.1-Flash P0 baseline
 - [ ] Multi-GPU expert placement sized from measured link speed and hit-rate curves
 - [ ] One memory budget across KV, experts and compute buffers
 - [ ] Expert parallelism: one layer's experts spread across GPUs

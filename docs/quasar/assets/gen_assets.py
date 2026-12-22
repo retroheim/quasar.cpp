@@ -87,11 +87,11 @@ def tiers(t):
         ("T0", "VRAM · 2× RTX 3090 + A4000", "64 GB", 936, "hot experts, computed in place"),
         ("T1", "pinned DDR4 · shared by all GPUs", "~100 GB", 50, "warm experts · CPU miss path · zero-copy reads"),
         ("T2", "Intel Optane blob cache", "~110 GB", 2.0, "cool experts · ~10 µs random reads"),
-        ("T3", "WD Black NVMe · GGUF read directly", "4 TB", 5.0, "everything else · io_uring · O_DIRECT"),
+        ("T3", "NVMe · GGUF read directly", "4 TB", 5.0, "everything else · io_uring · O_DIRECT"),
     ]
     lo, hi = math.log10(1), math.log10(1000)
     s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" '
-         f'aria-label="Expert tiers on aurora: VRAM 64 GB at about 936 GB per second, pinned RAM about 100 GB at 50, Optane about 110 GB at 2, NVMe 4 TB at 5">',
+         f'aria-label="Expert tiers on the multi-GPU host: VRAM 64 GB at about 936 GB per second, pinned RAM about 100 GB at 50, Optane about 110 GB at 2, NVMe 4 TB at 5">',
          f'<rect width="{W}" height="{H}" rx="12" fill="{c["bg"]}"/>',
          f'<g font-family="{FONT}">',
          f'<text x="40" y="46" font-size="20" font-weight="700" fill="{c["text"]}">Example rig: where an expert lives on a 3-GPU server</text>',

@@ -942,6 +942,14 @@ std::string wstring_to_utf8(const std::wstring & str) {
 #endif
 
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data) {
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    fs_write_atomic(path, [&](std::ostream & out) { out << data; });
+}
+
+void fs_write_atomic(const std::filesystem::path & path, const std::function<void(std::ostream &)> & write) {
     // a random suffix gives every writer its own temporary file, across processes and containers
     std::random_device rd;
     const uint64_t id = ((uint64_t) rd() << 32) | rd();
@@ -950,13 +958,25 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
     std::filesystem::path path_tmp = path;
     path_tmp += "." + std::to_string(id) + ".tmp";
 
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-    }
-
     std::ofstream file(path_tmp, std::ios::binary);
-    file << data;
-    file.close();
+    if (file) {
+        try {
+#ifndef _WIN32
+            // Do not widen access when replacing a private file.
+            const auto status = std::filesystem::status(path);
+            if (std::filesystem::is_regular_file(status)) {
+                std::filesystem::permissions(path_tmp, std::filesystem::perms::all & ~status.permissions(),
+                                             std::filesystem::perm_options::remove);
+            }
+#endif
+            write(file);
+        } catch (...) {
+            file.close();
+            std::filesystem::remove(path_tmp, ec);
+            throw;
+        }
+        file.close();
+    }
 
     if (!file.fail()) {
         std::filesystem::rename(path_tmp, path, ec);

@@ -2802,13 +2802,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // ---------------------------------------------------------------------------
-// turbo4 fused MMA decode dispatch (mirrors the f16 switch helpers, type-parametric).
-// Only reached from the gate for turbo4 K==V, D in {128,256}, Q->ne[1] <= 4, turing MMA.
-//
-// The reachable (ncols1, ncols2) set for Q->ne[1] in {1..4} with GQA-packing is exactly
-// {(1,8),(2,8),(4,8),(2,4),(4,4),(4,2),(8,1)} — the 7 compiled instances per D. Each ncols2
-// has an explicit dispatcher so ONLY those pairs are instantiated (an unguarded ncols1=8/ncols2
-// fallthrough would also instantiate uncompiled cases like (8,4) -> link error).
+// Turbo MMA decode instantiates only the GQA configurations reachable for one to four queries.
 
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_turbo_dispatch_ncols1_8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2826,45 +2820,61 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_dispatch_ncols1_4(ggml_backend_cu
 
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * KQV  = dst;
-    const ggml_tensor * Q    = dst->src[0];
-    const ggml_tensor * K    = dst->src[1];
-    const ggml_tensor * V    = dst->src[2];
-    const ggml_tensor * mask = dst->src[3];
-
-    float max_bias = 0.0f;
-    memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
-
-    // Mirror the f16 use_gqa_opt computation. Quantized tensors are skipped in the nb%16 loop.
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
-    for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
-            continue;
-        }
-        for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
-            if (t->nb[i] % 16 != 0) {
-                use_gqa_opt = false;
-                break;
-            }
-        }
-    }
-
-    GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
-    const int gqa_ratio = Q->ne[2] / K->ne[2];
-
-    if (use_gqa_opt && gqa_ratio > 4) {                                  // ncols2 = 8
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    if (ncols2 == 8) {
         ggml_cuda_flash_attn_ext_mma_turbo_dispatch_ncols1_8<DKQ, DV, type_K, type_V>(ctx, dst);
         return;
     }
-    if (use_gqa_opt && gqa_ratio > 2) {                                  // ncols2 = 4
+    if (ncols2 == 4) {
         ggml_cuda_flash_attn_ext_mma_turbo_dispatch_ncols1_4<DKQ, DV, type_K, type_V>(ctx, dst);
         return;
     }
-    if (use_gqa_opt && gqa_ratio > 1) {                                  // ncols2 = 2 -> (4,2)
+    if (ncols2 == 2) {
         ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 4, 2, type_K, type_V>(ctx, dst);
         return;
     }
-    ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 8, 1, type_K, type_V>(ctx, dst); // ncols2 = 1 -> (8,1)
+    if constexpr (DKQ <= 256) {
+        ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 8, 1, type_K, type_V>(ctx, dst); // ncols2 = 1 -> (8,1)
+    } else {
+        GGML_ABORT("fatal error"); // supports_op needs GQA > 1 at head dim 512
+    }
+}
+
+// Fused turbo MMA decode for a K/V pair with a turbo5_0 / turbo6_0 side: maps the runtime K/V types onto the
+// compiled instances. The gate in ggml_cuda_flash_attn_ext calls this only for a pair that
+// ggml_cuda_fattn_mma_turbo56_pair_compiled accepts.
+template <int D, ggml_type type_K, ggml_type type_V>
+static void ggml_cuda_flash_attn_ext_mma_turbo56_pair(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if constexpr (ggml_cuda_fattn_mma_turbo56_pair_compiled(type_K, type_V)) {
+        ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<D, D, type_K, type_V>(ctx, dst);
+    } else {
+        GGML_ABORT("fatal error");
+    }
+}
+
+template <int D, ggml_type type_K>
+static void ggml_cuda_flash_attn_ext_mma_turbo56_v(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    switch (dst->src[2]->type) {
+        case GGML_TYPE_TURBO2_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO2_0>(ctx, dst); break;
+        case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO3_0>(ctx, dst); break;
+        case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO4_0>(ctx, dst); break;
+        case GGML_TYPE_TURBO5_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO5_0>(ctx, dst); break;
+        case GGML_TYPE_TURBO6_0: ggml_cuda_flash_attn_ext_mma_turbo56_pair<D, type_K, GGML_TYPE_TURBO6_0>(ctx, dst); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+template <int D>
+static void ggml_cuda_flash_attn_ext_mma_turbo56(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    switch (dst->src[1]->type) {
+        case GGML_TYPE_TURBO2_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO2_0>(ctx, dst); break;
+        case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO3_0>(ctx, dst); break;
+        case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO4_0>(ctx, dst); break;
+        case GGML_TYPE_TURBO5_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO5_0>(ctx, dst); break;
+        case GGML_TYPE_TURBO6_0: ggml_cuda_flash_attn_ext_mma_turbo56_v<D, GGML_TYPE_TURBO6_0>(ctx, dst); break;
+        default: GGML_ABORT("fatal error");
+    }
 }
 
 // Env latch for the fused turbo MMA decode path. DEFAULT ON.
@@ -3358,7 +3368,7 @@ static bool ggml_cuda_fattn_turbo56_pair_supported(ggml_type k, ggml_type v) {
 #endif // GGML_CUDA_FA_ALL_QUANTS
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_pick_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -3462,13 +3472,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // D=640 (turbo KV padded for GLM-4.7 Flash) only has tile kernels: the PrismML/upstream MMA kernel has no
-    // 640 config, and HIP has no 640 tile kernel either (returned NONE above).
-    // The tile path for 640 takes no indexed bias and no kv_rows (the bias and kv_rows paths below have no 640 kernel).
-    if (K->ne[0] == 640) {
-        return ggml_flash_attn_ext_bias_is_indexed(dst) || kv_rows ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
-    }
-
     // turbo VEC/MMA kernels are instantiated for head dims that are multiples of 64
     {
         auto is_turbo = [](ggml_type t) {
@@ -3478,15 +3481,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             (is_turbo(V->type) && V->ne[0] % 64 != 0)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        // turbo5_0/turbo6_0 pack 128 values per block and are instantiated for head dims 128 and 256 only
         auto is_turbo56 = [](ggml_type t) {
             return t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
         };
-        auto turbo56_head_size_ok = [](int64_t ne0) {
+        auto turbo56_head_size_ok = [cc](int64_t ne0) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+            GGML_UNUSED(cc);
             return ne0 == 128 || ne0 == 256;
+#else
+            return ne0 == 128 || ne0 == 256 || (ne0 == 512 && turing_mma_available(cc));
+#endif
         };
+        // Only enable 512-wide turbo5/6 V for matching K and V widths.
         if ((is_turbo56(K->type) && !turbo56_head_size_ok(K->ne[0])) ||
-            (is_turbo56(V->type) && !turbo56_head_size_ok(V->ne[0]))) {
+            (is_turbo56(V->type) && ((V->ne[0] == 512 && K->ne[0] != 512) || !turbo56_head_size_ok(V->ne[0])))) {
             return BEST_FATTN_KERNEL_NONE;
         }
         if (!ggml_cuda_fattn_turbo56_pair_supported(K->type, V->type)) {
@@ -3498,6 +3506,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             (!is_turbo(V->type) && V->ne[0] % ggml_blck_size(V->type) != 0)) {
             return BEST_FATTN_KERNEL_NONE;
         }
+    }
+
+    // D=640 (turbo KV padded for GLM-4.7 Flash) only has tile kernels: the PrismML/upstream MMA kernel has no
+    // 640 config, and HIP has no 640 tile kernel either (returned NONE above).
+    // The tile path for 640 takes no indexed bias and no kv_rows (the bias and kv_rows paths below have no 640 kernel).
+    if (K->ne[0] == 640) {
+        return ggml_flash_attn_ext_bias_is_indexed(dst) || kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
@@ -3615,10 +3630,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
 
-    // the tile kernel for DKQ=576 only has the ncols2 = 4 and 16 variants
-    const best_fattn_kernel tile_kernel = Q->ne[0] == 576 && gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
+    // The tile variants at D=512 and D=576 require groups of 2 and 4 respectively.
+    const bool tile_supported = (Q->ne[0] != 512 || gqa_ratio % 2 == 0) && (Q->ne[0] != 576 || gqa_ratio % 4 == 0);
+    const best_fattn_kernel tile_kernel = tile_supported ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
 
     if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+        if (Q->ne[0] == 512 && gqa_ratio % 4 != 0) {
+            return tile_kernel;
+        }
         if (can_use_vector_kernel && Q->ne[1] * ncols2 <= 2) {
             return BEST_FATTN_KERNEL_VEC;
         }
@@ -3702,6 +3721,25 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
     return tile_kernel;
+}
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    const best_fattn_kernel kernel = ggml_cuda_pick_fattn_kernel(device, dst);
+    if (kernel == BEST_FATTN_KERNEL_NONE) {
+        return kernel;
+    }
+    float logit_softcap;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    const int d = dst->src[kernel == BEST_FATTN_KERNEL_TILE ? 2 : 1]->ne[0];
+    if (logit_softcap != 0.0f && !ggml_cuda_fattn_softcap_has_code(d)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+    // WMMA starts at 16 columns even when a smaller batch is requested.
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && amd_wmma_available(cc) && !ggml_cuda_fattn_amd_wmma_has_code(d, 16)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+    return kernel;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
@@ -3909,71 +3947,41 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // Fused turbo MMA decode gate (DEFAULT ON, see ggml_cuda_turbo_mma_fused; GGML_TURBO_MMA_FUSED=0 disables).
-    // Routes turbo2/3/4 K==V, D in {128,256}, decode (Q->ne[1] <= 4) onto the GQA-packed
-    // MMA path (KV read once per head-group instead of per query head). Q is ALREADY
-    // graph-rotated (src/llama-graph.cpp) and the FA output is inverse-rotated there, so this
-    // path does NO inline FWHT and NO src swap. GGML_TURBO_MMA_FUSED=0 falls straight through
-    // to the original VEC dispatch (kill-switch).
+    // The fused loaders read consecutive K/V rows. Indexed bias and row lists require the generic dispatch.
     {
         const ggml_tensor * Q = dst->src[0];
-        const ggml_tensor * K = dst->src[1];
-        const ggml_tensor * V = dst->src[2];
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        const bool turbo_matched =
-            (K->type == V->type &&
-             (ggml_cuda_is_turbo_type(K->type))) ||
-            // turbo6_0 / turbo5_0 K over a turbo3 V: the pair they are meant for, K and V decoded by
-            // their own tile loaders into the same GQA-packed tile.
-            ((K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0) && V->type == GGML_TYPE_TURBO3_0) ||
-            // turbo4 V under a turbo6_0 / turbo5_0 K, and turbo5_0 V under a turbo6_0 K (head dim 256 only)
-            ((K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0) && V->type == GGML_TYPE_TURBO4_0 && Q->ne[0] == 256) ||
-            (K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO5_0 && Q->ne[0] == 256);
-        // the turbo tile loaders read K/V rows in order (no kv_rows) and the mma kernel has no indexed bias
-        if (ggml_cuda_turbo_mma_fused() && turbo_matched
+        // turbo6/turbo6 single-token decode at 512 stays on the f16 conversion.
+        const bool turbo56_matched = ggml_cuda_fattn_mma_turbo56_pair_compiled(K->type, V->type) &&
+            (Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) &&
+            !(Q->ne[0] == 512 && Q->ne[1] == 1 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO6_0);
+        // The 256-wide turbo2 pair stays on VEC.
+        const bool turbo234_matched = K->type == V->type &&
+            (((K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0) && (Q->ne[0] == 128 || Q->ne[0] == 256)) ||
+             (K->type == GGML_TYPE_TURBO2_0 && Q->ne[0] == 128));
+        if (ggml_cuda_turbo_mma_fused() && (turbo56_matched || turbo234_matched)
                 && Q->ne[1] <= 4 && V->ne[0] == Q->ne[0] && turing_mma_available(cc)
                 && dst->src[5] == nullptr && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
-            if (V->type == GGML_TYPE_TURBO3_0 && (K->type == GGML_TYPE_TURBO5_0 || K->type == GGML_TYPE_TURBO6_0)) {
-                if (Q->ne[0] == 128) {
-                    if (K->type == GGML_TYPE_TURBO6_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO3_0>(ctx, dst); return; }
-                    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
+            if (turbo56_matched) {
+                switch (Q->ne[0]) {
+                    case 128: ggml_cuda_flash_attn_ext_mma_turbo56<128>(ctx, dst); return;
+                    case 256: ggml_cuda_flash_attn_ext_mma_turbo56<256>(ctx, dst); return;
+                    case 512: ggml_cuda_flash_attn_ext_mma_turbo56<512>(ctx, dst); return;
+                    default:  GGML_ABORT("fatal error");
                 }
-                if (Q->ne[0] == 256) {
-                    if (K->type == GGML_TYPE_TURBO6_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO3_0>(ctx, dst); return; }
-                    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
-                }
-            }
-            if (Q->ne[0] == 256 && V->type == GGML_TYPE_TURBO4_0) {
-                if (K->type == GGML_TYPE_TURBO6_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO4_0>(ctx, dst); return; }
-                if (K->type == GGML_TYPE_TURBO5_0) { ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO4_0>(ctx, dst); return; }
-            }
-            if (Q->ne[0] == 256 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO5_0) {
-                ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO5_0>(ctx, dst); return;
             }
             if (Q->ne[0] == 128) {
                 switch (K->type) {
                     case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0>(ctx, dst); return;
                     case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
                     case GGML_TYPE_TURBO2_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0>(ctx, dst); return;
-                    case GGML_TYPE_TURBO6_0:    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO6_0>(ctx, dst); return;
-                    case GGML_TYPE_TURBO5_0:    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<128, 128, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO5_0>(ctx, dst); return;
-                    default: break;
+                    default: GGML_ABORT("fatal error");
                 }
             }
-            if (Q->ne[0] == 256) {
-                switch (K->type) {
-                    case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0>(ctx, dst); return;
-                    case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
-                    case GGML_TYPE_TURBO6_0:    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO6_0,    GGML_TYPE_TURBO6_0>(ctx, dst); return;
-                    case GGML_TYPE_TURBO5_0:    ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO5_0,    GGML_TYPE_TURBO5_0>(ctx, dst); return;
-                    // turbo2 + head_dim 256: intentionally NO fused case (routes to VEC via
-                    // default below). At 2-bit KV the fused path's GQA-pack saving is tiny while the
-                    // dequant/no-pipeline overhead is unchanged, so it is neutral on high-BW GPUs and
-                    // regresses ~1-2.5% on bandwidth-limited ones (tester @everson: Gemma-12B / RTX
-                    // 5060 Ti). VEC == baseline there. turbo2 + hd128 keeps fused (a +6.6..+69% depth
-                    // win on dense models); turbo3/turbo4 stay fused at both head dims.
-                    default: break;
-                }
+            switch (K->type) {
+                case GGML_TYPE_TURBO4_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0>(ctx, dst); return;
+                case GGML_TYPE_TURBO3_0: ggml_cuda_flash_attn_ext_mma_turbo_switch_ncols2<256, 256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0>(ctx, dst); return;
+                default: GGML_ABORT("fatal error"); // turbo2 + head dim 256 is not matched above
             }
         }
     }

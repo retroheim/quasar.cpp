@@ -318,6 +318,7 @@ static __host__ size_t ptq1_0_pt_smem_bytes(const int blocks_per_row, const int 
     return (size_t) ncols_dst * rows_per_cta * (blocks_per_row + 1) * sizeof(float) * (has_gate ? 2 : 1);
 }
 
+#ifndef GGML_USE_HIP
 template <int ncols, int ROWS, bool has_fusion, bool has_gate>
 __launch_bounds__(PTQ1_0_PT_THREADS, (ncols <= 2 ? 4 : (ncols <= 4 ? PTQ1_0_PT_MINB_34 : 2)))
 static __global__ void mul_mat_vec_ptq1_0_pt(
@@ -627,6 +628,7 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
     }
     return true;
 }
+#endif // GGML_USE_HIP
 
 // ---------------------------------------------------------------------------
 // One-column PTQ1_0 mat-vec on the warp-transposed exact-isum (SoA) activation layout, Hopper.

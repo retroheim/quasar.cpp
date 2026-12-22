@@ -340,6 +340,11 @@ static int test_vec_dot_q(bool verbose) {
             continue;
         }
 
+        if (!ggml_iqk_quantize_supported(type)) {
+            printf("Testing %s (skipped: trellis encoder unavailable)\n", ggml_type_name(type));
+            continue;
+        }
+
         // TurboQuant KV-cache types (TURBO2_0/TURBO3_0/TURBO4_0/TURBO6_0/TURBO5_0) intentionally keep
         // their dequantized output in the WHT-rotated domain; the inverse WHT is
         // applied separately by the attention graph (llm_graph_context::build_turbo_wht). They do

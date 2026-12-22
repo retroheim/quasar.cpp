@@ -1,4 +1,4 @@
-# Agent serving on helios: log forensics and backlog (2026-11-25)
+# Agent serving on the AMD host: log forensics and backlog (2026-11-25)
 
 Workload: opencode 2.3.0 against Ternary Bonsai 2 27B (hybrid: 48 GDN + 16 attention layers, MTP head,
 PQ2_0 weights), `-c 262144 -np 2 --kv-unified`, turbo3 K/V, `--cache-ram 16384`, one instance on the
@@ -9,13 +9,13 @@ kernel log, and three code-reading research passes (opencode bundle, upstream ll
 
 | Failure in the logs | Cause | Fix |
 |---|---|---|
-| 15x "Timed out waiting for response headers", 65 cancelled tasks, subagents respawned 3x | headers held until the first token; opencode headers timeout 300 s | `TAG_QUASAR_STREAM_EARLY_HEADERS` (c17a932b1); FortressOS `headerTimeout`/`chunkTimeout` 30 min |
+| 15x "Timed out waiting for response headers", 65 cancelled tasks, subagents respawned 3x | headers held until the first token; opencode headers timeout 300 s | `TAG_QUASAR_STREAM_EARLY_HEADERS` (c17a932b1); the host config `headerTimeout`/`chunkTimeout` 30 min |
 | two sessions failed together, "Context size has been exceeded" | 161K + 151K prompts in one 262144-cell unified pool | `TAG_QUASAR_UNIFIED_ADMIT` |
 | 400 `reasoning_effort "high"` | upstream #32332 400 pre-empted the allow/fallback | `TAG_QUASAR_EFFORT_NEAREST` (high -> xhigh) |
 | main agent re-processed 90-100K tokens after each subagent round | `select()` read the cache only when the slot lost its own tokens | `TAG_QUASAR_CACHE_SHORT_MATCH` (upstream #28992 does the same; drop on sync) |
 | every wake from sleep would re-prefill 160K tokens | `load_model()` built a new prompt cache; slot states died with the contexts | `TAG_QUASAR_SLEEP_KEEPS_CACHE` |
 | one turn kept 3725 of 161609 cached tokens | client changed its prompt early; cause unproven | `TAG_QUASAR_PROMPT_DIVERGENCE` logs position + text |
-| VRAM held for 12 h past the 30 min idle | LiteLLM 1.108 model-info refresh polls `/v1/models` every 5 min; proxyd arms its exit timer only after a connection closes | FortressOS 2ed2ed50 (`--sleep-idle-seconds`), e4db7e8c (`disable_model_info_refresh`) |
+| VRAM held for 12 h past the 30 min idle | LiteLLM 1.108 model-info refresh polls `/v1/models` every 5 min; proxyd arms its exit timer only after a connection closes | the host config 2ed2ed50 (`--sleep-idle-seconds`), e4db7e8c (`disable_model_info_refresh`) |
 | 92% of generated text was reasoning, 14-16K-token thinks | Bonsai 2 template defaults to `xhigh`; opencode sends no effort (all 277 turns: variant `default`) | `--chat-template-kwargs {"reasoning_effort":"medium"}` |
 | A4000 ErrorOutOfDeviceMemory (2542796800 B) at 160K, 24x | LM head PQ2_0 [5120, 248320] dequantized to f16 (exactly 2425 MiB) when a matmul has 5-8 rows on coopmat2 (2 slots x MTP verify = 6); also re-expands every PQ2_0 weight per such step | `GGML_VK_DISABLE_NARROW_MUL_MAT=1` on the A4000 unit; code fix `TAG_QUASAR_VK_PRISM_MATVEC` on branch `feat/vk-nvidia-prism-turbo-cm2` (unvalidated) |
 | A4000 prefill 205 -> 38 t/s by 140K, decode 6.4 t/s at 160K (9070 XT: 234 / 22) | turbo K/V gated off the coopmat2 FA path by a stale check; coopmat1 Br=16 decodes each KV head 192x per layer per 512-token ubatch | `TAG_QUASAR_VK_TURBO_CM2` on the same branch (unvalidated) |
@@ -46,7 +46,7 @@ Checked clean: socket proxies, LiteLLM logs, kernel (no amdgpu/NVRM faults since
    f16 recurrent state (#31810) only after a GDN KLD gate. #30683 is approved upstream but not merged: it keeps
    an existing checkpoint at the same position instead of copying it again (25-45% of prompt time on a shared
    prefix with a new user message), and fixes `--cache-reuse` restoring a checkpoint over shifted tokens (quasar
-   has the same bug; helios does not set `--cache-reuse`). Take it with the sync that brings it.
+   has the same bug; the AMD host does not set `--cache-reuse`). Take it with the sync that brings it.
 5. **Unified pool on Vulkan**: FA row lists (#29510) are refused by ggml-vulkan, so every ubatch builds a dense
    mask over the whole pool and attention walks the other slot's cells; #28495 measured prefill -42..54% with
    a resident second session. A/B first (other slot empty vs 150K), then row-list support in Vulkan FA and a

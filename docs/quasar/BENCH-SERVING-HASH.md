@@ -2,7 +2,7 @@
 
 ## SHA-256
 
-CPU measurements on helios (Ryzen 9 5950X, GCC 16.2.0, `-O3 -DNDEBUG`), against `8b319d7f0`. Each number is the median of nine runs pinned to CPU 10. Run order rotated across the baseline, block update, and block update plus padding changes. Metrics are process CPU seconds for the full batch.
+CPU measurements on the AMD host (a 16-core AVX2 desktop CPU, GCC 16.2.0, `-O3 -DNDEBUG`), against `8b319d7f0`. Each number is the median of nine runs pinned to CPU 10. Run order rotated across the baseline, block update, and block update plus padding changes. Metrics are process CPU seconds for the full batch.
 
 | Workload | Baseline | Block update | With block padding | CPU time saved |
 | --- | ---: | ---: | ---: | ---: |

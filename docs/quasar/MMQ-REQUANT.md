@@ -22,7 +22,7 @@ two block scales, and the tile goes through the q8_0 MMA vec_dot instead of the 
 
 Status: run on an RTX A4000 (sm_86) on 2026-11-09, see `IK-GPU-GATE-A4000.md` (MUL_MAT 386/386, MUL_MAT_ID 150/150 with it on and off).
 
-## Run-book (aurora, sm_86)
+## Run-book (the multi-GPU host, sm_86)
 
 Build `build-cuda` with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DCMAKE_BUILD_TYPE=Release`, targets
 `test-backend-ops llama-bench llama-perplexity`. Pin one card so the numbers are clean:
@@ -75,4 +75,4 @@ GGML_CUDA_MMQ_REQUANT=0 ./build-cuda/bin/llama-perplexity -m $M -ngl 99 -f $W -c
 Pass bar (quasar design rule: KLD-gate every speedup): requant-vs-off KLD within ~2.5x of the `-ub 256`
 noise floor (ik saw 0.95x to 2.43x), and KLD vs BF16 not worse by more than ~1.5%. If a type fails, set its
 `min_J` to 0 (never) in `ggml_cuda_mmq_requant_min_J` rather than dropping the whole gate. Flip the default to
-on only after all seven types pass on aurora.
+on only after all seven types pass on the multi-GPU host.

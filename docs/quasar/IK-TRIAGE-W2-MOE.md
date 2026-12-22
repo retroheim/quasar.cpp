@@ -145,7 +145,7 @@ at 10%, 75.8 / 75.8 / 75.8 at 20%, 86.7 / 86.9 / 86.9 at 30%: insensitive, no tu
   At about 2.7 MB per expert that is 273 MB versus 248 MB uploaded per token, 26 MB less, about 1 ms per token at 25 GB/s of
   PCIe 4.0 x16 (arithmetic, not a measurement; whether the uploads are on the critical path is the GPU question).
 - The realistic operating points in this fork's measurements are `--moe-cache-mib 4096` and `8192` for a 16.4 GB model (25% and
-  50%, `BENCH-MOE-HELIOS.md`): there the gain is +2 and +0.2 points for one sequence. The policy matters most for models much
+  50%, `BENCH-MOE-AMD-HOST.md`): there the gain is +2 and +0.2 points for one sequence. The policy matters most for models much
   larger than the VRAM (cache below 15%) and for servers with parallel slots.
 - Limits: one model (128 experts, top-8, 48 layers), traces of 250-600 tokens (cold start included in every number), one pool for
   all layers (multi-GPU splits the layers, so each pool is smaller), hit rate is not speed. The simulator is deterministic and takes

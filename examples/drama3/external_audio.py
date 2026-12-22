@@ -34,6 +34,8 @@ class DenseAttention:
         self.positions = positions.tolist()
 
     def __call__(self, layer, query, key, value):
+        if self.positions is None:
+            raise ValueError("Bind positions before computing attention")
         cache = self.cache.setdefault(layer, {})
         for row, position in enumerate(self.positions):
             cache[position] = (key[row].reshape(self.kv_heads, self.head_dim).clone(), value[row].reshape(self.kv_heads, self.head_dim).clone())
@@ -51,6 +53,7 @@ class DenseAttention:
 class Backbone:
     def __init__(self, binary, gguf, gpu_layers, context, config):
         self.process = subprocess.Popen([str(binary), str(gguf), str(gpu_layers), str(context)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert self.process.stdin is not None and self.process.stdout is not None
         ready = json.loads(self.process.stdout.readline())
         if ready.get("n_embd") != config.text_config.hidden_size or ready.get("n_vocab") != config.text_config.vocab_size:
             self.close()
@@ -58,6 +61,7 @@ class Backbone:
         self.candidates = sorted({config.eos_token_id, *range(config.semantic_start_token_id, config.semantic_end_token_id + 1)})
 
     def token_embeddings(self, token_ids, device, dtype):
+        assert self.process.stdin is not None and self.process.stdout is not None
         self.process.stdin.write(json.dumps({"token_ids": token_ids.cpu().tolist()}) + "\n")
         self.process.stdin.flush()
         result = json.loads(self.process.stdout.readline())
@@ -66,6 +70,7 @@ class Backbone:
 
     def forward(self, embeddings, device, dtype):
         request = {"embeddings": embeddings.float().cpu().tolist(), "candidate_ids": self.candidates}
+        assert self.process.stdin is not None and self.process.stdout is not None
         self.process.stdin.write(json.dumps(request) + "\n")
         self.process.stdin.flush()
         result = json.loads(self.process.stdout.readline())
@@ -214,7 +219,7 @@ def main():
         prefill_started = stamp()
         progress("prefill_started", rows=int(frames.shape[0]))
         all_hidden = []
-        prefill_parts = {key: 0.0 for key in ("token_embedding_lookup_seconds", "audio_embedding_mix_seconds", "backbone_forward_ipc_seconds", "native_decode_synchronized_seconds", "native_output_gather_seconds", "native_embedding_lookup_seconds")}
+        prefill_parts: dict = {key: 0.0 for key in ("token_embedding_lookup_seconds", "audio_embedding_mix_seconds", "backbone_forward_ipc_seconds", "native_decode_synchronized_seconds", "native_output_gather_seconds", "native_embedding_lookup_seconds")}
         native_timing_available = True
         for start in range(0, frames.shape[0], 64):
             chunk = frames[start:start + 64]
@@ -282,10 +287,14 @@ def main():
             token_embeddings = backbone.token_embeddings(frame[:, 0], device, dtype)
             hidden, logits = backbone.forward(decoder.embed_backbone(frame, token_embeddings), device, dtype)
         else:
+            timings["generation_loop_seconds"] = stamp() - generation_started
+            timings["process_to_failure_seconds"] = stamp() - PROCESS_STARTED
             args.out.parent.mkdir(parents=True, exist_ok=True)
             atomic_json(args.out.with_suffix(".failed.frames.json"), [frame.tolist() for frame in generated])
             atomic_json(args.out.with_suffix(".failure.json"), {"eos": False, "reason": "frame_limit_without_eos", "frames": len(generated),
-                        "max_frames": args.max_frames, "prompt": args.text, "seed": args.seed, "gguf_sha256": model_hash,
+                        "max_frames": args.max_frames, "prompt": args.text, "prompt_rows": len(frames),
+                        "seed": args.seed, "gguf_sha256": model_hash, "timings": timings,
+                        "timing_scope": "monotonic process entry through failure; no complete WAV or audio RTF",
                         "quality_status": "UNQUALIFIED failed diagnostic; no complete WAV published"})
             raise RuntimeError("Frame limit reached without EOS; refusing to report complete speech")
         if not generated:

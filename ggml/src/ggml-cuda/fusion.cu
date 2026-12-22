@@ -2295,13 +2295,13 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
 
         const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
-        if (mul_src->type != GGML_TYPE_F32 || mul->type != type) {
+        if (mul_src->type != GGML_TYPE_F32 || mul->type != type || mul_src->nb[0] != sizeof(float)) {
             return false;
         }
 
         if (add) {
             const ggml_tensor * add_src = add->src[0] == mul ? add->src[1] : add->src[0];
-            if ((add_src->type != GGML_TYPE_F32 && add_src->type != type) || add->type != type) {
+            if ((add_src->type != GGML_TYPE_F32 && add_src->type != type) || add->type != type || add_src->nb[0] != ggml_element_size(add_src)) {
                 return false;
             }
         }

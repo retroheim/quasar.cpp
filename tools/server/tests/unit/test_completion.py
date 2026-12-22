@@ -636,46 +636,37 @@ def test_completion_unified_waits_for_room():
 # headers and an SSE ping after one ping interval, not only once its first token is out. clients give up
 # on headers long before a queued or long prefill produces a token (opencode after 5 minutes).
 def test_completion_stream_headers_while_queued():
-    import threading
     global server
     server.n_slots = 1
     server.temperature = 0.0
+    server.n_predict = -1
+    server.enable_ctx_shift = True
     server.start()
 
-    done = {}
-
-    def run_busy():
-        res = server.make_request("POST", "/completion", data={
-            "prompt": "I believe the meaning of life is",
-            "n_predict": 400,
-            "ignore_eos": True,
-        })
-        done["busy"] = time.time()
-        assert res.status_code == 200
-
-    t = threading.Thread(target=run_busy)
-    t.start()
-    time.sleep(0.5)
-
+    # Keep the only slot busy until the queued request receives its first ping.
     url = f"http://{server.server_host}:{server.server_port}/completion"
-    t0 = time.time()
     with requests.post(url, json={
-        "prompt": "Write a list of fruits:",
-        "n_predict": 8,
+        "prompt": "I believe the meaning of life is",
+        "ignore_eos": True,
         "stream": True,
-        "sse_ping_interval": 1,
-    }, stream=True, timeout=120) as res:
-        t_headers = time.time()
-        assert res.status_code == 200
-        assert res.headers["Content-Type"].startswith("text/event-stream")
-        busy_running = "busy" not in done
-        lines = [line for line in res.iter_lines(decode_unicode=True) if line]
-    t.join()
+    }, stream=True, timeout=120) as busy:
+        assert busy.status_code == 200
+        busy_events = busy.iter_lines()
+        first = next(line for line in busy_events if line.startswith(b"data: "))
+        assert not json.loads(first[6:])["stop"]
+        with requests.post(url, json={
+            "prompt": "Write a list of fruits:",
+            "n_predict": 8,
+            "stream": True,
+            "sse_ping_interval": 1,
+        }, stream=True, timeout=10) as res:
+            assert res.status_code == 200
+            assert res.headers["Content-Type"].startswith("text/event-stream")
+            events = (line for line in res.iter_lines(decode_unicode=True) if line)
+            assert next(events).startswith(":")
+            busy.close()
+            lines = list(events)
 
-    # the headers came while the busy request still held the only slot
-    assert busy_running, "the busy request finished before the queued stream got its headers"
-    assert t_headers - t0 < 10
-    assert lines[0].startswith(":"), lines[:3]
     data = [json.loads(line[len("data: "):]) for line in lines if line.startswith("data: ")]
     assert any(d.get("content") for d in data), lines[-3:]
     assert data[-1].get("stop") is True, lines[-3:]

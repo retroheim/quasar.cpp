@@ -70,8 +70,8 @@ memory bandwidth on this model. Set `gpu_mem_efficiency` per machine once measur
 
 ## This server: DeepSeek-V4.1-Flash and Kimi K3
 
-Hardware: `hardware/quasar-server.json` (2x RTX 3090, RTX A4000, Ryzen 9 5950X, 100 GiB RAM tier, 110 GiB
-Optane, WD Black NVMe), ctx 32768, one sequence, nominal link and SSD rates.
+Hardware: `hardware/quasar-server.json` (2x RTX 3090, RTX A4000, a 16-core AVX2 desktop CPU, 100 GiB RAM tier, 110 GiB
+Optane, NVMe), ctx 32768, one sequence, nominal link and SSD rates.
 
 | Model | Profile | Routed | Dense | Est. KLD | Experts GiB VRAM/RAM/Optane/NVMe | Reads served VRAM/RAM/Optane/NVMe | Est. tok/s |
 |---|---|---|---|---|---|---|---|

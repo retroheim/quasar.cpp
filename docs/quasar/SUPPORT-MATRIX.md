@@ -9,9 +9,7 @@ What works on which backend, and how sure we are. Status values mean exactly thi
 | **Untested** | Code exists; never built or run here |
 | **No** | Not implemented, or the backend reports the op unsupported and the scheduler falls back |
 
-Everything "Tested" ran on one AMD RDNA4 machine (RX 9070 XT, Vulkan/RADV, Ryzen 9 5950X) and on x86
-CPUs. **No NVIDIA GPU has run any of this code.** The CUDA column is therefore "Compiles" for
-everything we touched (built for `sm_86`; the ik MMQ kernels also for `sm_61`/`70`/`75`/`89`).
+The original matrix covers the RX 9070 XT (Vulkan/RADV) and x86 CPUs. See [A4000 results](IK-GPU-GATE-A4000.md) for subsequent NVIDIA measurements and [Qwen3 0.6B results](QWEN3-CPU-2026-12-22.md) for a CPU comparison with upstream.
 
 ## Matrix
 
@@ -45,8 +43,7 @@ everything we touched (built for `sm_86`; the ik MMQ kernels also for `sm_61`/`7
    host memory, so there the MoE cache copies through a pinned staging buffer.
 3. HIP builds exclude the fused turbo MMA kernels (`fattn-mma-turbo-instance`) and use the vec
    kernels. The HIP build itself has not been run here.
-4. The Metal turbo kernels were ported by hand into upstream's split shader layout and have never
-   been compiled (no Mac available).
+4. [Apple CI](https://github.com/retroheim/quasar.cpp/actions/runs/50936363071/job/157241151876) built the Metal library and passed 24 top-k and 9 depthwise convolution cases on a virtual Metal device. Turbo and ternary execution remains unverified.
 5. On CUDA, a TQ4\_1S tensor is converted to Q8\_0 at load time by default, because the Q8\_0
    kernels were judged about 2× faster for prefill (not measured on NVIDIA). The load log says so. `GGML_TQ_NATIVE=1` keeps the native TQ4\_1S kernels, `LLAMA_LOAD_REPACK=0` turns all load-time
    repacks off.
@@ -96,14 +93,20 @@ build/bin/test-repack-lossless
 scripts/quasar-gate.sh --build build --backend <dev>
 ```
 
-For a real-model check, compare KL divergence against a baseline run of the same model on a backend
-you trust:
+### Output quality
+
+Generate reference logits once with a trusted Quasar build. Keep the model, tokenizer, context and `LLAMA_PPL_SCORE_TAIL` setting identical. The reference contains evaluation tokens. Keep it local.
 
 ```sh
-llama-perplexity -m model.gguf -f text.txt --chunks 10 --kl-divergence-base base.bin
-llama-perplexity -m model.gguf -f text.txt --chunks 10 --kl-divergence-base base.bin --kl-divergence \
-    <the flags you want to validate>
+trusted/bin/llama-perplexity -m model.gguf -f text.txt -c 512 -b 512 -ub 512 -fa on -ngl 0 \
+    -ctk f16 -ctv f16 --chunks 4 --kl-divergence-base base.bin
+scripts/quasar-gate.sh --build build --backend CPU --model model.gguf \
+    --kl-base base.bin --max-kld 0.00001 --no-correctness --no-speed
 ```
+
+New [Quasar references](../../tools/perplexity/README.md#checking-the-model-and-tokenizer) verify model contents and tokenizer metadata. The gate rejects upstream references that lack fingerprints. Regenerate them with Quasar. Use `--kl-allow-model-mismatch` only to compare different weights intentionally. The tokenizer must still match.
+
+Remove the two skip flags to include tests and speed measurements. The example limit checks F16 parity. Set `LLAMA_ARG_CACHE_TYPE_K` and `LLAMA_ARG_CACHE_TYPE_V` for other formats and choose a limit from a validated run of that configuration. The gate shows the requested cache pair when it differs from the effective pair. A side reads `unknown` when it has no single storage type, including layer-adaptive caches and MLA V. Missing or invalid metrics fail the gate.
 
 A mean KLD near zero with the same top token on almost every position means the change is
 behavior-preserving; a quant or KV type change will show a real, expected KLD.

@@ -1,4 +1,4 @@
-# Host-side overhead on helios (RX 9070 XT, Vulkan)
+# Host-side overhead on the AMD host (RX 9070 XT, Vulkan)
 
 Where quasar spends CPU time while serving Ternary Bonsai 2, what the GPU waits on, and which
 architectural changes would pay. Measured 2026-11-03 on `feat/bench-host` (main @ee4f07324).
@@ -89,7 +89,7 @@ No single host function dominates; the host work is spread thin and mostly overl
 **MTP chain mode** was broken for every backend after upstream's `llama_batch_ext` refactor: its
 graph asserted on `ubatch.embd`, but hidden rows now arrive in `ubatch.embd_state` (the input
 setter already reads `embd_state`). Fixed on this branch. With that fixed, the chain graph hits a
-Vulkan `CPY` type it does not support (`ggml-vulkan.cpp:6413`), so on helios it stays unusable;
+Vulkan `CPY` type it does not support (`ggml-vulkan.cpp:6413`), so on the AMD host it stays unusable;
 it may work on CUDA. It is also limited to one sequence, so a multi-slot server never uses it.
 
 ## Ranked architectural fixes
@@ -101,7 +101,7 @@ it may work on CUDA. It is also limited to one sequence, so a multi-slot server 
 | 3 | **Graph cache keyed by shape** (small LRU instead of one previous graph) | 10-20% of decodes miss reuse under mixed prefill/decode load (`no-prev`, `params`); each miss costs 1.3-2.4 ms build + alloc | 2-3% in mixed agent workloads, more with frequent new prompts |
 | 4 | **Build the KQ mask and position inputs on the GPU** (or incrementally) | `set_inputs` 0.17-0.65 ms per decode at 32k unified KV and 4 slots, growing with n_kv × n_tokens | 3-6% at c4 today; ~4× more at 128k context |
 | 5 | **Cache Vulkan fusion / graph-optimize decisions with a reused graph** | ~7.5% of server CPU in `can_fuse` / `graph_optimize` per decode | CPU only (overlapped); matters under CPU contention |
-| 6 | **Spin-then-block fence wait** when CPU-side compute is active | `ggml_vk_wait_for_fence` spins a full core | frees ~1 core; important on aurora, where the AVX2 expert miss path wants all 16 |
+| 6 | **Spin-then-block fence wait** when CPU-side compute is active | `ggml_vk_wait_for_fence` spins a full core | frees ~1 core; important on the multi-GPU host, where the AVX2 expert miss path wants all 16 |
 | 7 | **Overlap next-request preparation** (tokenize + prompt-cache match while a slot decodes) | part of the 10-17% GPU idle at concurrency 1 is between requests | single-digit % at low concurrency |
 
 ## Implemented here
@@ -134,4 +134,4 @@ it may work on CUDA. It is also limited to one sequence, so a multi-slot server 
   gains; the Vulkan fusion-decision cache is CPU-only and overlaps the ggml-vulkan fusion code
   another branch is changing.
 
-Raw logs, perf data and per-request JSON: `$HOME/models/bonsai-2/work/host/` on helios.
+Raw logs, perf data and per-request JSON: `$HOME/models/bonsai-2/work/host/` on the AMD host.

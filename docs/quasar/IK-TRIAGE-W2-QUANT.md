@@ -1,7 +1,7 @@
 # ik_llama.cpp wave 2, quantization: estimated imatrix (#2862) and NVFP4 (#2858)
 
 Date 2026-11-09. Branch `feat/ik-w2-quant`, cut from `feat/ik-ports-2026-11` @ e60830f1f. Reference: ik_llama.cpp `main` @ 308fb08df
-(`/home/sierfeil/Documents/GitHub/ik-main-ref`, MIT). Parent document: `docs/quasar/IK-TRIAGE.md`.
+(`<ik-main-ref checkout>`, MIT). Parent document: `docs/quasar/IK-TRIAGE.md`.
 Everything here ran on the CPU (no GPU use). Nothing was pushed.
 
 ## Verdicts

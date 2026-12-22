@@ -208,6 +208,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
+    /*.name             =*/ "direct depthwise conv",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -377,6 +383,10 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // only the PLE conv uses it, skip the probe for the other models
+    cparams.fused_conv_2d_dw = true;
+    cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -424,7 +434,9 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            // a unified cache attends to the cells of each sequence only
+            // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
+            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -1207,6 +1219,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
     }
+
+    if (cparams.auto_fcdw) {
+        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
+        cparams.auto_fcdw = false;
+    }
 }
 
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
@@ -1867,15 +1884,12 @@ static enum ggml_type llama_memory_get_kv_type(const llama_memory_i * mem, bool 
 
     // plain unified/non-SWA KV cache
     if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
-        return want_k ? kv->type_k() : kv->type_v();
+        return kv->uniform_type(want_k);
     }
 
-    // interleaved-SWA cache: base and swa sub-caches are built with the same
-    // requested type_k/type_v and the same hparams-derived GQA ratio, so any
-    // auto-asymmetric rewrite is consistent between them - report the base.
     if (const auto * kv = dynamic_cast<const llama_kv_cache_iswa *>(mem)) {
-        const llama_kv_cache * base = kv->get_base();
-        return base ? (want_k ? base->type_k() : base->type_v()) : GGML_TYPE_COUNT;
+        const ggml_type base = llama_memory_get_kv_type(kv->get_base(), want_k);
+        return base == llama_memory_get_kv_type(kv->get_swa(), want_k) ? base : GGML_TYPE_COUNT;
     }
 
     // DeepSeek sparse-attention (DSA): the MLA cache is the real K/V cache
@@ -1883,14 +1897,14 @@ static enum ggml_type llama_memory_get_kv_type(const llama_memory_i * mem, bool 
     // lightning-indexer cache is a separate, unrelated key-only cache.
     if (const auto * kv = dynamic_cast<const llama_kv_cache_dsa *>(mem)) {
         const llama_kv_cache * mla = kv->get_mla();
-        return mla ? (want_k ? mla->type_k() : mla->type_v()) : GGML_TYPE_COUNT;
+        return llama_memory_get_kv_type(mla, want_k);
     }
 
     // MiniMax-style sparse attention (MSA): report the base attention cache,
     // not the separate indexer key cache.
     if (const auto * kv = dynamic_cast<const llama_kv_cache_msa *>(mem)) {
         const llama_kv_cache * base = kv->get_base();
-        return base ? (want_k ? base->type_k() : base->type_v()) : GGML_TYPE_COUNT;
+        return llama_memory_get_kv_type(base, want_k);
     }
 
     // DSV4: raw token attention (iSWA), plus CSA/HCA compressed block caches
@@ -1905,13 +1919,11 @@ static enum ggml_type llama_memory_get_kv_type(const llama_memory_i * mem, bool 
     // recurrent sub-cache has no K/V concept (type_r/type_s instead).
     if (const auto * hy = dynamic_cast<const llama_memory_hybrid *>(mem)) {
         const llama_kv_cache * attn = hy->get_mem_attn();
-        return attn ? (want_k ? attn->type_k() : attn->type_v()) : GGML_TYPE_COUNT;
+        return llama_memory_get_kv_type(attn, want_k);
     }
 
     if (const auto * hy = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
-        const llama_kv_cache_iswa * attn = hy->get_mem_attn();
-        const llama_kv_cache *      base = attn ? attn->get_base() : nullptr;
-        return base ? (want_k ? base->type_k() : base->type_v()) : GGML_TYPE_COUNT;
+        return llama_memory_get_kv_type(hy->get_mem_attn(), want_k);
     }
 
     // pure recurrent memory (Mamba/RWKV-style): no K/V cache at all.

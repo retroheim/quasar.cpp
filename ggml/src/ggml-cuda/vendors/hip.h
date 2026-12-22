@@ -123,7 +123,6 @@ typedef uint64_t ggml_cuda_thread_mask_t;
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostRegisterReadOnly hipHostRegisterReadOnly
 #define cudaHostUnregister hipHostUnregister
-#define cudaHostAlloc hipHostAlloc
 #define cudaHostAllocMapped hipHostMallocMapped
 #define cudaHostAllocPortable hipHostMallocPortable
 #define cudaHostAllocWriteCombined hipHostMallocWriteCombined

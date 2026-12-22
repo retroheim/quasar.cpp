@@ -53,7 +53,7 @@ void ggml_vec_dot_iq4_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 
 // the k-quants and IQ4_XS go through the multi-column tile only from this many columns; below it the upstream
-// per-column vec_dot kernels are as fast or faster. Single-thread Zen 3 (5950X) GF/s, vec_dot vs tile at n = 1/2/4/8/16
+// per-column vec_dot kernels are as fast or faster. Single-thread Zen 3 (16-core AVX2 desktop CPU) GF/s, vec_dot vs tile at n = 1/2/4/8/16
 // (measured before the tile got 4-column register blocking and the unsigned dot; not re-tuned):
 //   Q4_K   91 vs 38/53/65/70/68  -> never (upstream vec_dot wins)
 //   Q5_K   58 vs 30/43/56/62/63  -> from 8
@@ -72,7 +72,7 @@ void ggml_vec_dot_iq4_kt_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 #define IQK_MIN_COLS_IQ4_XS 2
 #endif
 
-// upstream k-quants / i-quants with Q8_K activations. Single-thread 5950X GF/s, vec_dot vs tile at n = 1/2/3/4/8/16
+// upstream k-quants / i-quants with Q8_K activations. Single-thread 16-core AVX2 desktop CPU GF/s, vec_dot vs tile at n = 1/2/3/4/8/16
 // (tilebench, best of 25, under load from other jobs, so +-15%). Batches of 8+ rows go to the tiled path first
 // (tiled/tiled.cpp), so these tiles serve 2..7 columns. Q2_K has no tile: it only beat vec_dot from 8 columns.
 //   Q3_K    37 vs 17/29/39/45/63/72   -> from 4

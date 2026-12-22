@@ -175,6 +175,9 @@ jobs:
           Expand-Archive -Path "level-zero-win-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
           "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Install unzip for ccache
+        run: choco install unzip -y
+
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
         with:

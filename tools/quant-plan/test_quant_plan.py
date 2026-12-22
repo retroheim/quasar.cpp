@@ -12,6 +12,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("qp", os.path.join(HERE, "llama-quant-plan.py"))
+assert _spec is not None and _spec.loader is not None
 qp = importlib.util.module_from_spec(_spec)
 sys.modules["qp"] = qp
 _spec.loader.exec_module(qp)
@@ -40,7 +41,7 @@ def write_gguf(path, arch, kv, tensors):
 
 
 def moe_model(n_layer=4, n_expert=64, n_used=4, h=2048, ff=1024, ty=8):
-    tensors = [("token_embd.weight", (h, 32000), ty), ("output.weight", (h, 32000), ty)]
+    tensors: list[tuple[str, tuple[int, ...], int]] = [("token_embd.weight", (h, 32000), ty), ("output.weight", (h, 32000), ty)]
     for i in range(n_layer):
         tensors += [
             (f"blk.{i}.attn_q.weight", (h, h), ty), (f"blk.{i}.attn_k.weight", (h, 256), ty),

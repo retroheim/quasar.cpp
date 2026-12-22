@@ -671,7 +671,7 @@ void field_num<T>::eval(field_eval_context & ctx, const json & data) {
     if (!value) {
         return;
     }
-    handle_with_catch(key, [&]() {
+    handle_with_catch(key, [&, value = value]() {
         if (custom_handler) {
             custom_handler(ctx, data);
         } else {
@@ -699,7 +699,7 @@ void field_str::eval(field_eval_context & ctx, const json & data) {
 void field_bool::eval(field_eval_context & ctx, const json & data) {
     const auto [key, value] = find_field(*this, data);
     if (value) {
-        handle_with_catch(key, [&]() {
+        handle_with_catch(key, [&, value = value]() {
             if (custom_handler) {
                 custom_handler(ctx, data);
             } else {

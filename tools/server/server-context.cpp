@@ -3265,15 +3265,15 @@ private:
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
-            // a checkpoint covers a prefix of the restored prompt and a position range: one that does not can never be
-            // restored correctly, so it is dropped (the rest of the appendix stays)
-            if (cur.n_tokens <= 0 || cur.n_tokens > slot.prompt.n_tokens() || cur.pos_min < 0 || cur.pos_min > cur.pos_max) {
-                continue;
-            }
             // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
             if (!has_target) {
                 SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
+            }
+            // a checkpoint covers a prefix of the restored prompt and a position range: one that does not can never be
+            // restored correctly, so it is dropped (the rest of the appendix stays)
+            if (cur.n_tokens <= 0 || cur.n_tokens > slot.prompt.n_tokens() || cur.pos_min < 0 || cur.pos_min > cur.pos_max) {
+                continue;
             }
             if (keep) {
                 checkpoints.push_back(std::make_shared<common_prompt_checkpoint>(std::move(cur)));

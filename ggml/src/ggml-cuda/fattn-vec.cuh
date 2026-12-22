@@ -56,7 +56,7 @@ static __global__ void flash_attn_ext_vec(
     float2      * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
 
     // Skip unused kernel variants for faster compilation:
-    if (use_logit_softcap && !(D == 128 || D == 256 || D == 512)) {
+    if (use_logit_softcap && !ggml_cuda_fattn_softcap_has_code(D)) {
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
@@ -379,7 +379,13 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
+#if defined(CDNA1)
+        // Full unrolling spills VGPRs for softcapped turbo3 K with q8_0 V on gfx908.
+        constexpr int kq_unroll = D == 128 && ncols == 2 && type_K == GGML_TYPE_TURBO3_0 && type_V == GGML_TYPE_Q8_0 && use_logit_softcap ? 4 : nthreads_KQ;
+#pragma clang loop unroll_count(kq_unroll)
+#else
 #pragma unroll
+#endif
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;

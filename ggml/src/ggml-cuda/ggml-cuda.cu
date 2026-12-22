@@ -1445,7 +1445,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
             ggml_backend_cuda_buffer_types[i] = {
                 /* .iface    = */ ggml_backend_cuda_buffer_type_interface,
                 /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
-                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i)},
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i), 1.0, 1, std::string()},
             };
         }
         ggml_backend_cuda_buffer_type_initialized = true;
@@ -1658,6 +1658,8 @@ ggml_backend_buffer_type_t ggml_backend_cuda_phase_arena_buffer_type(
 // attention op whose K/V range reaches the host tail copies the used host rows into staging with the copy
 // engine and reads the all-VRAM alias (ggml_cuda_tier_stage). GGML_CUDA_KV_TIER_STAGING=0 disables it.
 // The tiered buffers of one device and group (one KV cache) share the staging buffers: their ops must run one at a time, on one stream.
+void * ggml_cuda_tier_stage(int device, const void * ptr, size_t nbytes, cudaStream_t stream);
+
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_tier_entry {
     int         device;
@@ -1959,7 +1961,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_tier_buffer_type(int device, double
     if (it != cache.end()) {
         return it->second;
     }
-    auto * ctx = new ggml_backend_cuda_buffer_type_context{device, name};
+    auto * ctx = new ggml_backend_cuda_buffer_type_context{device, name, 1.0, 1, std::string()};
     ctx->vram_frac = std::max(0.0, std::min(1.0, vram_frac));
     ctx->n_parts   = std::max(1, n_parts);
     ctx->group     = group ? group : "";
@@ -3645,24 +3647,164 @@ bool ggml_cuda_iqk_mmq_enabled() {
     return enabled;
 }
 
-// GGML_TQ_MMQ: unset = native TQ MMQ prefill for TQ3_1S only, 0 = off, any other value = on for
-// every TQ type with a config. Read once: it is a libc call per mul_mat node otherwise.
-static int ggml_cuda_tq_mmq_env() {
-    static const int env = [] {
+// GGML_TQ_MMQ: 0 = off, unset or any other value = native TQ MMQ prefill for every TQ type with a
+// config. Read once: it is a libc call per mul_mat node otherwise.
+static bool ggml_cuda_tq_mmq_env() {
+    static const bool env = [] {
         const char * e = getenv("GGML_TQ_MMQ");
-        return e == nullptr ? -1 : strcmp(e, "0") == 0 ? 0 : 1;
+        return e == nullptr || strcmp(e, "0") != 0;
     }();
     return env;
 }
 
 static bool ggml_cuda_tq_mmq_supported(const ggml_tensor * src0, const int cc) {
-    const int env = ggml_cuda_tq_mmq_env();
-    if (env == 0 || (env == -1 && src0->type != GGML_TYPE_TQ3_1S)) {
+    if (!ggml_cuda_tq_mmq_env()) {
         return false;
     }
 
     const int id = ggml_cuda_get_device();
     return ggml_cuda_mmq_has_config(src0->type, src0->ne[1], cc, ggml_cuda_info().devices[id].smpbo);
+}
+
+// If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+// But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+static bool ggml_cuda_bad_padding_clear(const ggml_tensor * src0) {
+    return ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+}
+
+// True when this process drives multiple GPUs of differing compute archs (e.g. an
+// RDNA4 gfx1201 + gfx1200 tensor-split). rocBLAS/Tensile caches a GEMM solution's code
+// object process-globally without the arch in the key, so the same problem run on both
+// archs reuses one arch's module on the other device -> "no kernel image is available"
+// (program ISA gfx1200 not compatible with device ISA gfx1201). Used to steer float
+// GEMMs onto ggml's own per-arch mmf kernel instead of cuBLAS.
+static bool ggml_cuda_mixed_gpu_archs() {
+#if defined(GGML_USE_HIP)
+    static const bool mixed = [] {
+        // a non-zero value sends float GEMMs back to rocBLAS, to test a ROCm that has
+        // ROCm/rocm-libraries#4781
+        const char * no_workaround = getenv("GGML_CUDA_NO_MIXED_ARCH_WORKAROUND");
+        if (no_workaround != nullptr && std::atoi(no_workaround) != 0) {
+            return false;
+        }
+        const ggml_cuda_device_info & info = ggml_cuda_info();
+        for (int id = 1; id < info.device_count; ++id) {
+            if (info.devices[id].cc != info.devices[0].cc) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    return mixed;
+#else
+    // cuBLAS has no cross-arch code-object cache, so mixed NVIDIA archs keep the cuBLAS path.
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+// mmf can substitute for cuBLAS on the mixed-arch path, but its non-MUL_MAT_ID kernel
+// only handles up to 16 dst columns per launch. Slice src1/dst along the column (ne[1])
+// dimension and run mmf per <=16-column block. Requires a 2D problem (ne[2]==ne[3]==1)
+// and contiguous column stride, which the caller checks via ggml_cuda_can_chunk_mmf.
+static void ggml_cuda_mul_mat_f_chunked(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t ncols = src1->ne[1];
+    for (int64_t c0 = 0; c0 < ncols; c0 += 16) {
+        const int64_t cn = MIN((int64_t) 16, ncols - c0);
+        ggml_tensor s1 = *src1;
+        s1.ne[1] = cn;
+        s1.data  = (char *) src1->data + c0*src1->nb[1];
+        ggml_tensor d = *dst;
+        d.ne[1] = cn;
+        d.data  = (char *) dst->data + c0*dst->nb[1];
+        ggml_cuda_mul_mat_f(ctx, src0, &s1, nullptr, &d);
+    }
+}
+
+// mmf casts src1 to the src0 type, so it cannot keep the F32 precision requested for a F16/BF16 src0
+static bool ggml_cuda_mul_mat_needs_f32_src1(const ggml_tensor * src0, const ggml_tensor * dst) {
+    return ggml_prec_get_acc(dst) == GGML_PREC_F32 && src0->type != GGML_TYPE_F32;
+}
+
+// The mixed-arch chunked-mmf workaround applies only to a 2D float GEMM whose src0 meets
+// mmf's structural preconditions (checked with a representative 16-column batch).
+static bool ggml_cuda_can_chunk_mmf(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (!ggml_cuda_mixed_gpu_archs()) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type)) {
+        return false;
+    }
+    if (src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (ggml_is_transposed(src0) || ggml_is_transposed(src1) || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    if (ggml_cuda_mul_mat_needs_f32_src1(src0, dst)) {
+        return false;
+    }
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    return ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, /*src1_ncols=*/16, /*mul_mat_id=*/false);
+}
+
+// mmvf fallback of the mixed-arch chunked-mmf workaround for a float src0 that mmf cannot
+// take (e.g. an F32 MoE router on RDNA4, which has no F32 MMA, so ggml_cuda_should_use_mmf
+// declines it and the cuBLAS path aborts with the rocBLAS/Tensile cross-arch mismatch).
+// Slice along ne[1] and run mmvf per <=MMVF_MAX_BATCH_SIZE block.
+static void ggml_cuda_mul_mat_vec_f_chunked(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // One launch instead of ncols/MMVF_MAX_BATCH_SIZE: view the full column blocks of src1/dst
+    // as channels of MMVF_MAX_BATCH_SIZE columns each and let mmvf broadcast the single src0
+    // channel over them (channel_x = channel_dst / channel_ratio).
+    const int64_t ncols   = src1->ne[1];
+    const int64_t nfull   = ncols / MMVF_MAX_BATCH_SIZE;
+    const int64_t c_tail  = nfull * MMVF_MAX_BATCH_SIZE;
+    if (nfull > 0) {
+        ggml_tensor s1 = *src1;
+        s1.ne[1] = MMVF_MAX_BATCH_SIZE;
+        s1.ne[2] = nfull;
+        s1.nb[2] = MMVF_MAX_BATCH_SIZE*src1->nb[1];
+        s1.nb[3] = nfull*s1.nb[2];
+        ggml_tensor d = *dst;
+        d.ne[1] = MMVF_MAX_BATCH_SIZE;
+        d.ne[2] = nfull;
+        d.nb[2] = MMVF_MAX_BATCH_SIZE*dst->nb[1];
+        d.nb[3] = nfull*d.nb[2];
+        ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
+    }
+    if (c_tail < ncols) {
+        ggml_tensor s1 = *src1;
+        s1.ne[1] = ncols - c_tail;
+        s1.data  = (char *) src1->data + c_tail*src1->nb[1];
+        ggml_tensor d = *dst;
+        d.ne[1] = ncols - c_tail;
+        d.data  = (char *) dst->data + c_tail*dst->nb[1];
+        ggml_cuda_mul_mat_vec_f(ctx, src0, &s1, nullptr, &d);
+    }
+}
+
+static bool ggml_cuda_can_chunk_mmvf(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (!ggml_cuda_mixed_gpu_archs()) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type)) {
+        return false;
+    }
+    if (src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (ggml_is_transposed(src0) || ggml_is_transposed(src1) || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    // mmvf is the only F32-precision kernel here for a F16/BF16 src0: ne11 = 1 checks the layout only and skips the speed limit for wide weights
+    const int64_t ne11 = ggml_cuda_mul_mat_needs_f32_src1(src0, dst) ? 1 : MMVF_MAX_BATCH_SIZE;
+    return ggml_cuda_should_use_mmvf(src0, src1->type, cc, ggml_cuda_info().devices[ctx.device].warp_size, ne11, /*mul_mat_id=*/false);
 }
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
@@ -3815,11 +3957,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
-    // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
-    // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
-    // Therefore, in such cases use cuBLAS.
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
-        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    // A padded view in a compute buffer cannot have its padding cleared (see ggml_cuda_bad_padding_clear), so use cuBLAS.
+    const bool bad_padding_clear = ggml_cuda_bad_padding_clear(src0);
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
@@ -3971,6 +4110,23 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
+
+    if (ggml_cuda_can_chunk_mmf(ctx, src0, src1, dst)) {
+        // Heterogeneous-arch multi-GPU: the cuBLAS call below aborts with a rocBLAS/Tensile
+        // cross-arch code-object mismatch (see ggml_cuda_mixed_gpu_archs). Run this large-batch
+        // float GEMM through ggml's own per-arch mmf kernel in <=16-column slices instead.
+        ggml_cuda_mul_mat_f_chunked(ctx, src0, src1, dst);
+        return false;
+    }
+
+    if (ggml_cuda_can_chunk_mmvf(ctx, src0, src1, dst)) {
+        // Same mixed-arch guard, for a float src0 that mmf declines (e.g. an F32 MoE router
+        // on RDNA4, which has no F32 MMA). Route it through ggml's per-arch mmvf kernel in
+        // <=MMVF_MAX_BATCH_SIZE slices rather than the cross-arch-unsafe cuBLAS GEMM.
+        ggml_cuda_mul_mat_vec_f_chunked(ctx, src0, src1, dst);
+        return false;
+    }
+
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     return false;
 }
@@ -4164,10 +4320,14 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // Pre-rotates the activation once, then runs MMQ_ID with the TQ4_1S int8-centroid load_tiles,
         // avoiding the 2x-slower dequant-to-f16 cuBLAS fallback so native TQ4_1S experts (GGML_TQ_NATIVE=1 skips the loader's Q8_0 repack)
         // keep their ~1.7x-smaller 5bpw footprint without a prefill penalty. See ggml_cuda_tq_mmq_env.
+        // ggml_cuda_mul_mat_q asserts packed ids rows (ids->nb[0] == 4) and refuses to clear the
+        // padding of a padded src0 view in a compute buffer. Those two layouts keep the sorted
+        // per-expert path below, as they did before MMQ was on by default.
         if (is_tq_weight_id && (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S ||
                                 src0->type == GGML_TYPE_TQ3_4S)
                 && (amd_mfma_available(cc) || amd_wmma_available(cc) || GGML_CUDA_CC_IS_RDNA2(cc))
-                && ggml_is_contiguous(src1) && ggml_cuda_tq_mmq_supported(src0, cc)) {
+                && ggml_is_contiguous(src1) && ids->nb[0] == ggml_element_size(ids)
+                && !ggml_cuda_bad_padding_clear(src0) && ggml_cuda_tq_mmq_supported(src0, cc)) {
             if (src0->type == GGML_TYPE_TQ3_1S || src0->type == GGML_TYPE_TQ3_4S) {
                 ggml_cuda_mul_mat_id_tq3_1s_mmq(ctx, src0, src1, ids, dst);
             } else {
@@ -4843,9 +5003,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
+#ifndef GGML_USE_MUSA
         case GGML_OP_GATED_DELTA_NET_REPLAY:
             ggml_cuda_op_gated_delta_net_replay(ctx, dst);
             break;
+#endif // GGML_USE_MUSA
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;
@@ -5117,9 +5279,6 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
-            // read src[0] only here: source-less nodes (ARANGE, ...) have src[0] == NULL
-            const bool is_tq_w = (node->src[0]->type == GGML_TYPE_TQ4_1S || node->src[0]->type == GGML_TYPE_TQ3_1S ||
-                                  node->src[0]->type == GGML_TYPE_TQ3_4S);
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs
@@ -7146,7 +7305,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_RMS_NORM:
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type &&
-                   ggml_is_contiguous_rows(op->src[0]);
+                   op->src[0]->nb[0] == ggml_element_size(op->src[0]);
         case GGML_OP_RMS_NORM_BACK:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_ADD_ID:
@@ -7348,7 +7507,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_CUSTOM:
-            return ggml_cuda_internal_op_supported(op);
+            return ggml_cuda_internal_op_supported(dev_ctx->device, op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
             return false;
