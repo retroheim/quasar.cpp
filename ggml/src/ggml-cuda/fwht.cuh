@@ -66,7 +66,7 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 bool ggml_cuda_fwht_quantize_mmq_d4(const void * x, ggml_type xt, const float * signs, int n, void * out,
                                     int64_t K, int64_t ncols, cudaStream_t stream, const float * glu_up = nullptr);
 bool ggml_cuda_op_fwht_signed(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
-                              const ggml_tensor * signs, ggml_tensor * dst);
+                              const ggml_tensor * signs, ggml_tensor * dst, const ggml_tensor * post = nullptr);
 
 // Threads per block for the one-block-per-transform FWHT kernels (fwht_cuda_block, fwht_quantize_q8_1) at width n.
 // 256 by default; with few transforms in flight (decode and speculative verify: 64 or fewer) min(n/2, 1024), so each

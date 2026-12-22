@@ -3149,6 +3149,9 @@ struct test_turbo_wht : public test_case {
         return VARS_TO_STR4(head_dim, n_heads, group, mode);
     }
 
+    // The signed FWHT kernels fuse across both reshapes.
+    bool run_whole_graph() override { return true; }
+
     double max_nmse_err() override {
         return 1e-5; // f32 SIMD reduction order varies across GPU backends
     }
@@ -3195,7 +3198,7 @@ struct test_turbo_wht : public test_case {
             } else if (strcmp(t->name, "signs") == 0) {
                 ggml_backend_tensor_set(t, ggml_turbo_wht_signs(0), 0,                 128*sizeof(float));
                 ggml_backend_tensor_set(t, ggml_turbo_wht_signs(1), 128*sizeof(float), 128*sizeof(float));
-            } else if (t->type == GGML_TYPE_F32) {
+            } else if (t->type == GGML_TYPE_F32 && !t->view_src) {
                 init_tensor_uniform(t);
             }
         }

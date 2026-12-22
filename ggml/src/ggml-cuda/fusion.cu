@@ -4716,6 +4716,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_is_contiguous(x) && ggml_is_contiguous(signs) &&
             signs->ne[0] == x->ne[0] && signs->ne[0] % mm->src[0]->ne[0] == 0;
 
+        // TurboQuant rotates each 128-wide head with two sign vectors from the same table.
+        if (pattern_ok && x->type == GGML_TYPE_F32 && x->ne[0] == 128 && mm->ne[0] == 128 &&
+                signs->op == GGML_OP_VIEW && ggml_cuda_op_mul_mat_use_fwht(mm) &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
+                                                   GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_MUL }, { i + 4, i + 5 })) {
+            const ggml_tensor * shaped = cgraph->nodes[i + 3];
+            const ggml_tensor * post   = cgraph->nodes[i + 4];
+            ggml_tensor *       out    = cgraph->nodes[i + 5];
+
+            if (shaped->src[0] == mm && post->src[0] == signs->src[0] && out->src[0] == shaped && out->src[1] == post &&
+                    post->type == GGML_TYPE_F32 && ggml_are_same_shape(post, signs) && ggml_is_contiguous(post) &&
+                    out->type == GGML_TYPE_F32 && ggml_are_same_shape(out, x) && ggml_is_contiguous(out) &&
+                    !ggml_cuda_tensors_overlap(out, signs) && !ggml_cuda_tensors_overlap(out, post) &&
+                    (out->data == x->data || !ggml_cuda_tensors_overlap(out, x)) &&
+                    ggml_cuda_op_fwht_signed(*cuda_ctx, x, signs, out, post)) {
+                return 5;
+            }
+        }
+
         if (pattern_ok && ggml_cuda_op_fwht_signed(*cuda_ctx, x, signs, mm)) {
             return 2;
         }
