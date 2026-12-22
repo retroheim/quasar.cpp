@@ -2644,6 +2644,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
+        {"--kl-require-identity"},
+        "reject KL references without model and tokenizer fingerprints",
+        [](common_params & params) {
+            params.kl_require_identity = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--kl-allow-model-mismatch"},
         "compare a different model or quantization against a KL reference with the same tokenizer",
         [](common_params & params) {

@@ -450,7 +450,7 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
     return {tokens, std::exp(nll / count), logit_history, prob_history};
 }
 
-static constexpr char kl_magic[] = "_qkld01_";
+static constexpr char kl_magic[] = "_qkld02_";
 
 struct kl_identity {
     XXH128_hash_t tokenizer;
@@ -481,7 +481,7 @@ static XXH128_hash_t kl_metadata_hash(const gguf_context * ctx) {
     return XXH3_128bits(data.data(), data.size());
 }
 
-static kl_identity kl_get_identity(const common_params & params) {
+static kl_identity kl_get_identity(const common_params & params, bool sort_keys) {
     auto paths = params.model.get_paths();
     gguf_context_ptr meta(gguf_init_from_file(paths.front().c_str(), { true, nullptr }));
     if (!meta) {
@@ -556,6 +556,9 @@ static kl_identity kl_get_identity(const common_params & params) {
     if (gguf_get_n_kv(settings.get()) > 0) {
         files.push_back(kl_metadata_hash(settings.get()));
     }
+    if (sort_keys) {
+        gguf_sort_kv(tokenizer.get());
+    }
     return { kl_metadata_hash(tokenizer.get()), XXH3_128bits(files.data(), files.size()*sizeof(files[0])) };
 }
 
@@ -629,7 +632,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     std::vector<uint16_t> log_probs;
     if (out) {
         LOG_INF("%s: saving all logits to %s\n", __func__, params.logits_file.c_str());
-        const auto identity = kl_get_identity(params);
+        const auto identity = kl_get_identity(params, /* sort_keys */ true);
         out->write(kl_magic, 8);
         out->write(reinterpret_cast<const char *>(&n_ctx), sizeof(n_ctx));
         out->write(reinterpret_cast<const char *>(&n_vocab), sizeof(n_vocab));
@@ -1813,7 +1816,12 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         return false;
     }
     const bool legacy = std::memcmp(magic, "_logits_", 8) == 0;
-    if (!legacy && std::memcmp(magic, kl_magic, 8) != 0) {
+    const bool v1 = std::memcmp(magic, "_qkld01_", 8) == 0;
+    if (legacy && params.kl_require_identity) {
+        LOG_ERR("%s: legacy KL reference lacks model and tokenizer fingerprints. Regenerate it with Quasar.\n", __func__);
+        return false;
+    }
+    if (!legacy && !v1 && std::memcmp(magic, kl_magic, 8) != 0) {
         LOG_ERR("%s: unknown KL reference format\n", __func__);
         return false;
     }
@@ -1879,7 +1887,7 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         LOG_WRN("%s: legacy KL reference, model and tokenizer identity unverified\n", __func__);
     } else {
         try {
-            const auto current = kl_get_identity(params);
+            const auto current = kl_get_identity(params, /* sort_keys */ !v1);
             if (!XXH128_isEqual(current.tokenizer, saved.tokenizer)) {
                 LOG_ERR("%s: tokenizer mismatch with KL reference\n", __func__);
                 return false;

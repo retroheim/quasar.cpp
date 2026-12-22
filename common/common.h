@@ -613,6 +613,7 @@ struct common_params {
     size_t multiple_choice_tasks = 0; // number of tasks to use when computing the TruthfulQA score. If 0, all tasks will be computed
 
     bool   kl_divergence    = false; // compute KL divergence
+    bool   kl_require_identity = false; // reject KL references without fingerprints
     bool   kl_allow_model_mismatch = false; // compare different weights with the same tokenizer
 
     bool check             = false; // check rather than generate results for llama-results

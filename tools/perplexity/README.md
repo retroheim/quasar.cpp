@@ -23,7 +23,7 @@ Use the same `LLAMA_PPL_SCORE_TAIL` setting when writing and reading the referen
 
 ### Checking the model and tokenizer
 
-Quasar writes versioned `_qkld01_` files with separate XXH3-128 fingerprints for the model and tokenizer. Reading or writing one requires a full scan of the model files. The model check covers all GGUF shards, applied LoRA adapters, control vectors and metadata overrides. File names and paths do not affect the fingerprints. Differences in GGUF metadata, packing or weight precision change the model fingerprint.
+Quasar writes versioned `_qkld02_` files with separate XXH3-128 fingerprints for the model and tokenizer. Reading or writing one requires a full scan of the model files. The model check covers all GGUF shards, applied LoRA adapters, control vectors and metadata overrides. File names and paths do not affect the fingerprints. Differences in GGUF metadata, packing or weight precision change the model fingerprint.
 
 Use `--kl-divergence` for a same-model check. For an intentional comparison between different weights, such as an F16 model and its quantization, add `--kl-allow-model-mismatch`.
 
@@ -32,9 +32,9 @@ llama-perplexity -m original.gguf -f wiki.test.raw -c 512 --chunks 4 --kl-diverg
 llama-perplexity -m quantized.gguf -c 512 --kl-divergence-base ref.kld --kl-divergence --kl-allow-model-mismatch
 ```
 
-A tokenizer mismatch always stops the comparison. The check covers the serialized GGUF tokenizer fields, including ordered tokens, scores, merge rules, special IDs and tokenizer overrides. It excludes chat templates. Reordered metadata can produce a different fingerprint even when the tokenizers behave alike.
+A tokenizer mismatch always stops the comparison. The check covers the serialized GGUF tokenizer fields, including ordered tokens, scores, merge rules, special IDs and tokenizer overrides. It excludes chat templates. Quasar sorts tokenizer fields by name before hashing and preserves array order. Reordering GGUF fields still changes the full model fingerprint. Older `_qkld01_` references retain their original order-sensitive tokenizer check.
 
-Quasar can read older `_logits_` references, including upstream files, with an explicit warning. Those files lack identity information. Regenerate them with Quasar to enable verification. Older readers that only understand `_logits_` cannot read `_qkld01_`. For comparisons with those builds, generate the reference on the older build and read it with Quasar.
+Quasar can read older `_logits_` references, including upstream files, with an explicit warning. Those files lack identity information. Use `--kl-require-identity` to reject these files even with `--kl-allow-model-mismatch`. The Quasar gate and model conversion scripts require fingerprints. Regenerate older upstream references with Quasar to run those checks. Older readers cannot read `_qkld02_`. For comparisons with those builds, generate the reference on the older build and read it with Quasar.
 
 These checks detect accidental mismatches. Use trusted inputs. A mean KL divergence near zero indicates similar token probability distributions.
 The uncertainty on the mean KL divergence is calculated by assuming the KL divergence per token follows a Gaussian distribution.

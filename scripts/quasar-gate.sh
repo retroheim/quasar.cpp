@@ -12,7 +12,7 @@
 #   --no-correctness       skip the test suite
 #   --no-speed             skip the benchmark
 #   --model <gguf>         model for speed and KLD checks (default: $QUASAR_GATE_MODEL, else a generated tiny model)
-#   --kl-base <file>       compare with trusted llama-perplexity logits (512 context, requires --model)
+#   --kl-base <file>       compare with fingerprinted Quasar logits (512 context, requires --model)
 #   --kl-allow-model-mismatch  compare different weights with a matching tokenizer
 #   --max-kld <value>      maximum mean KL divergence, required with --kl-base
 #   --threshold <pct>      allowed speed regression before failing (default: 5); without a real
@@ -207,11 +207,9 @@ quality() {
         log="kld-$b"
         types="requested $k/$v"
         if run "$log" "$bin/llama-perplexity" -m "$model" "${dev_args[@]}" -c 512 -b 512 -ub 512 \
-                -fa on -ctk "$k" -ctv "$v" --kl-divergence --kl-divergence-base "$kl_base" "${kl_args[@]}"; then
+                -fa on -ctk "$k" -ctv "$v" --kl-divergence --kl-require-identity --kl-divergence-base "$kl_base" "${kl_args[@]}"; then
             [ "$dry" = "1" ] && continue
-            if grep -q 'identity unverified' "$log_dir/$log.log"; then
-                row "$b · KL reference" "warn" "legacy file, model and tokenizer unverified"
-            elif grep -q 'comparing different models' "$log_dir/$log.log"; then
+            if grep -q 'comparing different models' "$log_dir/$log.log"; then
                 row "$b · KL reference" "note" "different models, matching tokenizer"
             fi
             effective="$(sed -n 's/^Effective KV: //p' "$log_dir/$log.log")"
@@ -238,7 +236,11 @@ PY
             fi
         else
             mean=""
-            if grep -q 'mismatch with KL reference' "$log_dir/$log.log"; then
+            if grep -q 'legacy KL reference' "$log_dir/$log.log"; then
+                row "$b · KLD $types" "**FAIL**" "unverified reference, regenerate with Quasar"
+                failures=$((failures + 1))
+                continue
+            elif grep -q 'mismatch with KL reference' "$log_dir/$log.log"; then
                 row "$b · KLD $types" "**FAIL**" "reference identity mismatch, see $log.log"
                 failures=$((failures + 1))
                 continue

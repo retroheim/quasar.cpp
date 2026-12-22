@@ -95,7 +95,7 @@ scripts/quasar-gate.sh --build build --backend <dev>
 
 ### Output quality
 
-Generate reference logits once with a trusted build. Keep the model, tokenizer, context and `LLAMA_PPL_SCORE_TAIL` setting identical. The reference contains evaluation tokens. Keep it local.
+Generate reference logits once with a trusted Quasar build. Keep the model, tokenizer, context and `LLAMA_PPL_SCORE_TAIL` setting identical. The reference contains evaluation tokens. Keep it local.
 
 ```sh
 trusted/bin/llama-perplexity -m model.gguf -f text.txt -c 512 -b 512 -ub 512 -fa on -ngl 0 \
@@ -104,7 +104,7 @@ scripts/quasar-gate.sh --build build --backend CPU --model model.gguf \
     --kl-base base.bin --max-kld 0.00001 --no-correctness --no-speed
 ```
 
-New [Quasar references](../../tools/perplexity/README.md#checking-the-model-and-tokenizer) verify model contents and tokenizer metadata. The gate flags older upstream references as unverified. Use `--kl-allow-model-mismatch` only to compare different weights intentionally. The tokenizer must still match.
+New [Quasar references](../../tools/perplexity/README.md#checking-the-model-and-tokenizer) verify model contents and tokenizer metadata. The gate rejects upstream references that lack fingerprints. Regenerate them with Quasar. Use `--kl-allow-model-mismatch` only to compare different weights intentionally. The tokenizer must still match.
 
 Remove the two skip flags to include tests and speed measurements. The example limit checks F16 parity. Set `LLAMA_ARG_CACHE_TYPE_K` and `LLAMA_ARG_CACHE_TYPE_V` for other formats and choose a limit from a validated run of that configuration. The gate shows the requested cache pair when it differs from the effective pair. A side reads `unknown` when it has no single storage type, including layer-adaptive caches and MLA V. Missing or invalid metrics fail the gate.
 

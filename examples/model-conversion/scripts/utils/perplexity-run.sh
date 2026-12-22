@@ -30,4 +30,4 @@ cmake --build "$BUILD_DIR" --target llama-perplexity -j8
 
 "$BUILD_DIR/bin/llama-perplexity" -m "$QUANTIZED_MODEL" \
     --kl-divergence-base "$LOGITS_FILE" \
-    --kl-divergence --kl-allow-model-mismatch
+    --kl-divergence --kl-require-identity --kl-allow-model-mismatch

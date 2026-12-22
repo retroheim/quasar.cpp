@@ -43,7 +43,7 @@ class ReferenceTest(unittest.TestCase):
         # Same architecture, metadata, length and tokenizer, different weights.
         data[-64] ^= 1
         other.write_bytes(data)
-        compare = ("--kl-divergence", "--kl-allow-model-mismatch")
+        compare = ("--kl-divergence", "--kl-require-identity", "--kl-allow-model-mismatch")
         self.assertIn("model mismatch", self.run_tool("--kl-divergence", model_path=other, success=False))
         self.assertIn("Mean    KLD:", self.run_tool(*compare, model_path=other))
 
@@ -59,13 +59,33 @@ class ReferenceTest(unittest.TestCase):
         other.write_bytes(data)
         self.assertIn("tokenizer mismatch", self.run_tool(*compare, model_path=other, success=False))
 
+    def test_metadata_order(self):
+        self.run_tool("-p", prompt)
+        data = Path(model).read_bytes()
+
+        # Exchange two uint32 fields in the stories GGUF, keeping their values with their keys.
+        def field(key):
+            start = data.index(len(key).to_bytes(8, sys.byteorder) + key)
+            value_type = start + 8 + len(key)
+            self.assertEqual(data[value_type:value_type + 4], (4).to_bytes(4, sys.byteorder))
+            return start, value_type + 8
+
+        (a, b), (c, d) = sorted(field(key) for key in (b"tokenizer.ggml.bos_token_id", b"tokenizer.ggml.eos_token_id"))
+        other = self.base.with_name("reordered.gguf")
+        other.write_bytes(data[:a] + data[c:d] + data[b:c] + data[a:b] + data[d:])
+        self.assertIn("model mismatch", self.run_tool("--kl-divergence", model_path=other, success=False))
+        compare = ("--kl-divergence", "--kl-require-identity", "--kl-allow-model-mismatch")
+        self.assertIn("Mean    KLD:", self.run_tool(*compare, model_path=other))
+
     def test_legacy(self):
         self.run_tool("-p", prompt)
         ref = self.base.read_bytes()
-        self.assertEqual(ref[:8], b"_qkld01_")
+        self.assertEqual(ref[:8], b"_qkld02_")
         # The original header has three 32-bit fields and no score offset or fingerprints.
         self.base.write_bytes(b"_logits_" + ref[8:20] + ref[56:])
         self.assertIn("identity unverified", self.run_tool("--kl-divergence"))
+        for args in ((), ("--kl-allow-model-mismatch",)):
+            self.assertIn("legacy KL reference", self.run_tool("--kl-divergence", "--kl-require-identity", *args, success=False))
 
     def test_layout(self):
         self.base.write_bytes(b"old")

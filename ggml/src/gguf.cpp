@@ -3,6 +3,7 @@
 #include "ggml-impl.h"
 #include "gguf.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -1386,6 +1387,12 @@ enum ggml_type gguf_get_tensor_type(const struct gguf_context * ctx, int64_t ten
 size_t gguf_get_tensor_size(const struct gguf_context * ctx, int64_t tensor_id) {
     GGML_ASSERT(tensor_id >= 0 && tensor_id < gguf_get_n_tensors(ctx));
     return ggml_nbytes(&ctx->info[tensor_id].t);
+}
+
+void gguf_sort_kv(struct gguf_context * ctx) {
+    std::sort(ctx->kv.begin(), ctx->kv.end(), [](const gguf_kv & a, const gguf_kv & b) {
+        return a.key < b.key;
+    });
 }
 
 int64_t gguf_remove_key(struct gguf_context * ctx, const char * key) {
