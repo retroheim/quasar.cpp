@@ -3067,6 +3067,16 @@ struct test_set_rows : public test_case {
             }
             if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
                 init_set_rows_row_ids(t, ne[1]);
+            } else if (t->type == GGML_TYPE_F32 && strcmp(t->name, "src") == 0 &&
+                       (type_dst == GGML_TYPE_TURBO4_0 || type_dst == GGML_TYPE_TURBO5_0 || type_dst == GGML_TYPE_TURBO6_0)) {
+                // Use 127 signs in each nonzero block to avoid WHT values near quantization boundaries.
+                std::mt19937 gen(42);
+                std::vector<float> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    const float scale = float((i / 128) % 4);
+                    data[i] = i % 128 == 0 ? 0.0f : ((gen() & 1) ? scale : -scale);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -15646,6 +15656,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows_turbo3(GGML_TYPE_I32, 128, 4096, 1024));
     test_cases.emplace_back(new test_set_rows_turbo3(GGML_TYPE_I32, 256, 2048, 512));
     test_cases.emplace_back(new test_set_rows_turbo3(GGML_TYPE_I32, 512, 1024, 256));
+
+    // Exercise the cache write even on backends without a Turbo -> F32 copy kernel.
+    for (ggml_type type : {GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO6_0}) {
+        for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, type, idx_type, { 1024, 16, 1, 1 }, { 1, 1 }, 1));
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, type, idx_type, { 1024, 16, 1, 1 }, { 1, 1 }, 16));
+        }
+    }
 
     // SET_ROWS with turbo4 destination: quantize then dequant round-trip
     for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
