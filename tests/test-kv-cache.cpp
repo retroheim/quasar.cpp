@@ -107,6 +107,20 @@ int main() {
         }
     }
 
+    // CPU SET_ROWS does not apply the scales calibrated by a GPU in the same process.
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        llama_kv_policy policy;
+        policy.innerq = true;
+        llama_kv_policy_scope scope(policy);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        const auto wht = kv.get_turbo_wht(0);
+        GGML_ASSERT(wht.valid() && wht.innerq == nullptr);
+    }
+
     // seq_rm removes [p0, p1) of one sequence, a negative bound is open
     {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));

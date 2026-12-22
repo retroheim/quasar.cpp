@@ -19170,6 +19170,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Padded MLA shares K and V. CUDA uses 4 or 16 query heads per tile and must decline GQA 2.
+    for (int nr : {2, 4, 16}) {
+        for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_TURBO3_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext(640, 512, 1, {nr, 1}, 512, 1, true, false, 0, 0,
+                                                            GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, true));
+        }
+    }
+
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;

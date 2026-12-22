@@ -94,12 +94,12 @@ static ggml_tensor * ggml_mul_mat_aux(
 #  define TURBO_IQ_IMPORT
 #endif
 extern TURBO_IQ_IMPORT bool  g_innerq_finalized;
-extern TURBO_IQ_IMPORT float g_innerq_scale_inv_host[INNERQ_MAX_CHANNELS];
+TURBO_IQ_IMPORT const float * turbo_innerq_scale_inv(ggml_backend_buffer_type_t buft);
 TURBO_IQ_IMPORT bool turbo_innerq_needs_tensor_update(void);
 TURBO_IQ_IMPORT void turbo_innerq_mark_tensor_updated(void);
 #else
 [[maybe_unused]] static bool  g_innerq_finalized = false;
-[[maybe_unused]] static float g_innerq_scale_inv_host[INNERQ_MAX_CHANNELS] = {};
+static const float * turbo_innerq_scale_inv(ggml_backend_buffer_type_t) { return nullptr; }
 [[maybe_unused]] static bool turbo_innerq_needs_tensor_update(void) { return false; }
 [[maybe_unused]] static void turbo_innerq_mark_tensor_updated(void) {}
 #endif
@@ -760,7 +760,7 @@ llama_kv_cache::llama_kv_cache(
                 ggml_format_name(wht.h128,  "turbo_wht_h128");
                 ggml_format_name(wht.signs, "turbo_wht_signs");
 
-                if (policy.innerq) {
+                if (policy.innerq && offload && ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                     wht.innerq = ggml_new_tensor_1d(turbo_ctx, GGML_TYPE_F32, INNERQ_MAX_CHANNELS);
                     ggml_format_name(wht.innerq, "turbo_innerq_scale_inv");
                 }
@@ -1078,11 +1078,16 @@ void llama_kv_cache::update_turbo_innerq() {
     // An ISWA sibling cache may already have consumed the global update flag.
     if (turbo_innerq_needs_tensor_update() || (g_innerq_finalized && !turbo_innerq_applied)) {
         for (const auto & [_, wht] : turbo_wht_by_ctx) {
-            ggml_backend_tensor_set(wht.innerq, g_innerq_scale_inv_host, 0, INNERQ_MAX_CHANNELS * sizeof(float));
+            if (!wht.innerq) {
+                continue;
+            }
+            if (const float * scales = turbo_innerq_scale_inv(ggml_backend_buffer_get_type(wht.innerq->buffer))) {
+                ggml_backend_tensor_set(wht.innerq, scales, 0, INNERQ_MAX_CHANNELS * sizeof(float));
+                LLAMA_LOG_INFO("%s: updated InnerQ scales on %s\n", __func__, ggml_backend_buffer_name(wht.innerq->buffer));
+            }
         }
         turbo_innerq_applied = true;
         turbo_innerq_mark_tensor_updated();
-        LLAMA_LOG_INFO("%s: InnerQ scale_inv tensor updated (%zu device copies)\n", __func__, turbo_wht_by_ctx.size());
     }
 }
 
