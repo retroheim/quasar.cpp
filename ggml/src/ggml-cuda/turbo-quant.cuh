@@ -45,10 +45,10 @@ static __constant__ float TURBO_MID_3BIT[7] = {
 };
 
 // ---- WHT sign arrays (canonical list: GGML_TURBO_WHT_SIGNS1/2 in ggml-common.h) ----
-// 64-element groups use the first 64 entries.
+// 64-element groups use the first 64 entries. Each lane reads a different sign, which serializes constant memory loads.
 
-static __constant__ float TURBO_WHT_SIGNS1[128] = { GGML_TURBO_WHT_SIGNS1 };
-static __constant__ float TURBO_WHT_SIGNS2[128] = { GGML_TURBO_WHT_SIGNS2 };
+static __device__ const float TURBO_WHT_SIGNS1[128] = { GGML_TURBO_WHT_SIGNS1 };
+static __device__ const float TURBO_WHT_SIGNS2[128] = { GGML_TURBO_WHT_SIGNS2 };
 
 // ---- Fast Walsh-Hadamard Transform (in-place, normalized) ----
 // O(n log n) = 896 ops for n=128
@@ -321,7 +321,8 @@ static __device__ __forceinline__ float turbo4_dequant_element(
 
 // ---- TURBO6: 64 centroids (Lloyd-Max for N(0, 1/128)), mirrored from ggml-turbo-quant.c ----
 
-static __constant__ float TURBO6_CENTROIDS[64] = {
+// Use read-only device memory for lane-dependent centroid and midpoint lookups.
+static __device__ const float TURBO6_CENTROIDS[64] = {
     -0.330935f, -0.286417f, -0.257865f, -0.236198f,
     -0.218435f, -0.203203f, -0.189753f, -0.177626f,
     -0.166522f, -0.156230f, -0.146600f, -0.137517f,
@@ -342,7 +343,7 @@ static __constant__ float TURBO6_CENTROIDS[64] = {
 
 // ---- Midpoints for nearest 6-bit centroid lookup ----
 
-static __constant__ float TURBO6_MID[63] = {
+static __device__ const float TURBO6_MID[63] = {
     -0.308676f, -0.272141f, -0.247031f, -0.227316f,
     -0.210819f, -0.196478f, -0.183690f, -0.172074f,
     -0.161376f, -0.151415f, -0.142059f, -0.133206f,
