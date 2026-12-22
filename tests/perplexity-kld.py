@@ -55,7 +55,7 @@ class ReferenceTest(unittest.TestCase):
         a, b = (word.encode("utf-8") for word in ("\u2581the", "\u2581and"))
         prefix = len(a).to_bytes(8, sys.byteorder)
         i, j = (data.index(prefix + piece) + len(prefix) for piece in (a, b))
-        data[i:i+len(a)], data[j:j+len(b)] = b, a
+        data[i:i + len(a)], data[j:j + len(b)] = b, a
         other.write_bytes(data)
         self.assertIn("tokenizer mismatch", self.run_tool(*compare, model_path=other, success=False))
 
