@@ -392,6 +392,15 @@ add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
 )
 set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
 
+if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    llama_test_cmd(python3
+        NAME test-perplexity-kld
+        LABEL "model python behavior"
+        ARGS ${CMAKE_CURRENT_SOURCE_DIR}/perplexity-kld.py $<TARGET_FILE:llama-perplexity> "${MODEL_DEST}"
+    )
+    set_tests_properties(test-perplexity-kld PROPERTIES FIXTURES_REQUIRED test-download-model)
+endif()
+
 # the context state cases against a real model, the sweep above uses the generated dummy ones
 llama_test(test-llama-context  NAME test-llama-context-model  LABEL "model behavior backend"  ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-llama-context-model PROPERTIES FIXTURES_REQUIRED test-download-model)

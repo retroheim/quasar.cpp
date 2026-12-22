@@ -448,7 +448,7 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
     return {tokens, std::exp(nll / count), logit_history, prob_history};
 }
 
-static results_perplexity perplexity(llama_context * ctx, const common_params & params, const int32_t n_ctx) {
+static results_perplexity perplexity(llama_context * ctx, const common_params & params, const int32_t n_ctx, std::ostream * out = nullptr) {
     if (params.ppl_stride > 0) {
         return perplexity_v2(ctx, params);
     }
@@ -463,18 +463,6 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
     const bool add_bos = llama_vocab_get_add_bos(vocab);
     GGML_ASSERT(!llama_vocab_get_add_eos(vocab));
-
-    std::ofstream logits_stream;
-    if (!params.logits_file.empty()) {
-        logits_stream.open(params.logits_file.c_str(), std::ios::binary);
-        if (!logits_stream.is_open()) {
-            LOG_ERR("%s: failed to open %s for writing\n", __func__, params.logits_file.c_str());
-            return {};
-        }
-        LOG_INF("%s: saving all logits to %s\n", __func__, params.logits_file.c_str());
-        logits_stream.write("_logits_", 8);
-        logits_stream.write(reinterpret_cast<const char *>(&n_ctx), sizeof(n_ctx));
-    }
 
     auto tim1 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenizing the input ..\n", __func__);
@@ -528,10 +516,16 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
 
     std::vector<uint16_t> log_probs;
-    if (!params.logits_file.empty()) {
-        logits_stream.write((const char *)&n_vocab, sizeof(n_vocab));
-        logits_stream.write((const char *)&n_chunk, sizeof(n_chunk));
-        logits_stream.write((const char *)tokens.data(), n_chunk*n_ctx*sizeof(tokens[0]));
+    if (out) {
+        LOG_INF("%s: saving all logits to %s\n", __func__, params.logits_file.c_str());
+        out->write("_logits_", 8);
+        out->write(reinterpret_cast<const char *>(&n_ctx), sizeof(n_ctx));
+        out->write(reinterpret_cast<const char *>(&n_vocab), sizeof(n_vocab));
+        out->write(reinterpret_cast<const char *>(&n_chunk), sizeof(n_chunk));
+        out->write(reinterpret_cast<const char *>(tokens.data()), size_t(n_chunk)*n_ctx*sizeof(tokens[0]));
+        if (!*out) {
+            return {};
+        }
         const int nv = 2*((n_vocab + 1)/2) + 4;
         log_probs.resize(size_t(n_ctx - first) * nv);
     }
@@ -618,10 +612,13 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
             const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
 
             llama_token * tokens_data = tokens.data() + start + seq*n_ctx + first;
-            if (!params.logits_file.empty()) {
-                process_logits(logits_stream, n_vocab, all_logits,
+            if (out) {
+                process_logits(*out, n_vocab, all_logits,
                         tokens_data, n_ctx - 1 - first,
                         workers, log_probs, nll, nll2);
+                if (!*out) {
+                    return {};
+                }
             } else {
                 process_logits(n_vocab, all_logits,
                         tokens_data, n_ctx - 1 - first,
@@ -1710,9 +1707,9 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         LOG_ERR("%s: invalid context size in %s\n", __func__, params.logits_file.c_str());
         return false;
     }
-    if (n_ctx > llama_n_ctx(ctx)) {
-        LOG_ERR("%s: %s has been computed with %u, while the current context is %d. Increase it with -c and retry\n",
-                __func__, params.logits_file.c_str(), n_ctx, params.n_ctx);
+    if (n_ctx > llama_n_ctx_seq(ctx)) {
+        LOG_ERR("%s: %s requires %u tokens per sequence, but the context allows %u. Increase -c and retry\n",
+                __func__, params.logits_file.c_str(), n_ctx, llama_n_ctx_seq(ctx));
         return false;
     }
 
@@ -1731,6 +1728,22 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
     if (n_chunk <= 0 || params.n_chunks == 0) {
         LOG_ERR("%s: no chunks to compare\n", __func__);
         return false;
+    }
+
+    // The header omits the score window. Check the full payload before applying --chunks.
+    const int nv = 2*((n_vocab + 1)/2) + 4;
+    const int first = ppl_first_scored(n_ctx);
+    const auto start_data = in.tellg();
+    if (start_data != std::streampos(-1)) {
+        in.seekg(0, std::ios::end);
+        const std::streamoff bytes = in.tellg() - start_data;
+        in.seekg(start_data);
+        const uint64_t chunk_bytes = uint64_t(n_ctx)*sizeof(llama_token) + uint64_t(n_ctx - 1 - first)*nv*sizeof(uint16_t);
+        if (!in || bytes < 0 || bytes % n_chunk != 0 || uint64_t(bytes / n_chunk) != chunk_bytes) {
+            LOG_ERR("%s: invalid reference size in %s. Check for truncation or a different LLAMA_PPL_SCORE_TAIL setting.\n",
+                    __func__, params.logits_file.c_str());
+            return false;
+        }
     }
 
     std::vector<llama_token> tokens(size_t(n_ctx) * n_chunk);
@@ -1753,13 +1766,11 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
                 __func__, n_seq, n_seq_max, n_seq_max);
         n_seq = n_seq_max;
     }
-    const int nv = 2*((n_vocab + 1)/2) + 4;
+
     const bool add_bos = llama_vocab_get_add_bos(vocab);
     GGML_ASSERT(!llama_vocab_get_add_eos(vocab));
-
     common_batch batch(ctx);
 
-    const int first = ppl_first_scored(n_ctx);
     std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - first) * nv);
     std::vector<float>    kld_values(size_t(n_ctx - 1 - first)*n_chunk);
     std::vector<float> p_diff_values(size_t(n_ctx - 1 - first)*n_chunk);
@@ -2033,6 +2044,11 @@ int llama_perplexity(int argc, char ** argv) {
         return 1;
     }
 
+    if (!params.logits_file.empty() && (n_ctx < 3 || params.n_chunks == 0 || params.ppl_stride > 0)) {
+        LOG_ERR("%s: KL references require context >= 3, nonzero chunks and no stride\n", __func__);
+        return 1;
+    }
+
     if (params.hellaswag || params.winogrande || params.multiple_choice) {
         params.n_parallel = std::max(4, params.n_parallel);
         params.kv_unified = true;
@@ -2090,6 +2106,29 @@ int llama_perplexity(int argc, char ** argv) {
         multiple_choice_score(ctx, params);
     } else if (params.kl_divergence) {
         success = kl_divergence(ctx, params);
+    } else if (!params.logits_file.empty()) {
+        try {
+            auto write = [&](std::ostream & out) {
+                results = perplexity(ctx, params, n_ctx, &out);
+                if (!(results.ppl_value > 0) || !std::isfinite(results.ppl_value)) {
+                    out.setstate(std::ios::failbit);
+                }
+            };
+            const auto status = std::filesystem::status(params.logits_file);
+            if (std::filesystem::is_fifo(status) || std::filesystem::is_character_file(status)) {
+                std::ofstream out(params.logits_file, std::ios::binary);
+                out.exceptions(std::ios::failbit | std::ios::badbit);
+                write(out);
+                out.close();
+            } else if (!std::filesystem::exists(status) || std::filesystem::is_regular_file(status)) {
+                fs_write_atomic(std::filesystem::weakly_canonical(params.logits_file), write);
+            } else {
+                throw std::runtime_error("invalid reference destination");
+            }
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: cannot save reference %s: %s\n", __func__, params.logits_file.c_str(), e.what());
+            success = false;
+        }
     } else {
         results = perplexity(ctx, params, n_ctx);
     }

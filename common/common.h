@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <cstdio>
 #include <new>
 
@@ -1030,6 +1031,7 @@ std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
 std::filesystem::path fs_get_config_directory();
 
+void fs_write_atomic(const std::filesystem::path & path, const std::function<void(std::ostream &)> & write);
 void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
 
 //

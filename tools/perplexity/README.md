@@ -15,7 +15,9 @@ The uncertainty is determined empirically by assuming a Gaussian distribution of
 
 More statistics can be obtained by recording the logits from the FP16 version of a model.
 To do this, supply `perplexity` with `--kl-divergence-base path/to/logit/binary/file.kld`.
-The program will then record all logits and save them to the provided path in binary format.
+For regular files, the program streams the reference to a temporary file in the destination directory and replaces the destination only after a successful run. Allow space for both files when refreshing a reference. The reference includes input tokens, so store it privately.
+
+Use the same `LLAMA_PPL_SCORE_TAIL` setting when writing and reading the reference. For seekable inputs, the reader checks the full file length even when `--chunks` selects only a prefix. This catches truncation and mismatched scoring windows. The format does not identify the tokenizer or model.
 **The logit file will be very large, 11 GiB for LLaMA 2 or 37 GiB for LLaMA 3 when using the Wikitext-2 test set.**
 Once you have the file, supply `perplexity` with the quantized model, the logits file via `--kl-divergence-base`,
 and finally the `--kl-divergence` argument to indicate that the program should calculate the so-called Kullback-Leibler divergence.
