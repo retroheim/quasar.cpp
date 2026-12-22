@@ -87,7 +87,9 @@ with `GGML_CUDA_FA_ALL_QUANTS`, at head dims 128, 256 and, on CUDA, 512.
 
 ## Model-specific quality
 
-On [Qwen3 0.6B Q8_0 with CPU flash attention](quasar/QWEN3-CPU-2026-12-22.md), keep K at `q8_0` or `f16`. With V fixed at `q8_0`, changing K from `q8_0` to `turbo3` reduced top-token agreement with F16 from 97.549% to 11.275% on a short WikiText-2 sample. This model falls below the automatic GQA threshold.
+On [Qwen3 0.6B Q8_0 with CPU flash attention](quasar/QWEN3-CPU-2026-12-22.md), keep K at `q8_0` or `f16`. With V fixed at `q8_0`, changing K from `q8_0` to `turbo3` reduced top-token agreement with F16 from 97.549% to 11.275% on a short WikiText-2 sample. Its 2:1 GQA ratio falls below the general threshold of 6:1.
+
+Quasar warns when Qwen3 0.6B uses `turbo2`, `turbo3` or `turbo4` K and keeps the requested precision. To prioritize quality, choose `-ctk q8_0` explicitly. At 512 tokens, the measured KV tensor storage was 10.94 MiB with `turbo3/turbo3` and 20.34 MiB with `q8_0/turbo3`. The existing high-GQA and layer-adaptive rules are unchanged.
 
 Models with attention sinks can be unusually sensitive to K-cache quantization. GPT-OSS is a known case: even `q8_0` K changes the output distribution substantially, and lower-bit K types degrade it further despite normal codec and kernel accuracy. Use `f16` K for GPT-OSS and other sink-heavy models. Validate a quantized V cache separately against an `f16` K/V baseline before deploying it.
 

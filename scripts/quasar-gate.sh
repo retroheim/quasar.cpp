@@ -197,14 +197,21 @@ correctness() {
 # ---- quality and speed ------------------------------------------------------------------
 
 quality() {
-    local b log mean k="${LLAMA_ARG_CACHE_TYPE_K:-f16}" v="${LLAMA_ARG_CACHE_TYPE_V:-f16}"
+    local b log mean types effective k="${LLAMA_ARG_CACHE_TYPE_K:-f16}" v="${LLAMA_ARG_CACHE_TYPE_V:-f16}"
     for b in "${backend_list[@]}"; do
         local dev_args=(-dev "$b" -ngl 99)
         [ "$b" = "CPU" ] && dev_args=(-dev none -ngl 0)
         log="kld-$b"
+        types="requested $k/$v"
         if run "$log" "$bin/llama-perplexity" -m "$model" "${dev_args[@]}" -c 512 -b 512 -ub 512 \
                 -fa on -ctk "$k" -ctv "$v" --kl-divergence --kl-divergence-base "$kl_base"; then
             [ "$dry" = "1" ] && continue
+            effective="$(sed -n 's/^Effective KV: //p' "$log_dir/$log.log")"
+            if [ "$effective" = "$k/$v" ]; then
+                types="$effective"
+            elif [ -n "$effective" ]; then
+                types="$effective (requested $k/$v)"
+            fi
             if mean="$(python3 - "$log_dir/$log.log" "$max_kld" <<'PY'
 import math, re, sys
 
@@ -217,13 +224,13 @@ print(values[0])
 sys.exit(not (0 <= mean <= limit < math.inf))
 PY
 )"; then
-                row "$b · KLD $k/$v" "ok" "$mean <= $max_kld"
+                row "$b · KLD $types" "ok" "$mean <= $max_kld"
                 continue
             fi
         else
             mean=""
         fi
-        row "$b · KLD $k/$v" "**FAIL**" "mean ${mean:-unavailable}, limit $max_kld, see $log.log"
+        row "$b · KLD $types" "**FAIL**" "mean ${mean:-unavailable}, limit $max_kld, see $log.log"
         failures=$((failures + 1))
     done
 }
@@ -294,11 +301,10 @@ out, base_file, thr, update, host, backend, model, commit = sys.argv[1:]
 thr = float(thr)
 if not 0 <= thr < math.inf:
     sys.exit("invalid speed threshold")
-expected = {f"{test} {kv}/{kv}" for test in ("pp512", "tg128") for kv in ("f16", "q8_0", "turbo3")}
 
-def validate(scores):
+def validate(scores, expected):
     if scores.keys() != expected or not all(0 < v < math.inf for v in scores.values()):
-        sys.exit("incomplete or invalid speed results")
+        sys.exit("incomplete, mismatched or invalid speed results")
 
 cur = {}
 with open(out) as results:
@@ -313,7 +319,10 @@ with open(out) as results:
         if key in cur:
             sys.exit(f"duplicate speed result for {key}")
         cur[key] = round(r["avg_ts"], 2)
-validate(cur)
+# llama-bench reports the effective K type after auto-asymmetric selection.
+turbo = "q8_0/turbo3" if "pp512 q8_0/turbo3" in cur else "turbo3/turbo3"
+expected = {f"{test} {pair}" for test in ("pp512", "tg128") for pair in ("f16/f16", "q8_0/q8_0", turbo)}
+validate(cur, expected)
 if update == "1":
     directory = os.path.dirname(base_file)
     os.makedirs(directory, exist_ok=True)
@@ -331,7 +340,7 @@ base = {}
 if os.path.exists(base_file):
     with open(base_file) as f:
         base = json.load(f)["tok_s"]
-    validate(base)
+    validate(base, expected)
 else:
     print("NOBASE")
 for k, v in sorted(cur.items()):

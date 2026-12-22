@@ -1768,6 +1768,10 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         logits.reserve(size_t(n_ctx - first) * n_vocab);
     }
 
+    const ggml_type type_k = llama_get_kv_cache_type_k(ctx);
+    const ggml_type type_v = llama_get_kv_cache_type_v(ctx);
+    LOG("Effective KV: %s/%s\n", type_k == GGML_TYPE_COUNT ? "unknown" : ggml_type_name(type_k),
+                                 type_v == GGML_TYPE_COUNT ? "unknown" : ggml_type_name(type_v));
     LOG_INF("%s: computing over %d chunks, n_ctx=%u, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
 
     std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);

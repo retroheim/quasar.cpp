@@ -3,6 +3,8 @@
 One JSON file per host, backend and model: `<host>-<backend>-<model>.json`, holding tokens/s for
 pp512 and tg128 with f16, q8_0 and turbo3 KV cache (flash attention on).
 
+The gate accepts either `turbo3/turbo3` or `q8_0/turbo3` for the Turbo3 request. Both workloads and the baseline must use the same pair. If automatic K protection changes a pair, review the new memory and quality tradeoff before refreshing the baseline.
+
 The files are small and committed, so every machine that runs the gate keeps its own history in
 git. A baseline only compares against runs on the same host, backend and model. Keep the thread count fixed with `LLAMA_ARG_THREADS` when comparing runs.
 

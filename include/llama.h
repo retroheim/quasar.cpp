@@ -677,9 +677,8 @@ extern "C" {
     // K+V cache was requested, to avoid catastrophic quality loss - see llama_kv_cache's ctor and
     // its "auto-asymmetric" LLAMA_LOG_WARN).
     //
-    // Returns GGML_TYPE_COUNT if ctx is NULL, if the memory has no K/V cache at all (e.g. pure
-    // recurrent/Mamba-style memory), or if the memory is a composite of multiple sub-caches that
-    // can legitimately hold different effective types (e.g. DSV4's raw/CSA/HCA/indexer caches).
+    // Returns GGML_TYPE_COUNT if ctx is NULL, the requested side has no storage (e.g. MLA V),
+    // or the type varies across layers or sub-caches (e.g. adaptive KV or DSV4).
     LLAMA_API enum ggml_type llama_get_kv_cache_type_k(const struct llama_context * ctx);
     LLAMA_API enum ggml_type llama_get_kv_cache_type_v(const struct llama_context * ctx);
 

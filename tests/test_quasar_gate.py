@@ -33,8 +33,10 @@ class QuasarGate(unittest.TestCase):
         self.executable("llama-bench", r"""
 while [[ $1 != -ctk ]]; do shift; done
 kv=$2
+key=$kv
+if [[ $kv == turbo3 ]]; then key=${TURBO_KEY:-turbo3}; fi
 row() {
-    printf '{"type_k":"%s","type_v":"%s","n_prompt":%d,"n_gen":%d,"avg_ts":%s}\n' "$kv" "$kv" "$1" "$2" "${SPEED:-10}"
+    printf '{"type_k":"%s","type_v":"%s","n_prompt":%d,"n_gen":%d,"avg_ts":%s}\n' "$key" "$kv" "$1" "$2" "${SPEED:-10}"
 }
 row 512 0
 if [[ $kv == turbo3 ]]; then
@@ -43,6 +45,7 @@ if [[ $kv == turbo3 ]]; then
         missing) exit 0 ;;
         duplicate) row 512 0 ;;
         malformed) echo '{' ;;
+        inconsistent) key=q8_0 ;;
     esac
 fi
 row 0 128
@@ -53,12 +56,18 @@ row 0 128
         original = baseline.read_bytes()
         self.gate(SPEED="9.5")
         self.gate(SPEED="9.4", success=False)
-        for bad in ("failed", "missing", "duplicate", "malformed"):
+        for bad in ("failed", "missing", "duplicate", "malformed", "inconsistent"):
             with self.subTest(bad=bad):
                 self.gate("--update-baselines", BAD=bad, SPEED="11", success=False)
                 self.assertEqual(baseline.read_bytes(), original)
         for speed in ("NaN", "Infinity", "0"):
             self.gate(SPEED=speed, success=False)
+        self.gate(TURBO_KEY="q8_0", success=False)
+        self.gate("--update-baselines", TURBO_KEY="f16", success=False)
+        self.assertEqual(baseline.read_bytes(), original)
+        self.gate("--update-baselines", TURBO_KEY="q8_0")
+        self.assertIn("tg128 q8_0/turbo3", self.gate(TURBO_KEY="q8_0"))
+        self.gate(success=False)
         baseline.write_text('{"tok_s":{}}')
         self.gate(success=False)
 
@@ -71,6 +80,9 @@ echo "$OUTPUT"
         self.gate(success=False)
         self.command.extend(["--max-kld", "0.01"])
         self.gate(OUTPUT="Mean    KLD:  0.010000")
+        report = self.gate(LLAMA_ARG_CACHE_TYPE_K="turbo3", LLAMA_ARG_CACHE_TYPE_V="turbo3",
+                           OUTPUT="Effective KV: q8_0/turbo3\nMean KLD: 0.0001")
+        self.assertIn("q8_0/turbo3 (requested turbo3/turbo3)", report)
         for value in ("0.011", "NaN", "inf", "invalid", ""):
             self.gate(OUTPUT="Mean    KLD: " + value, success=False)
         self.gate(OUTPUT="Maximum KLD: 0", success=False)

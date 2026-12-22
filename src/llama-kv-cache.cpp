@@ -241,6 +241,12 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    if (!model.no_alloc() && model.arch == LLM_ARCH_QWEN3 && model.type == LLM_TYPE_0_6B &&
+            (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0)) {
+        LLAMA_LOG_WARN("%s: Qwen3 0.6B can lose substantial quality with %s K. Keeping the requested cache. "
+                       "Use -ctk q8_0 for higher quality at the cost of more memory.\n", __func__, ggml_type_name(type_k));
+    }
+
     // #24060/MTP fix: iterate ALL layers (incl. nextn) so an all-nextn draft
     // (gemma4-assistant: n_layer()==0) registers its KV layers; has_kv() still
     // gates per-layer. Upstream loops the full hparams.n_layer member here.
@@ -2153,6 +2159,18 @@ ggml_type llama_kv_cache::type_k() const {
 
 ggml_type llama_kv_cache::type_v() const {
     return layers[0].v->type;
+}
+
+ggml_type llama_kv_cache::uniform_type(bool want_k) const {
+    ggml_type type = GGML_TYPE_COUNT;
+    for (const auto & layer : layers) {
+        const ggml_tensor * tensor = want_k ? layer.k : layer.v;
+        if (!tensor || (type != GGML_TYPE_COUNT && type != tensor->type)) {
+            return GGML_TYPE_COUNT;
+        }
+        type = tensor->type;
+    }
+    return type;
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
