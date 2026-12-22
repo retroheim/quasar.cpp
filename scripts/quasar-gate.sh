@@ -13,6 +13,7 @@
 #   --no-speed             skip the benchmark
 #   --model <gguf>         model for speed and KLD checks (default: $QUASAR_GATE_MODEL, else a generated tiny model)
 #   --kl-base <file>       compare with trusted llama-perplexity logits (512 context, requires --model)
+#   --kl-allow-model-mismatch  compare different weights with a matching tokenizer
 #   --max-kld <value>      maximum mean KL divergence, required with --kl-base
 #   --threshold <pct>      allowed speed regression before failing (default: 5); without a real
 #                          model the generated tiny model is too noisy, so speed only warns
@@ -39,6 +40,7 @@ do_correct=1
 do_speed=1
 model="${QUASAR_GATE_MODEL:-}"
 kl_base=''
+kl_args=()
 max_kld=''
 threshold=5
 reps=5
@@ -56,6 +58,7 @@ while [ $# -gt 0 ]; do
         --no-speed)         do_speed=0; shift ;;
         --model)            model="$2"; shift 2 ;;
         --kl-base)          kl_base="$2"; shift 2 ;;
+        --kl-allow-model-mismatch) kl_args=("$1"); shift ;;
         --max-kld)          max_kld="$2"; shift 2 ;;
         --threshold)        threshold="$2"; shift 2 ;;
         --reps)             reps="$2"; shift 2 ;;
@@ -63,12 +66,12 @@ while [ $# -gt 0 ]; do
         --baseline-dir)     baseline_dir="$2"; shift 2 ;;
         --log-dir)          log_dir="$2"; shift 2 ;;
         --dry-run)          dry=1; shift ;;
-        -h|--help)          sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)          sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
 
-if [ -n "$kl_base$max_kld" ] && { [ -z "$kl_base" ] || [ -z "$max_kld" ] || [ -z "$model" ]; }; then
+if [ -n "$kl_base$max_kld${kl_args[*]}" ] && { [ -z "$kl_base" ] || [ -z "$max_kld" ] || [ -z "$model" ]; }; then
     echo "KLD requires --kl-base, --max-kld and --model" >&2
     exit 2
 fi
@@ -204,8 +207,13 @@ quality() {
         log="kld-$b"
         types="requested $k/$v"
         if run "$log" "$bin/llama-perplexity" -m "$model" "${dev_args[@]}" -c 512 -b 512 -ub 512 \
-                -fa on -ctk "$k" -ctv "$v" --kl-divergence --kl-divergence-base "$kl_base"; then
+                -fa on -ctk "$k" -ctv "$v" --kl-divergence --kl-divergence-base "$kl_base" "${kl_args[@]}"; then
             [ "$dry" = "1" ] && continue
+            if grep -q 'identity unverified' "$log_dir/$log.log"; then
+                row "$b · KL reference" "warn" "legacy file, model and tokenizer unverified"
+            elif grep -q 'comparing different models' "$log_dir/$log.log"; then
+                row "$b · KL reference" "note" "different models, matching tokenizer"
+            fi
             effective="$(sed -n 's/^Effective KV: //p' "$log_dir/$log.log")"
             if [ "$effective" = "$k/$v" ]; then
                 types="$effective"
@@ -221,7 +229,8 @@ if len(values) != 1:
     sys.exit("expected one mean KLD")
 mean, limit = float(values[0]), float(sys.argv[2])
 print(values[0])
-sys.exit(not (0 <= mean <= limit < math.inf))
+# Quantized log probabilities can put a self-comparison one printed unit below zero.
+sys.exit(not (0 <= limit < math.inf and -0.000001 <= mean <= limit))
 PY
 )"; then
                 row "$b · KLD $types" "ok" "$mean <= $max_kld"
@@ -229,6 +238,11 @@ PY
             fi
         else
             mean=""
+            if grep -q 'mismatch with KL reference' "$log_dir/$log.log"; then
+                row "$b · KLD $types" "**FAIL**" "reference identity mismatch, see $log.log"
+                failures=$((failures + 1))
+                continue
+            fi
         fi
         row "$b · KLD $types" "**FAIL**" "mean ${mean:-unavailable}, limit $max_kld, see $log.log"
         failures=$((failures + 1))

@@ -14,9 +14,9 @@ class ReferenceTest(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.base = Path(work.name) / "ref.bin"
 
-    def run_tool(self, *args, tail="0", success=True):
+    def run_tool(self, *args, tail="0", success=True, model_path=None):
         result = subprocess.run(
-            [binary, "-m", model, "-ngl", "0", "-t", "2", "-c", "256", "-b", "256",
+            [binary, "-m", model_path or model, "-ngl", "0", "-t", "2", "-c", "256", "-b", "256",
              "--chunks", "2", "--kl-divergence-base", str(self.base), *args],
             env={**os.environ, "LLAMA_PPL_SCORE_TAIL": tail},
             capture_output=True, encoding="utf-8", errors="replace", timeout=120,
@@ -32,6 +32,40 @@ class ReferenceTest(unittest.TestCase):
         self.assertEqual(list(self.base.parent.iterdir()), [self.base])
         self.base = self.base / "not-a-directory"
         self.run_tool("-p", prompt, success=False)
+
+    def test_identity(self):
+        self.run_tool("-p", prompt)
+        other = self.base.with_name("renamed.gguf")
+        data = bytearray(Path(model).read_bytes())
+        other.write_bytes(data)
+        self.run_tool("--kl-divergence", model_path=other)
+
+        # Same architecture, metadata, length and tokenizer, different weights.
+        data[-64] ^= 1
+        other.write_bytes(data)
+        compare = ("--kl-divergence", "--kl-allow-model-mismatch")
+        self.assertIn("model mismatch", self.run_tool("--kl-divergence", model_path=other, success=False))
+        self.assertIn("Mean    KLD:", self.run_tool(*compare, model_path=other))
+
+        self.assertIn("tokenizer mismatch", self.run_tool(
+            *compare, "--override-kv", "tokenizer.ggml.add_bos_token=bool:false", success=False))
+
+        # Swap two equal-length pieces in the stories vocabulary without changing the vocabulary size.
+        data[-64] ^= 1
+        a, b = (word.encode("utf-8") for word in ("\u2581the", "\u2581and"))
+        prefix = len(a).to_bytes(8, sys.byteorder)
+        i, j = (data.index(prefix + piece) + len(prefix) for piece in (a, b))
+        data[i:i+len(a)], data[j:j+len(b)] = b, a
+        other.write_bytes(data)
+        self.assertIn("tokenizer mismatch", self.run_tool(*compare, model_path=other, success=False))
+
+    def test_legacy(self):
+        self.run_tool("-p", prompt)
+        ref = self.base.read_bytes()
+        self.assertEqual(ref[:8], b"_qkld01_")
+        # The original header has three 32-bit fields and no score offset or fingerprints.
+        self.base.write_bytes(b"_logits_" + ref[8:20] + ref[56:])
+        self.assertIn("identity unverified", self.run_tool("--kl-divergence"))
 
     def test_layout(self):
         self.base.write_bytes(b"old")

@@ -74,16 +74,19 @@ row 0 128
     def test_quality(self):
         self.executable("llama-perplexity", """
 [[ " $* " == *" --kl-divergence "* ]]
+if [[ " $* " == *" --kl-allow-model-mismatch "* ]]; then echo "comparing different models"; fi
 echo "$OUTPUT"
 """)
         self.command.extend(["--no-speed", "--no-correctness", "--kl-base", "ref.bin"])
         self.gate(success=False)
         self.command.extend(["--max-kld", "0.01"])
         self.gate(OUTPUT="Mean    KLD:  0.010000")
+        self.assertIn("unverified", self.gate(OUTPUT="identity unverified\nMean KLD: -0.000001"))
+        self.assertIn("different models", self.gate("--kl-allow-model-mismatch", OUTPUT="Mean KLD: 0"))
         report = self.gate(LLAMA_ARG_CACHE_TYPE_K="turbo3", LLAMA_ARG_CACHE_TYPE_V="turbo3",
                            OUTPUT="Effective KV: q8_0/turbo3\nMean KLD: 0.0001")
         self.assertIn("q8_0/turbo3 (requested turbo3/turbo3)", report)
-        for value in ("0.011", "NaN", "inf", "invalid", ""):
+        for value in ("0.011", "-0.001", "NaN", "inf", "invalid", ""):
             self.gate(OUTPUT="Mean    KLD: " + value, success=False)
         self.gate(OUTPUT="Maximum KLD: 0", success=False)
         self.executable("llama-bench", 'touch "$0.ran"')

@@ -3,6 +3,8 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "ggml-cpp.h"
+#include "hash/xxhash/xxhash.h"
 
 #include <algorithm>
 #include <array>
@@ -448,6 +450,115 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
     return {tokens, std::exp(nll / count), logit_history, prob_history};
 }
 
+static constexpr char kl_magic[] = "_qkld01_";
+
+struct kl_identity {
+    XXH128_hash_t tokenizer;
+    XXH128_hash_t model;
+};
+
+// Hash the file contents, independent of the file names and backend packing.
+static XXH128_hash_t kl_file_hash(const std::string & path) {
+    std::ifstream in(path, std::ios::binary);
+    std::unique_ptr<XXH3_state_t, decltype(&XXH3_freeState)> state(XXH3_createState(), XXH3_freeState);
+    if (!state || XXH3_128bits_reset(state.get()) != XXH_OK) {
+        throw std::runtime_error("failed to initialize model fingerprint");
+    }
+    std::vector<char> buf(1024 * 1024);
+    while (in) {
+        in.read(buf.data(), buf.size());
+        XXH3_128bits_update(state.get(), buf.data(), in.gcount());
+    }
+    if (!in.eof() || in.bad()) {
+        throw std::runtime_error("failed to read model file " + path);
+    }
+    return XXH3_128bits_digest(state.get());
+}
+
+static XXH128_hash_t kl_metadata_hash(const gguf_context * ctx) {
+    std::vector<uint8_t> data(gguf_get_meta_size(ctx));
+    gguf_get_meta_data(ctx, data.data());
+    return XXH3_128bits(data.data(), data.size());
+}
+
+static kl_identity kl_get_identity(const common_params & params) {
+    auto paths = params.model.get_paths();
+    gguf_context_ptr meta(gguf_init_from_file(paths.front().c_str(), { true, nullptr }));
+    if (!meta) {
+        throw std::runtime_error("failed to read GGUF metadata for KL comparison");
+    }
+
+    // A single -m can name the first shard of a split model.
+    const int64_t split_key = gguf_find_key(meta.get(), "split.count");
+    const int count = split_key >= 0 && gguf_get_kv_type(meta.get(), split_key) == GGUF_TYPE_UINT16
+            ? gguf_get_val_u16(meta.get(), split_key) : 1;
+    if (count > 1) {
+        std::vector<char> buf(paths.front().size() + 1);
+        if (llama_split_prefix(buf.data(), buf.size(), paths.front().c_str(), 0, count)) {
+            const std::string prefix(buf.data());
+            for (int i = 1; i < count; ++i) {
+                llama_split_path(buf.data(), buf.size(), prefix.c_str(), i, count);
+                const auto name = std::filesystem::path(buf.data()).filename();
+                auto it = std::find_if(paths.begin() + i, paths.end(), [&](const std::string & path) {
+                    return std::filesystem::path(path).filename() == name;
+                });
+                if (it == paths.end()) {
+                    paths.insert(paths.begin() + i, buf.data());
+                } else {
+                    std::iter_swap(paths.begin() + i, it);
+                }
+            }
+        }
+    }
+
+    // Keep the tokenizer tables (including merge ranks) separate from model quantization metadata.
+    for (int64_t i = gguf_get_n_kv(meta.get()); i-- > 0;) {
+        const std::string key = gguf_get_key(meta.get(), i);
+        if (key.find("tokenizer.") != 0 || key.find("tokenizer.chat_template") == 0) {
+            gguf_remove_key(meta.get(), key.c_str());
+        }
+    }
+    gguf_context_ptr tokenizer(gguf_init_empty());
+    gguf_set_kv(tokenizer.get(), meta.get());
+    gguf_context_ptr settings(gguf_init_empty());
+    for (const auto & kv : params.kv_overrides) {
+        if (!kv.key[0]) {
+            break;
+        }
+        auto * ctx = std::strncmp(kv.key, "tokenizer.", 10) == 0 ? tokenizer.get() : settings.get();
+        const auto key = std::string("override.") + kv.key;
+        switch (kv.tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:   gguf_set_val_i64(ctx, key.c_str(), kv.val_i64); break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT: gguf_set_val_f64(ctx, key.c_str(), kv.val_f64); break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:  gguf_set_val_bool(ctx, key.c_str(), kv.val_bool); break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:   gguf_set_val_str(ctx, key.c_str(), kv.val_str); break;
+        }
+    }
+
+    std::vector<XXH128_hash_t> files;
+    for (const auto & path : paths) {
+        files.push_back(kl_file_hash(path));
+    }
+    if (!params.lora_init_without_apply) {
+        for (const auto & adapter : params.lora_adapters) {
+            gguf_set_val_f32(settings.get(), ("lora." + std::to_string(files.size())).c_str(), adapter.scale);
+            files.push_back(kl_file_hash(adapter.path));
+        }
+    }
+    for (const auto & cv : params.control_vectors) {
+        gguf_set_val_f32(settings.get(), ("control." + std::to_string(files.size())).c_str(), cv.strength);
+        files.push_back(kl_file_hash(cv.fname));
+    }
+    if (!params.control_vectors.empty()) {
+        gguf_set_val_i32(settings.get(), "control.start", params.control_vector_layer_start);
+        gguf_set_val_i32(settings.get(), "control.end", params.control_vector_layer_end);
+    }
+    if (gguf_get_n_kv(settings.get()) > 0) {
+        files.push_back(kl_metadata_hash(settings.get()));
+    }
+    return { kl_metadata_hash(tokenizer.get()), XXH3_128bits(files.data(), files.size()*sizeof(files[0])) };
+}
+
 static results_perplexity perplexity(llama_context * ctx, const common_params & params, const int32_t n_ctx, std::ostream * out = nullptr) {
     if (params.ppl_stride > 0) {
         return perplexity_v2(ctx, params);
@@ -518,10 +629,14 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     std::vector<uint16_t> log_probs;
     if (out) {
         LOG_INF("%s: saving all logits to %s\n", __func__, params.logits_file.c_str());
-        out->write("_logits_", 8);
+        const auto identity = kl_get_identity(params);
+        out->write(kl_magic, 8);
         out->write(reinterpret_cast<const char *>(&n_ctx), sizeof(n_ctx));
         out->write(reinterpret_cast<const char *>(&n_vocab), sizeof(n_vocab));
         out->write(reinterpret_cast<const char *>(&n_chunk), sizeof(n_chunk));
+        out->write(reinterpret_cast<const char *>(&first), sizeof(first));
+        out->write(reinterpret_cast<const char *>(&identity.tokenizer), sizeof(identity.tokenizer));
+        out->write(reinterpret_cast<const char *>(&identity.model), sizeof(identity.model));
         out->write(reinterpret_cast<const char *>(tokens.data()), size_t(n_chunk)*n_ctx*sizeof(tokens[0]));
         if (!*out) {
             return {};
@@ -1692,13 +1807,15 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         LOG_ERR("%s: failed to open %s\n", __func__, params.logits_file.c_str());
         return false;
     }
-    {
-        char check[9]; check[8] = 0;
-        in.read(check, 8);
-        if (in.fail() || strncmp("_logits_", check, 8) != 0) {
-            LOG_ERR("%s: %s does not look like a file containing log-probabilities\n", __func__, params.logits_file.c_str());
-            return false;
-        }
+    char magic[8];
+    if (!in.read(magic, sizeof(magic))) {
+        LOG_ERR("%s: truncated reference header\n", __func__);
+        return false;
+    }
+    const bool legacy = std::memcmp(magic, "_logits_", 8) == 0;
+    if (!legacy && std::memcmp(magic, kl_magic, 8) != 0) {
+        LOG_ERR("%s: unknown KL reference format\n", __func__);
+        return false;
     }
 
     uint32_t n_ctx;
@@ -1730,9 +1847,21 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         return false;
     }
 
-    // The header omits the score window. Check the full payload before applying --chunks.
-    const int nv = 2*((n_vocab + 1)/2) + 4;
     const int first = ppl_first_scored(n_ctx);
+    kl_identity saved = {};
+    if (!legacy) {
+        int saved_first;
+        in.read(reinterpret_cast<char *>(&saved_first), sizeof(saved_first));
+        in.read(reinterpret_cast<char *>(&saved.tokenizer), sizeof(saved.tokenizer));
+        in.read(reinterpret_cast<char *>(&saved.model), sizeof(saved.model));
+        if (!in || saved_first != first) {
+            LOG_ERR("%s: truncated reference or different LLAMA_PPL_SCORE_TAIL setting\n", __func__);
+            return false;
+        }
+    }
+
+    // Check the full payload before applying --chunks.
+    const int nv = 2*((n_vocab + 1)/2) + 4;
     const auto start_data = in.tellg();
     if (start_data != std::streampos(-1)) {
         in.seekg(0, std::ios::end);
@@ -1742,6 +1871,28 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         if (!in || bytes < 0 || bytes % n_chunk != 0 || uint64_t(bytes / n_chunk) != chunk_bytes) {
             LOG_ERR("%s: invalid reference size in %s. Check for truncation or a different LLAMA_PPL_SCORE_TAIL setting.\n",
                     __func__, params.logits_file.c_str());
+            return false;
+        }
+    }
+
+    if (legacy) {
+        LOG_WRN("%s: legacy KL reference, model and tokenizer identity unverified\n", __func__);
+    } else {
+        try {
+            const auto current = kl_get_identity(params);
+            if (!XXH128_isEqual(current.tokenizer, saved.tokenizer)) {
+                LOG_ERR("%s: tokenizer mismatch with KL reference\n", __func__);
+                return false;
+            }
+            if (!XXH128_isEqual(current.model, saved.model)) {
+                if (!params.kl_allow_model_mismatch) {
+                    LOG_ERR("%s: model mismatch with KL reference. Use --kl-allow-model-mismatch for intentional comparisons.\n", __func__);
+                    return false;
+                }
+                LOG_WRN("%s: comparing different models with matching tokenizers\n", __func__);
+            }
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: %s\n", __func__, e.what());
             return false;
         }
     }
