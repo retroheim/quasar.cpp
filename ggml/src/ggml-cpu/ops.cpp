@@ -10305,7 +10305,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         (k->type == GGML_TYPE_F32 || ggml_get_type_traits(k->type)->to_float != nullptr) &&
         (v->type == GGML_TYPE_F32 || ggml_get_type_traits(v->type)->to_float != nullptr);
     const bool kv_is_quantized = ggml_is_quantized(k->type) || ggml_is_quantized(v->type);
-    bool use_grouped = !use_ref && q->type == GGML_TYPE_F32 && kv_is_quantized && kv_has_to_float &&
+    // Grouped decode reads sequential KV tiles and has no indexed bias lookup.
+    bool use_grouped = !use_ref && !kv_rows && !ggml_flash_attn_ext_has_bias(dst) &&
+                       q->type == GGML_TYPE_F32 && kv_is_quantized && kv_has_to_float &&
                        neq3 == 1 && nek3 == 1 && nev3 == 1 && nek2 == nev2 && neq2 % nek2 == 0 &&
                        gqa_rows >= 2 && gqa_rows <= (int64_t) ggml_fa_tile_config::Q && DV >= (int64_t) ggml_fa_tile_config::Q &&
                        neq1 < (int64_t) ggml_fa_tile_config::Q;
@@ -10352,7 +10354,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         float *       chunk_partials = partials_base + ith * partial_size;
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__F16C__)
-        const bool use_decode_avx512 = ggml_flash_attn_ext_decode_avx512_supported(dst);
+        const bool use_decode_avx512 = !ggml_flash_attn_ext_has_bias(dst) && ggml_flash_attn_ext_decode_avx512_supported(dst);
 #else
         const bool use_decode_avx512 = false;
 #endif
