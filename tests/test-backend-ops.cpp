@@ -1767,6 +1767,12 @@ struct test_case {
                 fusion_count = (fusion_count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count");
             }
             if (fusion_count != nullptr) {
+                // A replay skips host dispatch and its counters. Measure a fresh dispatch for each guarded case.
+                using graph_reset_t = bool (*)(ggml_backend_t);
+                auto reset = (graph_reset_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+                if (reset) {
+                    GGML_ASSERT(reset(backend1));
+                }
                 fusion_before = fusion_count(backend1, fusion);
             }
         }
