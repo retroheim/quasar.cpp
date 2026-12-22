@@ -3,6 +3,7 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <set>
 
 // KV cache policy for the fork's TurboQuant and attention-rotation knobs, resolved once per
 // context from llama_context_params (CLI) with the legacy environment variables as fallbacks.
@@ -28,6 +29,8 @@ struct llama_kv_policy {
     int  rot_v          = -1;    // same for V
     int  rot_k_nrot     = 0;     // 0: upstream's largest power of 2 dividing head_dim, > 0: forced size
     bool innerq         = false; // InnerQ per-channel equalization of Q/V around the WHT (CUDA only)
+
+    std::set<uint32_t> q8_k_layers;
 
     bool layer_adaptive_explicit() const { return layer_adaptive >= 0; }
 };

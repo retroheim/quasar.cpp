@@ -343,6 +343,11 @@ llama_test_cmd(python3
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
 llama_test_cmd(python3
+    NAME test-quasar-calibrate-kv
+    LABEL "python behavior"
+    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-quasar-calibrate-kv.py
+)
+llama_test_cmd(python3
     NAME test-kv-cache-scales
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}

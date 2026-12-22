@@ -268,7 +268,12 @@ static void test(void) {
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
         assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_TURBO4_0);
 
-        argv.insert(argv.end(), {"-ctk", "q8_0", "-ctv", "turbo3"});
+        assert(common_context_params_to_llama(cache).turbo_kv_q8_layers == nullptr);
+        argv.insert(argv.end(), {"--turbo-kv-q8-layers", "0,2,13"});
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
+        assert(std::string(common_context_params_to_llama(cache).turbo_kv_q8_layers) == "0,2,13");
+
+        argv = {"binary_name", "-m", "model_file.gguf", "--turbo-kv", "-ctk", "q8_0", "-ctv", "turbo3"};
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
         assert(cache.cache_type_k == GGML_TYPE_Q8_0 && cache.cache_type_v == GGML_TYPE_TURBO3_0);
     }

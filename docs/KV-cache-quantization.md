@@ -93,6 +93,33 @@ build, and every pair with a `turbo5` or `turbo6` side and a turbo partner (sixt
 with `GGML_CUDA_FA_ALL_QUANTS`, at head dims 128, 256 and, on CUDA, 512.
 `turbo6`/`turbo6` single-token decode at 512 uses the f16 conversion instead.
 
+## On-demand layer calibration
+
+For a specific GGUF and deployment, test which attention layers benefit most from Q8_0 keys. All other keys stay Turbo6 and all values stay Turbo4. Only the selected layers use the extra Q8 key rotation by default. They share one read-only rotation matrix per cache buffer type.
+
+Run the local calibrator explicitly or schedule the same command with your own off-hours timer. The server never starts calibration or applies a report automatically.
+
+```bash
+python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity -m model.gguf \
+    --calibration train.txt --validation held-out.txt --ctx 512 --chunks 4 > profile.json
+```
+
+- Use disjoint, representative text files with enough tokens for the requested chunks. Keep a third sample for final evaluation. The script rejects identical token chunks across the two inputs.
+- The default is full offload on CUDA0. Use `--gpu-layers 12` for partial offload or `--device none` for CPU. F16 KV must fit. Budget for one model load per trial and two temporary logit files (about 592 MiB total for Qwen3 0.6B with these settings).
+- Each trial changes one layer and measures mean KL divergence against F16. The script ranks improvements and searches for the longest prefix that fits 35% of the F16 KV allocation, counting KV and rotation buffers across devices. This is a heuristic. It excludes weights, compute buffers and recurrent state.
+- The report recommends the combined profile only if held-out KL divergence falls, top-token agreement rises, perplexity does not increase and savings reach 65%. Otherwise `recommended_flags` keeps plain `--turbo-kv`. If that preset already exhausts the budget the script exits with an error.
+- Copy `recommended_flags` to the CLI or server for this model. Recalibrate when changing the weights, backend, offload, context length or workload. Layer indices are zero-based model indices. Recurrent and shared-only layers cannot be selected. Positive adaptive modes, streamed KV, tiered KV and MLA are incompatible. C API clients must rebuild with the extended `llama_context_params` and initialize it with `llama_context_default_params()`.
+
+Example measured on Qwen3 0.6B Q8_0, RTX A4000, with `--turbo-kv --turbo-kv-q8-layers 0,1,3,4,5,6,7,8,11,14`. The first four 512-token chunks from WikiText-2 test lines 1 and 1001 were used for calibration and validation respectively. The table uses a separate 16 chunks starting at line 3001 (4,080 predictions) against CUDA F16. Decode speed is the median of three separate 16,384-token prompt runs with 192 generated tokens.
+
+| KV | KV + rotation MiB at 512 | Same top token | Mean KL | Perplexity | Decode tokens/s |
+|---|---:|---:|---:|---:|---:|
+| Turbo6/Turbo4 | 18.02 | 89.31% | 0.04682 | 23.82 | 146.7 |
+| Calibrated | 19.56 | 92.21% | 0.01659 | 23.21 | 135.9 |
+| Q8_0/Turbo4 | 23.92 | 93.53% | 0.01227 | 23.23 | 119.0 |
+
+The calibrated profile saved 65.07% against 56 MiB F16 KV at 512 cells. Agreement measures fidelity to this model with F16 KV. Measure downstream task accuracy separately.
+
 ## Model-specific quality
 
 On [Qwen3 0.6B Q8_0 with CPU flash attention](quasar/QWEN3-CPU-2026-12-22.md), keep K at `q8_0` or `f16`. With V fixed at `q8_0`, changing K from `q8_0` to `turbo3` reduced top-token agreement with F16 from 97.549% to 11.275% on a short WikiText-2 sample. Its 2:1 GQA ratio falls below the general threshold of 6:1.

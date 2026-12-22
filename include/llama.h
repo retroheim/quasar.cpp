@@ -512,6 +512,9 @@ extern "C" {
         // once a sequence is that deep. Output is identical to an all-device cache. 0 = all in device memory.
         // Needs flash attention, the same type for K and V, one stream and all offloaded layers on one device.
         uint32_t n_kv_vram_cells;
+
+        // Optional comma-separated attention layer indices for Q8_0 keys with turbo6/turbo4. Read during context creation.
+        const char * turbo_kv_q8_layers;
     };
 
     struct llama_model_tensor_override {

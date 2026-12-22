@@ -2490,6 +2490,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_STREAM_ARENA_MIB"));
     add_opt(common_arg(
+        {"--turbo-kv-q8-layers"}, "LIST",
+        "use Q8_0 keys at these zero-based attention layers with --turbo-kv (comma-separated)",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--turbo-kv-q8-layers requires a layer list");
+            }
+            params.turbo_kv_q8_layers = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--kv-layer-adaptive"}, "N",
         "layer-adaptive KV precision mode for TurboQuant caches (0 = off; default: env TURBO_LAYER_ADAPTIVE, else mode 7 for turbo2 V on >= 8 layers)",
         [](common_params & params, int value) {

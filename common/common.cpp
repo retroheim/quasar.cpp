@@ -1879,6 +1879,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
     cparams.kv_stream_arena_mib = params.kv_stream_arena_mib;
+    cparams.turbo_kv_q8_layers  = params.turbo_kv_q8_layers.empty() ? nullptr : params.turbo_kv_q8_layers.c_str();
     cparams.kv_layer_adaptive   = params.kv_layer_adaptive;
     cparams.kv_auto_asym        = params.kv_auto_asym;
     cparams.kv_rot_k            = params.kv_rot_k;
