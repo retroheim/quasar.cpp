@@ -25,4 +25,5 @@ per-file-ignores =
     docs/quasar/assets/gen_assets.py:NP100
     scripts/ik-compat/gen-ricursive-gguf.py:NP100
     scripts/quasar-bench-*.py:NP100
+    scripts/quasar-calibrate-kv.py:NP100
     scripts/quasar-codegen-bench.py:NP100

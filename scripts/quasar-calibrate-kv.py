@@ -96,7 +96,7 @@ def calibrate(args, work):
         print(f"layer {i}: KLD {trial['kld']:.6f}", file=sys.stderr, flush=True)
 
     # Rank on calibration only. Measure combined allocations because layers share rotation buffers.
-    ranked = sorted((i for i in trials if trials[i] < baseline["kld"]), key=trials.get)
+    ranked = sorted((i for i in trials if trials[i] < baseline["kld"]), key=trials.__getitem__)
     lo, hi = 0, len(ranked)
     while lo < hi:
         mid = (lo + hi + 1) // 2
