@@ -577,32 +577,6 @@ static __device__ __forceinline__ uint32_t turbo_prmt(const uint32_t a, const ui
 #endif
 }
 
-// turbo6 (6-bit PolarQuant) tile loader for the MMA decode path. Same row / half2-col
-// layout as the turbo4 loader, block_turbo6_0 = norm + qs[64] (low nibbles) + qh[32] (high
-// 2 bits, 4 codes per byte).
-//
-// Layout proof: half2 column c of a row holds elements (2c, 2c+1). Element j has its low
-// nibble in qs[j/2] nibble (j&1) and its high 2 bits in qh[j/4] at shift (j%4)*2. For
-// j = 2c and j+1 both nibbles are in qs[c] and both 2-bit fields are in qh[c/2], at
-// shifts (c%2)*4 and (c%2)*4+2. So one qs byte plus one qh byte yield the half2 for
-// tile column c.
-//
-// It does NOT build a per-block table of scaled centroids in registers: 64 entries per
-// block would blow the MMA kernel register budget (and spill).
-//
-// A 6-bit code is divergent across lanes: a divergent __constant__ read is replayed once
-// per distinct address by the constant unit (~27 replays for random 6-bit indices) and a
-// divergent shared-memory table costs bank conflicts. The TURBO6 centroids are exactly
-// antisymmetric (c[63-i] == -c[i]), so the warp only needs the 32 positive magnitudes:
-// lane L keeps c[32+L] in one register and a lookup is a single __shfl_sync, which routes
-// an arbitrary per-lane source lane in one instruction. For idx < 32 the source lane is
-// mirrored (31-idx) and the sign bit is flipped.
-static __device__ __forceinline__ float flash_attn_ext_turbo6_centroid(const float mag, const int idx) {
-    const int neg = ((idx >> 5) & 1) - 1; // 0 for idx >= 32, -1 (all ones) for idx < 32
-    const float v = __shfl_sync(0xFFFFFFFF, mag, (idx ^ neg) & 31, 32);
-    return __uint_as_float(__float_as_uint(v) ^ ((uint32_t) neg & 0x80000000u));
-}
-
 // K/V tile width (in half2) for the turbo MMA path.
 // - D=128/256: full rows (D/2 = 64/128), unchanged from PR 421.
 // - D=512, ncols>=32 (4x8, 128 threads): 128-wide pieces (16 KB KV tile, ~50 KB total SMEM, 1 CTA/SM on
@@ -616,26 +590,20 @@ static constexpr __host__ __device__ int ggml_cuda_fattn_mma_turbo_nbatch_2(cons
     return D == 512 ? (ncols >= 32 ? 128 : 64) : D/2;
 }
 
-// One lane decodes sixteen consecutive values (eight half2) per iteration and writes two
-// aligned uint4: every thread of the block works, and the packed reads of a row stay
-// inside one cache line. Sixteen values need only six 16-bit loads (eight qs bytes, four
-// qh bytes) plus the block norm. The iteration space is the flat (row, chunk) product so
-// that every lane of a warp reaches the centroid shuffles.
+// Each lane loads 16 Turbo6 codes from eight low-nibble bytes and four high-bit bytes.
+// Blocks are 98 bytes, so only 16-bit loads are always aligned.
 template<int stride_tile, int nbatch_fa, int nthreads, int D2, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_turbo6_load_tile(
         const char * const __restrict__ KV_raw, half2 * const __restrict__ tile_KV,
         const int stride_bytes, const int col_offset, const int i_sup) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid  = threadIdx.y * warp_size + threadIdx.x;
-    const int lane = threadIdx.x % 32; // the shuffles below are 32 wide
     constexpr int half2_per_chunk = 8;
     static_assert(D2 % half2_per_chunk == 0, "D2 must be a multiple of 8");
     constexpr int chunks_per_row = D2 / half2_per_chunk;
     constexpr int nchunks = nbatch_fa * chunks_per_row;
     // every lane must reach the shuffles, so no lane may leave the loop early
     static_assert(nchunks % nthreads == 0, "nchunks must be a multiple of nthreads");
-
-    const float mag = TURBO6_CENTROIDS[32 + lane]; // this lane's positive magnitude
 
     for (int linear = tid; linear < nchunks; linear += nthreads) {
         const int row = linear / chunks_per_row;
@@ -673,8 +641,7 @@ static __device__ __forceinline__ void flash_attn_ext_turbo6_load_tile(
             const uint32_t qsw = k < 4 ? qs0 : qs1; // byte k&3 of this word holds the pair
             const int idx0 = ((qsw >> (8*(k & 3)    )) & 0xF) | (((qh >> (4*k    )) & 0x3) << 4);
             const int idx1 = ((qsw >> (8*(k & 3) + 4)) & 0xF) | (((qh >> (4*k + 2)) & 0x3) << 4);
-            values[k] = __floats2half2_rn(flash_attn_ext_turbo6_centroid(mag, idx0) * norm,
-                                          flash_attn_ext_turbo6_centroid(mag, idx1) * norm);
+            values[k] = __floats2half2_rn(TURBO6_CENTROIDS[idx0] * norm, TURBO6_CENTROIDS[idx1] * norm);
         }
         turbo_store_u4<stride_tile>(tile_KV, row, col,     oob ? uint4{} : decoded[0]);
         turbo_store_u4<stride_tile>(tile_KV, row, col + 4, oob ? uint4{} : decoded[1]);

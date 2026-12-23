@@ -164,6 +164,22 @@ int main() {
         GGML_ASSERT(kv.uniform_type(false) == GGML_TYPE_COUNT);
     }
 
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN3, llama_model_default_params()));
+        init_model(*model, 3);
+        model->hparams.n_embd_head_k_full = 128;
+        model->hparams.n_embd_head_v_full = 128;
+        llama_kv_policy policy;
+        policy.q8_k_layers = { 0, 2 };
+        llama_kv_policy_scope scope(policy);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO4_0,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv.uniform_type(true) == GGML_TYPE_COUNT);
+        GGML_ASSERT(kv.uniform_type(false) == GGML_TYPE_TURBO4_0);
+        const auto rot = kv.get_k_rot();
+        GGML_ASSERT(rot[0] && rot[0] == rot[2] && !rot[1]);
+    }
+
     // CPU SET_ROWS does not apply the scales calibrated by a GPU in the same process.
     {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));

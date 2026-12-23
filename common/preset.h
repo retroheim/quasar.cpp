@@ -14,6 +14,9 @@
 
 constexpr const char * COMMON_PRESET_DEFAULT_NAME = "default";
 
+constexpr ggml_type COMMON_PRESET_TURBO_K = GGML_TYPE_TURBO6_0;
+constexpr ggml_type COMMON_PRESET_TURBO_V = GGML_TYPE_TURBO4_0;
+
 struct common_preset_context;
 
 struct common_preset {

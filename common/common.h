@@ -653,6 +653,7 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
     uint32_t kv_stream_arena_mib = 0;        // shared CUDA KV + compute arena, 0 = disabled [EXPERIMENTAL]
+    std::string turbo_kv_q8_layers;
     int32_t  kv_layer_adaptive   = -1;       // KV policy (see src/llama-kv-policy.h), -1 = env / default
     int32_t  kv_auto_asym        = -1;
     int32_t  kv_rot_k            = -1;

@@ -1002,6 +1002,80 @@ static void set_rows_cuda_turbo2(
     }
 }
 
+// Only thread 0 consumes the sum. Keep the warp order used by the cache codec.
+static __device__ __forceinline__ float turbo_sum_squares_128(float v) {
+    constexpr int n_warps = 128 / WARP_SIZE;
+    __shared__ float partial[n_warps];
+    const int j = threadIdx.x;
+    float sum = v * v;
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xffffffff, sum, offset, WARP_SIZE);
+    }
+    if (j % WARP_SIZE == 0) {
+        partial[j / WARP_SIZE] = sum;
+    }
+    __syncthreads();
+
+    float total = 0.0f;
+    if (j == 0) {
+        for (int w = 0; w < n_warps; w++) {
+            total += partial[w];
+        }
+    }
+    return total;
+}
+
+static __device__ __forceinline__ float turbo_rotate_128(float v, float & norm) {
+    const int j = threadIdx.x;
+    if (d_innerq_calibrating) {
+        atomicAdd(&d_innerq_sq_accum[j], v * v);
+        if (j == 0) {
+            atomicAdd(&d_innerq_count, 1);
+        }
+    }
+    if (d_innerq_active) {
+        v *= d_innerq_scale[j];
+    }
+
+    __shared__ float norm_sq;
+    const float sum = turbo_sum_squares_128(v);
+    if (j == 0) {
+        norm_sq = sum;
+    }
+    __syncthreads();
+    norm = sqrtf(norm_sq);
+    const float inv_norm = norm > 1e-10f ? 1.0f / norm : 0.0f;
+    float val = (v * inv_norm) * TURBO_WHT_SIGNS1[j];
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+        const float other = __shfl_xor_sync(0xffffffff, val, h);
+        val = (j & h) ? (other - val) : (val + other);
+    }
+
+    // Only the last two butterfly stages exchange values across 32-lane groups.
+    __shared__ float x[128];
+    x[j] = val;
+    __syncthreads();
+    if (j % 64 < 32) {
+        const float a = x[j], b = x[j + 32];
+        x[j] = a + b;
+        x[j + 32] = a - b;
+    }
+    __syncthreads();
+    const int lo = j & 63;
+    const float rotated = j < 64 ? x[lo] + x[lo + 64] : x[lo] - x[lo + 64];
+    constexpr float inv_sqrt_128 = 0.08838834764831845f;
+    return rotated * inv_sqrt_128 * TURBO_WHT_SIGNS2[j];
+}
+
+static __device__ __forceinline__ void turbo_store_norm_128(half * dst, float norm, float centroid) {
+    const float sum = turbo_sum_squares_128(centroid);
+    if (threadIdx.x == 0) {
+        const float recon_norm = sqrtf(sum);
+        *dst = __float2half(recon_norm > 1e-10f ? norm / recon_norm : norm);
+    }
+}
+
 // ---- TurboQuant4 set_rows: 128-element groups with WHT rotation + 4-bit quantization ----
 //
 // turbo4 block size IS the WHT group size (128), so 1 CUDA block = 1 turbo4 block.
@@ -1052,87 +1126,12 @@ static __global__ void k_set_rows_turbo4(
     block_turbo4_0 * dst_row_ptr = (block_turbo4_0 *)((char *)dst + dst_row*s1 + i02*s2 + i03*s3);
     block_turbo4_0 * blk = dst_row_ptr + i_blk;
 
-    // ---- Step 1: Load element j (coalesced) ----
-    __shared__ float x[128];
-    x[j] = src_row[i_blk * QK_TURBO4 + j];
-    __syncthreads();
-
-    // ---- InnerQ: calibrate on original (unscaled) values ----
-    if (d_innerq_calibrating) {
-        atomicAdd(&d_innerq_sq_accum[j], x[j] * x[j]);
-        if (j == 0) atomicAdd(&d_innerq_count, 1);
-    }
-
-    // ---- InnerQ: apply channel scale (only when active) ----
-    if (d_innerq_active) {
-        x[j] *= d_innerq_scale[j];
-    }
-    __syncthreads();
-
-    // ---- Step 2: Parallel L2 norm ----
-    constexpr int n_warps = 128 / WARP_SIZE;  // = 4
-    __shared__ float warp_accum[n_warps];
-    float v = x[j];
-    float v2 = v * v;
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
-        v2 += __shfl_xor_sync(0xffffffff, v2, offset, WARP_SIZE);
-    if (j % WARP_SIZE == 0)
-        warp_accum[j / WARP_SIZE] = v2;
-    __syncthreads();
-
-    __shared__ float s_norm_sq;
-    if (j == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < n_warps; w++) total += warp_accum[w];
-        s_norm_sq = total;
-    }
-    __syncthreads();
-    const float grp_norm  = sqrtf(s_norm_sq);
-    const float inv_norm  = (grp_norm > 1e-10f) ? 1.0f / grp_norm : 0.0f;
-
-    // ---- Step 3: Normalize ----
-    x[j] *= inv_norm;
-    __syncthreads();
-
-    // ---- Step 4: Forward WHT (signs1 → butterfly → signs2, normalized) ----
-    x[j] *= TURBO_WHT_SIGNS1[j];
-    __syncthreads();
-
+    float norm;
+    const float rv = turbo_rotate_128(src_row[i_blk * QK_TURBO4 + j], norm);
     const int lane = j & 31;
-    float val = x[j];
-
-#pragma unroll
-    for (int h = 1; h < 32; h <<= 1) {
-        float o = __shfl_xor_sync(0xffffffff, val, h);
-        val = (lane & h) ? (o - val) : (val + o);
-    }
-
-    x[j] = val;
-    __syncthreads();
-
-    if (j % 64 < 32) {
-        float a = x[j], b = x[j + 32];
-        x[j] = a + b;
-        x[j + 32] = a - b;
-    }
-    __syncthreads();
-
-    if (j % 128 < 64) {
-        float a = x[j], b = x[j + 64];
-        x[j] = a + b;
-        x[j + 64] = a - b;
-    }
-    __syncthreads();
-
-    constexpr float inv_sqrt_128 = 0.08838834764831845f;
-    x[j] = x[j] * inv_sqrt_128 * TURBO_WHT_SIGNS2[j];
-    __syncthreads();
-
-    // ---- Step 5: Quantize element j to 4-bit centroid ----
-    const float rv = x[j];
     const uint8_t idx = turbo_nearest_centroid_4bit(rv);
 
-    // ---- Step 6: Pack qs (nibble packed, warp-cooperative) ----
+    // ---- Pack qs (nibble packed, warp-cooperative) ----
     // 2 elements per byte, 4 bits each.
     // Thread pairs (j, j+1) share a qs byte.
     const uint8_t my_nibble = idx & 0xF;
@@ -1144,29 +1143,7 @@ static __global__ void k_set_rows_turbo4(
         blk->qs[j / 2] = qs_byte;
     }
 
-    // ---- Step 7: Reconstruction norm (parallel) ----
-    const float c = TURBO_CENTROIDS_4BIT[idx];
-    float rc = c * c;
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
-        rc += __shfl_xor_sync(0xffffffff, rc, offset, WARP_SIZE);
-    if (j % WARP_SIZE == 0)
-        warp_accum[j / WARP_SIZE] = rc;
-    __syncthreads();
-
-    __shared__ float s_recon_sq;
-    if (j == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < n_warps; w++) total += warp_accum[w];
-        s_recon_sq = total;
-    }
-    __syncthreads();
-    const float recon_norm     = sqrtf(s_recon_sq);
-    const float corrected_norm = (recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm;
-
-    // ---- Step 8: Write corrected norm and zero rnorm (one thread) ----
-    if (j == 0) {
-        blk->norm  = __float2half(corrected_norm);
-    }
+    turbo_store_norm_128(&blk->norm, norm, TURBO_CENTROIDS_4BIT[idx]);
 
     GGML_UNUSED(ne10);
     GGML_UNUSED(ne13);
@@ -1261,87 +1238,12 @@ static __global__ void k_set_rows_turbo6(
     block_turbo6_0 * dst_row_ptr = (block_turbo6_0 *)((char *)dst + dst_row*s1 + i02*s2 + i03*s3);
     block_turbo6_0 * blk = dst_row_ptr + i_blk;
 
-    // ---- Step 1: Load element j (coalesced) ----
-    __shared__ float x[128];
-    x[j] = src_row[i_blk * QK_TURBO6 + j];
-    __syncthreads();
-
-    // ---- InnerQ: calibrate on original (unscaled) values ----
-    if (d_innerq_calibrating) {
-        atomicAdd(&d_innerq_sq_accum[j], x[j] * x[j]);
-        if (j == 0) atomicAdd(&d_innerq_count, 1);
-    }
-
-    // ---- InnerQ: apply channel scale (only when active) ----
-    if (d_innerq_active) {
-        x[j] *= d_innerq_scale[j];
-    }
-    __syncthreads();
-
-    // ---- Step 2: Parallel L2 norm ----
-    constexpr int n_warps = 128 / WARP_SIZE;  // = 4
-    __shared__ float warp_accum[n_warps];
-    float v = x[j];
-    float v2 = v * v;
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
-        v2 += __shfl_xor_sync(0xffffffff, v2, offset, WARP_SIZE);
-    if (j % WARP_SIZE == 0)
-        warp_accum[j / WARP_SIZE] = v2;
-    __syncthreads();
-
-    __shared__ float s_norm_sq;
-    if (j == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < n_warps; w++) total += warp_accum[w];
-        s_norm_sq = total;
-    }
-    __syncthreads();
-    const float grp_norm  = sqrtf(s_norm_sq);
-    const float inv_norm  = (grp_norm > 1e-10f) ? 1.0f / grp_norm : 0.0f;
-
-    // ---- Step 3: Normalize ----
-    x[j] *= inv_norm;
-    __syncthreads();
-
-    // ---- Step 4: Forward WHT (signs1 → butterfly → signs2, normalized) ----
-    x[j] *= TURBO_WHT_SIGNS1[j];
-    __syncthreads();
-
+    float norm;
+    const float rv = turbo_rotate_128(src_row[i_blk * QK_TURBO6 + j], norm);
     const int lane = j & 31;
-    float val = x[j];
-
-#pragma unroll
-    for (int h = 1; h < 32; h <<= 1) {
-        float o = __shfl_xor_sync(0xffffffff, val, h);
-        val = (lane & h) ? (o - val) : (val + o);
-    }
-
-    x[j] = val;
-    __syncthreads();
-
-    if (j % 64 < 32) {
-        float a = x[j], b = x[j + 32];
-        x[j] = a + b;
-        x[j + 32] = a - b;
-    }
-    __syncthreads();
-
-    if (j % 128 < 64) {
-        float a = x[j], b = x[j + 64];
-        x[j] = a + b;
-        x[j + 64] = a - b;
-    }
-    __syncthreads();
-
-    constexpr float inv_sqrt_128 = 0.08838834764831845f;
-    x[j] = x[j] * inv_sqrt_128 * TURBO_WHT_SIGNS2[j];
-    __syncthreads();
-
-    // ---- Step 5: Quantize element j to 6-bit centroid ----
-    const float rv = x[j];
     const uint8_t idx = turbo6_nearest_centroid(rv);
 
-    // ---- Step 6: Pack qs and qh (warp-cooperative) ----
+    // ---- Pack qs and qh (warp-cooperative) ----
     // qs: 2 elements per byte (low nibbles). qh: 4 elements per byte (high 2 bits).
     // The shuffles run on the full warp, the stores are what is masked off.
     const uint8_t my_nibble = idx & 0xF;
@@ -1360,29 +1262,7 @@ static __global__ void k_set_rows_turbo6(
         blk->qh[j / 4] = h0 | (h1 << 2) | (h2 << 4) | (h3 << 6);
     }
 
-    // ---- Step 7: Reconstruction norm (parallel) ----
-    const float c = TURBO6_CENTROIDS[idx];
-    float rc = c * c;
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
-        rc += __shfl_xor_sync(0xffffffff, rc, offset, WARP_SIZE);
-    if (j % WARP_SIZE == 0)
-        warp_accum[j / WARP_SIZE] = rc;
-    __syncthreads();
-
-    __shared__ float s_recon_sq;
-    if (j == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < n_warps; w++) total += warp_accum[w];
-        s_recon_sq = total;
-    }
-    __syncthreads();
-    const float recon_norm     = sqrtf(s_recon_sq);
-    const float corrected_norm = (recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm;
-
-    // ---- Step 8: Write corrected norm (one thread) ----
-    if (j == 0) {
-        blk->norm  = __float2half(corrected_norm);
-    }
+    turbo_store_norm_128(&blk->norm, norm, TURBO6_CENTROIDS[idx]);
 
     GGML_UNUSED(ne10);
     GGML_UNUSED(ne13);
@@ -1439,87 +1319,12 @@ static __global__ void k_set_rows_turbo5(
     block_turbo5_0 * dst_row_ptr = (block_turbo5_0 *)((char *)dst + dst_row*s1 + i02*s2 + i03*s3);
     block_turbo5_0 * blk = dst_row_ptr + i_blk;
 
-    // ---- Step 1: Load element j (coalesced) ----
-    __shared__ float x[128];
-    x[j] = src_row[i_blk * QK_TURBO5 + j];
-    __syncthreads();
-
-    // ---- InnerQ: calibrate on original (unscaled) values ----
-    if (d_innerq_calibrating) {
-        atomicAdd(&d_innerq_sq_accum[j], x[j] * x[j]);
-        if (j == 0) atomicAdd(&d_innerq_count, 1);
-    }
-
-    // ---- InnerQ: apply channel scale (only when active) ----
-    if (d_innerq_active) {
-        x[j] *= d_innerq_scale[j];
-    }
-    __syncthreads();
-
-    // ---- Step 2: Parallel L2 norm ----
-    constexpr int n_warps = 128 / WARP_SIZE;  // = 4
-    __shared__ float warp_accum[n_warps];
-    float v = x[j];
-    float v2 = v * v;
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
-        v2 += __shfl_xor_sync(0xffffffff, v2, offset, WARP_SIZE);
-    if (j % WARP_SIZE == 0)
-        warp_accum[j / WARP_SIZE] = v2;
-    __syncthreads();
-
-    __shared__ float s_norm_sq;
-    if (j == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < n_warps; w++) total += warp_accum[w];
-        s_norm_sq = total;
-    }
-    __syncthreads();
-    const float grp_norm  = sqrtf(s_norm_sq);
-    const float inv_norm  = (grp_norm > 1e-10f) ? 1.0f / grp_norm : 0.0f;
-
-    // ---- Step 3: Normalize ----
-    x[j] *= inv_norm;
-    __syncthreads();
-
-    // ---- Step 4: Forward WHT (signs1 → butterfly → signs2, normalized) ----
-    x[j] *= TURBO_WHT_SIGNS1[j];
-    __syncthreads();
-
+    float norm;
+    const float rv = turbo_rotate_128(src_row[i_blk * QK_TURBO5 + j], norm);
     const int lane = j & 31;
-    float val = x[j];
-
-#pragma unroll
-    for (int h = 1; h < 32; h <<= 1) {
-        float o = __shfl_xor_sync(0xffffffff, val, h);
-        val = (lane & h) ? (o - val) : (val + o);
-    }
-
-    x[j] = val;
-    __syncthreads();
-
-    if (j % 64 < 32) {
-        float a = x[j], b = x[j + 32];
-        x[j] = a + b;
-        x[j + 32] = a - b;
-    }
-    __syncthreads();
-
-    if (j % 128 < 64) {
-        float a = x[j], b = x[j + 64];
-        x[j] = a + b;
-        x[j + 64] = a - b;
-    }
-    __syncthreads();
-
-    constexpr float inv_sqrt_128 = 0.08838834764831845f;
-    x[j] = x[j] * inv_sqrt_128 * TURBO_WHT_SIGNS2[j];
-    __syncthreads();
-
-    // ---- Step 5: Quantize element j to 5-bit centroid ----
-    const float rv = x[j];
     const uint8_t idx = turbo5_nearest_centroid(rv);
 
-    // ---- Step 6: Pack qs and qh (warp-cooperative), sign-magnitude ----
+    // ---- Pack qs and qh (warp-cooperative), sign-magnitude ----
     // qs: 2 elements per byte (magnitude index nibbles). qh: 8 elements per byte (sign bit, bit j%8).
     // Each 8-lane group gathers its sign bits via a width-32 shuffle, so the group is
     // self-contained on wave64 (__ballot_sync truncates the 64-bit mask to uint32_t there).
@@ -1539,29 +1344,7 @@ static __global__ void k_set_rows_turbo5(
         blk->qh[j / 8] = qh_byte;
     }
 
-    // ---- Step 7: Reconstruction norm (parallel) ----
-    const float c = TURBO5_CENTROIDS[idx];
-    float rc = c * c;
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1)
-        rc += __shfl_xor_sync(0xffffffff, rc, offset, WARP_SIZE);
-    if (j % WARP_SIZE == 0)
-        warp_accum[j / WARP_SIZE] = rc;
-    __syncthreads();
-
-    __shared__ float s_recon_sq;
-    if (j == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < n_warps; w++) total += warp_accum[w];
-        s_recon_sq = total;
-    }
-    __syncthreads();
-    const float recon_norm     = sqrtf(s_recon_sq);
-    const float corrected_norm = (recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm;
-
-    // ---- Step 8: Write corrected norm (one thread) ----
-    if (j == 0) {
-        blk->norm  = __float2half(corrected_norm);
-    }
+    turbo_store_norm_128(&blk->norm, norm, TURBO5_CENTROIDS[idx]);
 
     GGML_UNUSED(ne10);
     GGML_UNUSED(ne13);

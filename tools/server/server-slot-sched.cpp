@@ -623,6 +623,9 @@ std::string server_prompt_cache_disk_compat(const common_params & params) {
         compat_add(buf, (int32_t) type);
     }
     compat_add(buf, params.speculative.need_n_rs_seq());
+    if (!params.turbo_kv_q8_layers.empty()) {
+        compat_add(buf, params.turbo_kv_q8_layers);
+    }
 
     return hash_sha256_hex(buf.data(), buf.size()).substr(0, 16);
 }

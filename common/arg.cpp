@@ -1273,6 +1273,12 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
                 LOG_WRN("DEPRECATED: argument '%s' specified multiple times, use comma-separated values instead (only last value will be used)\n", arg.c_str());
             }
         }
+        // Merge router and worker options by cache type, preserving CLI order.
+        if (arg == "--turbo-kv") {
+            out_map[*arg_to_options.at("--cache-type-k")] = ggml_type_name(COMMON_PRESET_TURBO_K);
+            out_map[*arg_to_options.at("--cache-type-v")] = ggml_type_name(COMMON_PRESET_TURBO_V);
+            continue;
+        }
         auto opt = *arg_to_options[arg];
         std::string val;
         if (opt.value_hint == nullptr && opt.value_hint_2 == nullptr) {
@@ -2484,6 +2490,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_STREAM_ARENA_MIB"));
     add_opt(common_arg(
+        {"--turbo-kv-q8-layers"}, "LIST",
+        "use Q8_0 keys at these zero-based attention layers with --turbo-kv (comma-separated)",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--turbo-kv-q8-layers requires a layer list");
+            }
+            params.turbo_kv_q8_layers = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--kv-layer-adaptive"}, "N",
         "layer-adaptive KV precision mode for TurboQuant caches (0 = off; default: env TURBO_LAYER_ADAPTIVE, else mode 7 for turbo2 V on >= 8 layers)",
         [](common_params & params, int value) {
@@ -2542,6 +2558,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.no_host = true;
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
+    add_opt(common_arg(
+        {"--turbo-kv"},
+        "recommended KV compression preset for compatible CPU and CUDA models (-ctk turbo6 -ctv turbo4)",
+        [](common_params & params) {
+            params.cache_type_k = COMMON_PRESET_TURBO_K;
+            params.cache_type_v = COMMON_PRESET_TURBO_V;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(

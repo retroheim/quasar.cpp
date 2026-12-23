@@ -2,11 +2,15 @@
 #include "common.h"
 #include "download.h"
 #include "llama.h"
+#include "preset.h"
 #include "speculative.h"
 
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -256,6 +260,56 @@ static void test(void) {
     argv = {"binary_name", "-m", "model_file.gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
+
+    for (auto example : {LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY}) {
+        common_params cache;
+        assert(cache.cache_type_k == GGML_TYPE_F16 && cache.cache_type_v == GGML_TYPE_F16);
+        argv = {"binary_name", "-m", "model_file.gguf", "--turbo-kv"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
+        assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_TURBO4_0);
+
+        assert(common_context_params_to_llama(cache).turbo_kv_q8_layers == nullptr);
+        argv.insert(argv.end(), {"--turbo-kv-q8-layers", "0,2,13"});
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
+        assert(std::string(common_context_params_to_llama(cache).turbo_kv_q8_layers) == "0,2,13");
+
+        argv = {"binary_name", "-m", "model_file.gguf", "--turbo-kv", "-ctk", "q8_0", "-ctv", "turbo3"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache, example));
+        assert(cache.cache_type_k == GGML_TYPE_Q8_0 && cache.cache_type_v == GGML_TYPE_TURBO3_0);
+    }
+
+    {
+        common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
+        auto from_args = [&](std::vector<std::string> args) {
+            args.insert(args.begin(), "llama-server");
+            return ctx.load_from_args(args.size(), list_str_to_char(args).data());
+        };
+        const auto path = std::filesystem::temp_directory_path() / ("test-turbo-kv-" + std::to_string(std::random_device{}()) + ".ini");
+        std::ofstream(path) << "[default]\nturbo-kv = false\n"
+                            << "[model]\ncache-type-k = q8_0\n"
+                            << "[compressed]\nturbo-kv = true\ncache-type-v = turbo3\n";
+        common_preset global;
+        auto presets = ctx.load_from_ini(path, global);
+        std::filesystem::remove(path);
+
+        common_params cache;
+        if (presets.count("default")) {
+            presets.at("default").apply_to_params(cache);
+        }
+        assert(cache.cache_type_k == GGML_TYPE_F16 && cache.cache_type_v == GGML_TYPE_F16);
+        presets.at("compressed").apply_to_params(cache);
+        assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_TURBO3_0);
+
+        auto worker = presets.at("model");
+        worker.merge(from_args({"--turbo-kv", "-ctv", "f16"}));
+        from_args(worker.to_args()).apply_to_params(cache);
+        assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_F16);
+
+        auto spawned = from_args({"-ctk", "q8_0", "-ctv", "f16"});
+        spawned.merge(from_args({"-ctk", "f16", "--turbo-kv"}));
+        spawned.apply_to_params(cache);
+        assert(cache.cache_type_k == GGML_TYPE_TURBO6_0 && cache.cache_type_v == GGML_TYPE_TURBO4_0);
+    }
 
     {
         auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {

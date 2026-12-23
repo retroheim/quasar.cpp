@@ -670,7 +670,7 @@ llama_kv_cache::llama_kv_cache(
 
         // Layer-adaptive: use higher precision for quality-sensitive layers.
         // See kv_adaptive_mode above for the mode legend and env var.
-        const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(
+        const ggml_type layer_type_k = policy.q8_k_layers.count(il) ? GGML_TYPE_Q8_0 : llama_kv_cache_turbo_layer_adaptive_type_k(
                 kv_adaptive_mode, type_k, type_v, il, hparams.n_layer());
         const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(
                 kv_adaptive_mode, type_k, type_v, il, hparams.n_layer());
@@ -725,6 +725,8 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa_eff, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa_eff, kv_size, n_stream) : nullptr;
+
+        LLAMA_LOG_DEBUG("%s: layer %u KV: %s/%s\n", __func__, il, ggml_type_name(layer_type_k), has_v ? ggml_type_name(layer_type_v) : "none");
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -830,7 +832,8 @@ llama_kv_cache::llama_kv_cache(
             buf = ctxs_bufs.emplace(std::move(ctx), buft_alloc, "kv cache");
         }
 
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        const size_t bytes = ggml_backend_buffer_get_size(buf);
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu bytes)\n", __func__, ggml_backend_buffer_name(buf), bytes/1024.0/1024.0, bytes);
     }
 
     // The allocation loop clears each buffer, so initialize all copies only after it finishes.
@@ -860,7 +863,7 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
-                ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
+                policy.q8_k_layers.empty() ? ggml_type_name(type_k) : "custom", (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
     }
 
@@ -886,7 +889,7 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
-        const bool rot_k_default = !ggml_is_turbo_type(type_k);
+        const bool rot_k_default = !ggml_is_turbo_type(type_k) || !policy.q8_k_layers.empty();
         const bool rot_v_default = !ggml_is_turbo_type(type_v);
 
         bool attn_rot_k =
@@ -979,6 +982,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    std::map<ggml_backend_buffer_type_t, ggml_tensor *> q8_rot;
     for (auto & layer : layers) {
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
@@ -988,6 +992,16 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // Turbo6 already rotates keys. The selected Q8 layers share one read-only matrix per device.
+            if (is_k && !policy.q8_k_layers.empty()) {
+                if (cache->type != GGML_TYPE_Q8_0) {
+                    continue;
+                }
+                if (q8_rot[buft]) {
+                    layer.k_rot = q8_rot[buft];
+                    continue;
+                }
+            }
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -1000,14 +1014,18 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
             ggml_format_name(rot, "cache_%s%s_rot_l%d", name_tag, is_k ? "k" : "v", layer.il);
             (is_k ? layer.k_rot : layer.v_rot) = rot;
+            if (is_k && !policy.q8_k_layers.empty()) {
+                q8_rot[buft] = rot;
+            }
         }
     }
 
     for (auto & [buft, ctx] : ctx_map) {
         auto * buf = attn_rot_bufs.emplace(std::move(ctx), buft, "rotation matrices");
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        LLAMA_LOG_INFO("%s: %10s rotation buffer size = %8.2f MiB\n", __func__,
-                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        const size_t bytes = ggml_backend_buffer_get_size(buf);
+        LLAMA_LOG_INFO("%s: %10s rotation buffer size = %8.2f MiB (%zu bytes)\n", __func__,
+                ggml_backend_buffer_name(buf), bytes/1024.0/1024.0, bytes);
     }
 
     if (!attn_rot_bufs.no_alloc) {

@@ -4403,6 +4403,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
         }
     }
 
+    result.turbo_kv_q8_layers.clear();
     result.cache_type_k  = params_spec.cache_type_k;
     result.cache_type_v  = params_spec.cache_type_v;
 

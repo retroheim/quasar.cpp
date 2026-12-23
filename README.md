@@ -139,6 +139,7 @@ tested batch size and with each route forced. The one deliberate exception is th
 
 ### 🗜️ KV cache
 - **TurboQuant** `turbo2`…`turbo6` KV types (Walsh-Hadamard rotation + PolarQuant)
+- [Recommended compression preset](docs/KV-cache-quantization.md#usage) for compatible CPU and CUDA models: `--turbo-kv` (Turbo6 K, Turbo4 V). F16 remains the default.
 - Auto-asymmetric policy for high-GQA models: q8_0 K with turbo V
 - Upstream attention rotation for q8_0/q4_0 KV, skipped for turbo types
 - Fused turbo MMA flash-attention decode on CUDA

@@ -25,6 +25,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -259,6 +260,29 @@ llama_context::llama_context(
 
     kv_policy = llama_kv_policy_resolve(
             params.kv_layer_adaptive, params.kv_auto_asym, params.kv_rot_k, params.kv_rot_v, params.kv_rot_k_nrot);
+    if (params.turbo_kv_q8_layers) {
+        if (params.type_k != GGML_TYPE_TURBO6_0 || params.type_v != GGML_TYPE_TURBO4_0 ||
+                kv_policy.layer_adaptive > 0 || params.kv_stream_arena_mib || params.n_kv_vram_cells || hparams.is_mla()) {
+            throw std::invalid_argument("Q8 key layers require turbo6/turbo4 without adaptive, streamed, tiered or MLA KV");
+        }
+        const char * item = params.turbo_kv_q8_layers;
+        const char * end = item + std::strlen(item);
+        for (;;) {
+            uint32_t il = 0;
+            const auto parsed = std::from_chars(item, end, il);
+            if (parsed.ec != std::errc() || (parsed.ptr != end && *parsed.ptr != ',')) {
+                throw std::invalid_argument("expected comma-separated Q8 key layer indices");
+            }
+            if (il >= hparams.n_layer() || !hparams.has_kv(il) || hparams.is_recr(il) ||
+                    hparams.n_embd_head_k(il) % ggml_blck_size(GGML_TYPE_Q8_0) || !kv_policy.q8_k_layers.insert(il).second) {
+                throw std::invalid_argument("invalid or duplicate Q8 key layer: " + std::to_string(il));
+            }
+            if (parsed.ptr == end) {
+                break;
+            }
+            item = parsed.ptr + 1;
+        }
+    }
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
@@ -6169,6 +6193,7 @@ llama_context_params llama_context_default_params() {
         /*.ser_min_experts             =*/ -1,
         /*.ser_thresh                  =*/ 0.0f,
         /*.n_kv_vram_cells             =*/ 0,
+        /*.turbo_kv_q8_layers          =*/ nullptr,
     };
 
     return result;

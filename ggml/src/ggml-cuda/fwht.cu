@@ -14,10 +14,10 @@ __device__ __forceinline__ float fwht_load<half>(const half value) {
     return __half2float(value);
 }
 
-template <int N, typename T, bool has_signs>
+template <int N, typename T, bool has_signs, bool has_post = false>
 __launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
 __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale,
-                          const float * signs, const int n_blk) {
+                          const float * signs, const int n_blk, const float * post) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
@@ -72,7 +72,8 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
 
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
-        dst[i * warp_size + lane] = reg[i];
+        const int j = i * warp_size + lane;
+        dst[j] = has_post ? reg[i] * post[j] : reg[i];
     }
 }
 
@@ -179,7 +180,7 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
 template <typename T>
 static bool fwht_launch(ggml_backend_cuda_context & ctx, const T * src_d, float * dst_d,
                         const int n, const int64_t rows, const float scale,
-                        const float * signs, const int n_blk) {
+                        const float * signs, const int n_blk, const float * post = nullptr) {
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int rows_per_block = 4;
     const int64_t num_blocks = (rows + rows_per_block - 1) / rows_per_block;
@@ -189,13 +190,19 @@ static bool fwht_launch(ggml_backend_cuda_context & ctx, const T * src_d, float 
     const ggml_cuda_kernel_launch_params launch_params =
         ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
 
+    if (post) {
+        GGML_ASSERT(n == 128 && signs && n_blk == 1);
+        ggml_cuda_kernel_launch(fwht_cuda<128, T, true, true>, launch_params, src_d, dst_d, rows, scale, signs, n_blk, post);
+        return true;
+    }
+
     switch (n) {
 #define FWHT_CASE(NN) \
         case NN: \
             if (signs) { \
-                ggml_cuda_kernel_launch(fwht_cuda<NN, T, true>,  launch_params, src_d, dst_d, rows, scale, signs, n_blk); \
+                ggml_cuda_kernel_launch(fwht_cuda<NN, T, true>,  launch_params, src_d, dst_d, rows, scale, signs, n_blk, nullptr); \
             } else { \
-                ggml_cuda_kernel_launch(fwht_cuda<NN, T, false>, launch_params, src_d, dst_d, rows, scale, nullptr, 1); \
+                ggml_cuda_kernel_launch(fwht_cuda<NN, T, false>, launch_params, src_d, dst_d, rows, scale, nullptr, 1, nullptr); \
             } \
             return true;
         FWHT_CASE(64)
@@ -319,7 +326,11 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 }
 
 bool ggml_cuda_op_fwht_signed(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
-                              const ggml_tensor * signs, ggml_tensor * dst) {
+                              const ggml_tensor * signs, ggml_tensor * dst, const ggml_tensor * post) {
+    if (post) {
+        return fwht_launch<float>(ctx, (const float *) src->data, (float *) dst->data, 128, ggml_nrows(dst),
+                                  1 / sqrtf(128), (const float *) signs->data, 1, (const float *) post->data);
+    }
     return fwht_dispatch(ctx, src, dst, signs);
 }
 

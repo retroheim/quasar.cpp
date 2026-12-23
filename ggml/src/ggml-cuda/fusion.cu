@@ -4080,7 +4080,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
+    // Only fuse a scaled matmul when the kernel also applies the weight scale.
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
     // Gemma 4 MoE layer tail: [RMS_NORM, MUL] [RMS_NORM, MUL, ADD] [RMS_NORM, MUL, ADD] MUL(layer scalar) -> one launch.
@@ -4716,6 +4716,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_is_contiguous(x) && ggml_is_contiguous(signs) &&
             signs->ne[0] == x->ne[0] && signs->ne[0] % mm->src[0]->ne[0] == 0;
 
+        // TurboQuant rotates each 128-wide head with two sign vectors from the same table.
+        if (pattern_ok && x->type == GGML_TYPE_F32 && x->ne[0] == 128 && mm->ne[0] == 128 &&
+                signs->op == GGML_OP_VIEW && ggml_cuda_op_mul_mat_use_fwht(mm) &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
+                                                   GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_MUL }, { i + 4, i + 5 })) {
+            const ggml_tensor * shaped = cgraph->nodes[i + 3];
+            const ggml_tensor * post   = cgraph->nodes[i + 4];
+            ggml_tensor *       out    = cgraph->nodes[i + 5];
+
+            if (shaped->src[0] == mm && post->src[0] == signs->src[0] && out->src[0] == shaped && out->src[1] == post &&
+                    post->type == GGML_TYPE_F32 && ggml_are_same_shape(post, signs) && ggml_is_contiguous(post) &&
+                    out->type == GGML_TYPE_F32 && ggml_are_same_shape(out, x) && ggml_is_contiguous(out) &&
+                    !ggml_cuda_tensors_overlap(out, signs) && !ggml_cuda_tensors_overlap(out, post) &&
+                    (out->data == x->data || !ggml_cuda_tensors_overlap(out, x)) &&
+                    ggml_cuda_op_fwht_signed(*cuda_ctx, x, signs, out, post)) {
+                return 5;
+            }
+        }
+
         if (pattern_ok && ggml_cuda_op_fwht_signed(*cuda_ctx, x, signs, mm)) {
             return 2;
         }
@@ -5010,7 +5029,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
-    if (scaled_mm) {
+    if (scaled_mm && !ggml_cuda_mm_weight_scale_fusable(node)) {
         return 0;
     }
 
@@ -5018,7 +5037,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
 
-        if (!ggml_can_fuse(cgraph, i, { op, bias_op })) {
+        if (scaled_mm) {
+            if (!ggml_cuda_can_fuse_subgraph_expert_tables(cgraph, i, { op, bias_op }, { i + 1 }) ||
+                    !ggml_node_has_n_uses(cgraph, i, 1) || !ggml_are_same_shape(node, cgraph->nodes[i + 1])) {
+                continue;
+            }
+        } else if (!ggml_can_fuse(cgraph, i, { op, bias_op })) {
             continue;
         }
 
@@ -5043,7 +5067,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         const ggml_tensor * src0 = mm_node->src[0];
         const ggml_tensor * src1 = mm_node->src[1];
-        const ggml_tensor * ids  = mm_node->src[2];
+        const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? mm_node->src[2] : nullptr;
 
         if (bias_op == GGML_OP_ADD_ID && bias_node->src[2] != ids) {
             continue;
@@ -5054,7 +5078,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
 
         ggml_cuda_mm_fusion_args_host fusion_data{};
-        fusion_data.x_bias = bias_tensor;
+        fusion_data.x_bias  = bias_tensor;
+        fusion_data.x_scale = ggml_get_src_scale(mm_node, 0);
         // quasar: MMVQ/MMVF read the expert table from the fusion args when they get them (expert residency)
         fusion_data.x_table = ggml_mul_mat_id_get_expert_table(mm_node);
 
@@ -5077,6 +5102,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    if (scaled_mm) {
+        return 0;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {

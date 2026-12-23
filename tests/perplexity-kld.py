@@ -33,6 +33,14 @@ class ReferenceTest(unittest.TestCase):
         self.base = self.base / "not-a-directory"
         self.run_tool("-p", prompt, success=False)
 
+    def test_q8_key_layers(self):
+        for layers in ("0,", "-1", "4294967296", "0,0", "99999"):
+            log = self.run_tool("--turbo-kv", "--turbo-kv-q8-layers", layers, "-p", prompt, success=False)
+            self.assertIn("Q8 key layer", log)
+        for flags in ((), ("--turbo-kv", "--kv-layer-adaptive", "1")):
+            log = self.run_tool(*flags, "--turbo-kv-q8-layers", "0", "-p", prompt, success=False)
+            self.assertIn("Q8 key layers require turbo6/turbo4", log)
+
     def test_identity(self):
         self.run_tool("-p", prompt)
         other = self.base.with_name("renamed.gguf")
