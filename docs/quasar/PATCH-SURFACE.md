@@ -124,8 +124,8 @@ Every line we change in a file owned by a source fork is a potential conflict on
   still overflow. Test `test_completion_unified_waits_for_room`.
 - **Stream headers while queued** (own, `[TAG_QUASAR_STREAM_EARLY_HEADERS]`): upstream holds a streamed
   response's headers until the first result, so a request queued behind busy slots or prefilling a long
-  prompt sends nothing for minutes; opencode drops it after 5 minutes ("Timed out waiting for response
-  headers") and retries. `handle_completions_impl()` waits for the first result for one `sse_ping_interval`
+  prompt sends nothing for minutes; a client with a headers timeout drops
+  it and retries. `handle_completions_impl()` waits for the first result for one `sse_ping_interval`
   at most, then starts the stream with an SSE ping; the ping loop carries it, a later error is an SSE error
   event, and a result with null JSON sends nothing. Test `test_completion_stream_headers_while_queued`.
 - **Nearest reasoning effort** (own, `[TAG_QUASAR_EFFORT_NEAREST]`): upstream #32332 answers an effort
@@ -133,17 +133,17 @@ Every line we change in a file owned by a source fork is a potential conflict on
   Without that flag the level becomes the nearest one the template accepts on none < minimal < low <
   medium < high < xhigh < max (a tie goes to the higher: the client asked for at least that much), via
   `server_nearest_reasoning_effort()` in `server-common.{h,cpp}`; with it, the allow list and fallback
-  decide. Bonsai 2 accepts low, medium, xhigh (its default), and opencode sends "high", which becomes
+  decide. Bonsai 2 accepts low, medium, xhigh (its default), so "high" becomes
   xhigh. `test_reasoning_effort_rejected_by_template` asserts the mapping.
 - **Sleep keeps the prompt cache** (own, `[TAG_QUASAR_SLEEP_KEEPS_CACHE]`): `--sleep-idle-seconds` frees
   the model and contexts (VRAM) while `/health`, `/props`, `/models` and `/metrics` answer without waking
   it, so a poller cannot keep a GPU busy. Upstream `load_model()` built a new prompt cache on every wake and
-  the slots' states died with their contexts, so each wake re-processed the whole agent prompt (160K
-  tokens: 7 minutes on a 9070 XT, half an hour on an A4000). `handle_sleeping_state()` now saves the slots
+  the slots' states died with their contexts, so each wake re-processed the whole agent prompt (minutes
+  for a long prompt). `handle_sleeping_state()` now saves the slots
   to the prompt cache before `destroy()`, and `load_model()` keeps an existing cache (same model, same
   params, host memory only). Test `test_server_sleep_keeps_prompt_cache`.
 - **A failed wake stays asleep** (own, `[TAG_QUASAR_SLEEP_WAKE_FAIL]`): upstream aborts with "failed to
-  reload model after sleeping" when the wake cannot load the model (a game holding the 9070 XT's VRAM).
+  reload model after sleeping" when the wake cannot load the model (another program holding the VRAM).
   `handle_sleeping_state()` frees the partial load and returns false; sleep callbacks return bool, and
   `server_queue::start_loop()` then stays asleep and counts the failure, so `wait_until_no_sleep()` returns
   false and `server_res_generator` throws `server_unavailable_error` (`server-common.h`), which `ex_wrapper`
@@ -162,8 +162,7 @@ Every line we change in a file owned by a source fork is a potential conflict on
 - **Prompt divergence log** (own, `[TAG_QUASAR_PROMPT_DIVERGENCE]`): `log_prompt_divergence()` in
   `server-context.cpp`, called once per launched task: a prompt of 8K+ tokens that keeps less than half of
   the best match among the slots and the prompt cache logs the position and the text on both sides, so a
-  client rewriting an early part of its prompt shows up in the log (one opencode turn kept 3725 of 161609
-  cached tokens).
+  client rewriting an early part of its prompt shows up in the log.
 - **Cache consulted when it holds a better entry** (upstream #28992 via PrismML 83b7043be; replaced
   `[TAG_QUASAR_CACHE_SHORT_MATCH]` in the 2026-11-25 sync): `select()` in `server-slot-sched.cpp` reads the prompt
   cache only when the chosen slot would lose most of its own tokens, so after a subagent (whose prompt is mostly
@@ -384,7 +383,6 @@ appendix for touch counts.
 | `docs/KV-cache-quantization.md` | A | docs | turboquant | 9 |  |
 | `docs/kv-stream.md` | A | docs | turboquant | 12 |  |
 | `docs/quality-benchmarks.md` | A | docs | turboquant | 1 |  |
-| `docs/quasar/AGENT-SERVING-2026-11-25.md` | A | docs | quasar | 3 | 8b319d7f0 953524655 ca48eed20 |
 | `docs/quasar/assets/banner-dark.svg` | A | docs | quasar | 1 | 8c00c0baf |
 | `docs/quasar/assets/banner.svg` | A | docs | quasar | 1 | 8c00c0baf |
 | `docs/quasar/assets/bench-dark.svg` | A | docs | quasar | 1 | 69acf5eb4 |

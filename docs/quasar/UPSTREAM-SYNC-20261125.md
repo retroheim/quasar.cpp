@@ -132,7 +132,6 @@ work and ik's own CPU kernels.
 - **#390**: slot-start headers and SSE pings, the same fix as `TAG_QUASAR_STREAM_EARLY_HEADERS`.
 - **#373** one prompt-cache state per conversation (replace older states of the same conversation),
   **#383** restore from prefix caches made elsewhere, **#377** share an app's leading context across
-  conversations, **#389/#396/#382** normalize volatile client prompt parts: agent-serving backlog
-  (`AGENT-SERVING-2026-11-25.md`).
+  conversations, **#389/#396/#382** normalize volatile client prompt parts: agent-serving backlog.
 - **#372** (stable Qwen3.6 history rendering via preserve_thinking): Bonsai 2's Qwen3.8 template already
   preserves reasoning by default.
