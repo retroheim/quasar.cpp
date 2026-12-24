@@ -5578,10 +5578,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             // ggml_mul keeps src0's type, so an F16 x gives an F16 mul
             mul->type == x->type &&
             ggml_is_contiguous(x) && ggml_is_contiguous(signs) &&
-            signs->ne[0] == x->ne[0] && signs->ne[0] % mm->src[0]->ne[0] == 0;
+            // the signs may repeat along a wider row (turbo heads are a multiple of 128 wide)
+            x->ne[0] % signs->ne[0] == 0 && signs->ne[0] % mm->src[0]->ne[0] == 0;
 
         // TurboQuant rotates each 128-wide head with two sign vectors from the same table.
-        if (pattern_ok && x->type == GGML_TYPE_F32 && x->ne[0] == 128 && mm->ne[0] == 128 &&
+        if (pattern_ok && x->type == GGML_TYPE_F32 && signs->ne[0] == 128 && mm->ne[0] == 128 &&
                 signs->op == GGML_OP_VIEW && ggml_cuda_op_mul_mat_use_fwht(mm) &&
                 ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
                                                    GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_MUL }, { i + 4, i + 5 })) {

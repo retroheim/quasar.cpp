@@ -328,7 +328,7 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 bool ggml_cuda_op_fwht_signed(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
                               const ggml_tensor * signs, ggml_tensor * dst, const ggml_tensor * post) {
     if (post) {
-        return fwht_launch<float>(ctx, (const float *) src->data, (float *) dst->data, 128, ggml_nrows(dst),
+        return fwht_launch<float>(ctx, (const float *) src->data, (float *) dst->data, 128, ggml_nelements(dst) / 128,
                                   1 / sqrtf(128), (const float *) signs->data, 1, (const float *) post->data);
     }
     return fwht_dispatch(ctx, src, dst, signs);

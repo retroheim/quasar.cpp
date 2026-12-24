@@ -8225,13 +8225,14 @@ struct test_fwht_signed : public test_case {
     const ggml_type type_x;
     const bool swiglu; // x is the SwiGLU of a gate and an up projection (the ffn_down input)
     const bool rms;    // x is RMS_NORM(x0) * w, and the normalized row is also read by the output
+    const bool narrow; // one block of signs, repeated along the row (turbo heads are wider than 128)
 
     test_fwht_signed(int64_t blk = 1024, int64_t width = 5120, int64_t n_tokens = 7,
-                     ggml_type type_x = GGML_TYPE_F32, bool swiglu = false, bool rms = false)
-        : blk(blk), width(width), n_tokens(n_tokens), type_x(type_x), swiglu(swiglu), rms(rms) {}
+                     ggml_type type_x = GGML_TYPE_F32, bool swiglu = false, bool rms = false, bool narrow = false)
+        : blk(blk), width(width), n_tokens(n_tokens), type_x(type_x), swiglu(swiglu), rms(rms), narrow(narrow) {}
 
     std::string vars() override {
-        return VARS_TO_STR6(blk, width, n_tokens, type_x, swiglu, rms);
+        return VARS_TO_STR7(blk, width, n_tokens, type_x, swiglu, rms, narrow);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -8268,7 +8269,7 @@ struct test_fwht_signed : public test_case {
             x = ggml_new_tensor_2d(ctx, type_x, width, n_tokens);
         }
         ggml_set_name(x, "x");
-        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, narrow ? blk : width);
         ggml_set_name(s, "s");
 
         ggml_tensor * cur = ggml_mul(ctx, x, s);
@@ -17133,6 +17134,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_fwht_signed(1024, 5120, 32));
+    test_cases.emplace_back(new test_fwht_signed(128, 256, 24, GGML_TYPE_F32, false, false, true));
     test_cases.emplace_back(new test_fwht_signed(1024, 6144, 7, GGML_TYPE_F16));
     test_cases.emplace_back(new test_fwht_signed(1024, 17408, 3));
     // SwiGLU -> sign flip -> FWHT, the ffn_down input of a rotated model
