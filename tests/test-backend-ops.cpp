@@ -8559,6 +8559,9 @@ static void arclab_init(ggml_context * ctx) {
         }
         if (strcmp(t->name, "hadamard") == 0) {
             arclab_init_hadamard(t);
+        } else if (strcmp(t->name, "state_ids") == 0) {
+            const int32_t row = 1;
+            ggml_backend_tensor_set(t, &row, 0, sizeof(row));
         } else if (strncmp(t->name, "signs", 5) == 0) {
             arclab_init_signs(t);
         } else {
@@ -8713,20 +8716,35 @@ struct test_arclab_add_norm_rot : public test_case {
 // DeltaNet conv chain for one token: CONCAT(state, qkv^T) -> CPY(newest columns -> cache) -> SSM_CONV -> SILU -> L2_NORM
 // (GGML_SYCL_CONV_CHAIN)
 struct test_arclab_conv_chain : public test_case {
-    const int64_t C, S; const int seed;
+    const int64_t C, S; const int seed; const bool gathered;
     std::vector<ggml_tensor *> outs;
-    test_arclab_conv_chain(int64_t C, int64_t S, int seed) : C(C), S(S), seed(seed) {}
+    test_arclab_conv_chain(int64_t C, int64_t S, int seed, bool gathered = false) : C(C), S(S), seed(seed), gathered(gathered) {}
     std::string op_desc(ggml_tensor *) override { return "ARCLAB_CONV_CHAIN"; }
-    std::string vars() override { return VARS_TO_STR3(C, S, seed); }
+    std::string vars() override { return VARS_TO_STR4(C, S, seed, gathered); }
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
     double max_nmse_err() override { return 1e-6; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t dc = 4, H = 2 * C / (5 * S);  // q and k heads: the first 2 C / 5 channels (Bonsai: 32 heads of 128)
-        ggml_tensor * cs    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dc - 1, C); ggml_set_name(cs, "conv_state");
+        ggml_tensor * cs    = nullptr;
+        ggml_tensor * extra = nullptr;
+        ggml_tensor * cache = nullptr;  // where the next state goes
+        if (gathered) {
+            // as the model's state code builds it: GET_ROWS of one cache row, then an empty and a whole-row view
+            ggml_tensor * states = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (dc - 1) * C, 3); ggml_set_name(states, "states");
+            ggml_tensor * ids    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1); ggml_set_name(ids, "state_ids");
+            ggml_tensor * gr     = ggml_get_rows(ctx, states, ids);
+            extra = ggml_scale(ctx, ggml_view_2d(ctx, gr, gr->ne[0], 0, gr->nb[1], 0), 2.0f);
+            cs    = ggml_reshape_2d(ctx, ggml_view_2d(ctx, gr, gr->ne[0], 1, gr->nb[1], 0), dc - 1, C);
+            cache = ggml_view_1d(ctx, states, gr->ne[0], 2 * states->nb[1]);  // another row of the same cache
+        } else {
+            cs = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dc - 1, C); ggml_set_name(cs, "conv_state");
+        }
         ggml_tensor * x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 1); ggml_set_name(x, "qkv");
         ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dc, C); ggml_set_name(w, "conv_w");
-        ggml_tensor * cache = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (dc - 1) * C); ggml_set_name(cache, "cache");
+        if (!cache) {
+            cache = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (dc - 1) * C); ggml_set_name(cache, "cache");
+        }
         ggml_tensor * cat   = ggml_concat(ctx, cs, ggml_transpose(ctx, x), 0);
         ggml_tensor * last  = ggml_view_2d(ctx, cat, dc - 1, C, cat->nb[1], sizeof(float));
         ggml_tensor * cpy   = ggml_cpy(ctx, last, cache);
@@ -8734,7 +8752,14 @@ struct test_arclab_conv_chain : public test_case {
         ggml_tensor * silu  = ggml_silu(ctx, conv);
         ggml_tensor * qk    = ggml_view_2d(ctx, silu, S, H, S * sizeof(float), 0);
         ggml_tensor * l2    = ggml_l2_norm(ctx, qk, 1e-6f);
-        ggml_tensor * out   = ggml_add(ctx, ggml_sum(ctx, cpy), ggml_add(ctx, ggml_sum(ctx, l2), ggml_sum(ctx, silu)));
+        ggml_tensor * out   = gathered ? nullptr :
+            ggml_add(ctx, ggml_sum(ctx, cpy), ggml_add(ctx, ggml_sum(ctx, l2), ggml_sum(ctx, silu)));
+        if (gathered) {
+            // evaluation order of the model: the state store right after the concat, its readers after the chain
+            ggml_tensor * stored = ggml_scale(ctx, ggml_view_1d(ctx, cpy, 0, 0), 2.0f);
+            ggml_tensor * chain  = ggml_add(ctx, ggml_sum(ctx, l2), ggml_sum(ctx, silu));
+            out = ggml_add(ctx, ggml_sum(ctx, stored), ggml_add(ctx, chain, ggml_add(ctx, ggml_sum(ctx, cpy), ggml_sum(ctx, extra))));
+        }
         outs = { cpy, silu, l2 };
         return out;
     }
@@ -17153,8 +17178,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_arclab_glu_rot(4096, 16, 256, seed));
         test_cases.emplace_back(new test_arclab_add_norm_rot(2048, 2, 256, false, seed));
         test_cases.emplace_back(new test_arclab_dn_gates(2048, 32, 2, seed));
-        test_cases.emplace_back(new test_arclab_conv_chain(10240, 128, seed));
-        test_cases.emplace_back(new test_arclab_conv_chain(3072, 64, seed));
+        test_cases.emplace_back(new test_arclab_conv_chain(10240, 128, seed)); test_cases.emplace_back(new test_arclab_conv_chain(10240, 128, seed, true));
+        test_cases.emplace_back(new test_arclab_conv_chain(3072, 64, seed)); test_cases.emplace_back(new test_arclab_conv_chain(3072, 64, seed, true));
     }
     // Block widths above the register path's reach, plus a couple below it as controls. 4096 and
     // 8192 exercise the shared-memory kernel; before it existed the CUDA backend declined them and

@@ -1059,6 +1059,30 @@ static int ggml_cuda_find_node(const ggml_cgraph * cgraph, const ggml_tensor * t
     return -1;
 }
 
+// readers that touch data: upstream's state code leaves an empty view on every gathered state row
+static int ggml_cuda_data_use_count(const ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * t = cgraph->nodes[node_idx];
+    int n = 0;
+    for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * u = cgraph->nodes[j];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (u->src[s] == t && !ggml_is_empty(u)) {
+                ++n;
+            }
+        }
+    }
+    return n;
+}
+
+// the gathered row itself, or the whole-row view upstream's state code puts on top of it
+static const ggml_tensor * ggml_cuda_skip_whole_view(const ggml_tensor * t) {
+    const ggml_tensor * src = t ? t->src[0] : nullptr;
+    if (t && t->op == GGML_OP_VIEW && src && t->data == src->data && ggml_are_same_shape(t, src) && t->nb[1] == src->nb[1]) {
+        return src;
+    }
+    return t;
+}
+
 static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int ic,
                                      ggml_cuda_gdn_conv_plan & p) {
     const int n_nodes = cgraph->n_nodes;
@@ -1068,9 +1092,10 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
         return false;
     }
 
-    // conv state: RESHAPE(GET_ROWS(cache, ids)) of one cache row, [d_conv - 1, C]
+    // conv state: RESHAPE(GET_ROWS(cache, ids)) of one cache row, [d_conv - 1, C], maybe with a view in between
     const ggml_tensor * s0 = cc->src[0];
-    const ggml_tensor * gr = s0 ? s0->src[0] : nullptr;
+    const ggml_tensor * sv = s0 ? s0->src[0] : nullptr;
+    const ggml_tensor * gr = ggml_cuda_skip_whole_view(sv);
     if (!s0 || s0->op != GGML_OP_RESHAPE || s0->type != GGML_TYPE_F32) {
         return false;
     }
@@ -1094,8 +1119,14 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
     }
     const int i_gr = ggml_cuda_find_node(cgraph, gr, 0, ic);
     const int i_s0 = ggml_cuda_find_node(cgraph, s0, i_gr + 1, ic);
-    if (i_gr < 0 || i_s0 < 0 || ggml_node_get_use_count(cgraph, i_gr) != 1 || ggml_node_get_use_count(cgraph, i_s0) != 1) {
+    if (i_gr < 0 || i_s0 < 0 || ggml_cuda_data_use_count(cgraph, i_gr) != 1 || ggml_node_get_use_count(cgraph, i_s0) != 1) {
         return false;
+    }
+    if (sv != gr) {
+        const int i_sv = ggml_cuda_find_node(cgraph, sv, i_gr + 1, i_s0);
+        if (i_sv < 0 || ggml_node_get_use_count(cgraph, i_sv) != 1) {
+            return false;
+        }
     }
 
     // new tokens: [n_t, C] (the transposed projection output), token t of channel c at x + t*nb[0] + c*nb[1]
@@ -1400,7 +1431,8 @@ bool ggml_cuda_try_gdn_conv_gather_skip(ggml_backend_cuda_context & ctx, const g
     const ggml_tensor * gr = cgraph->nodes[node_idx];
     for (int j = node_idx + 1; j < cgraph->n_nodes && j < node_idx + 128; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
-        if (t->op != GGML_OP_CONCAT || t->src[0] == nullptr || t->src[0]->op != GGML_OP_RESHAPE || t->src[0]->src[0] != gr) {
+        if (t->op != GGML_OP_CONCAT || t->src[0] == nullptr || t->src[0]->op != GGML_OP_RESHAPE ||
+                ggml_cuda_skip_whole_view(t->src[0]->src[0]) != gr) {
             continue;
         }
         ggml_cuda_gdn_conv_plan p;
