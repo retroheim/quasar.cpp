@@ -88,6 +88,13 @@ struct llm_build_delta_net_base : public llm_graph_context {
     ggml_tensor * gdn_raw_dt_bias = nullptr;
     ggml_tensor * gdn_raw_a       = nullptr;
 
+    // rollback by replay: the rows of plane 0 (base states) or 1 (record banks) of the ubatch, [n_embd_s, n_seqs]
+    ggml_tensor * build_rpl_rows(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        ssm_states_all,
+            int                  plane,
+            int64_t              n_seqs);
+
     ggml_tensor * build_recurrent_attn(
             llm_graph_input_rs * inp,
             ggml_tensor *        ssm_states_all,

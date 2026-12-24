@@ -361,6 +361,11 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         if (cc >= GGML_CUDA_CC_HOPPER && cc < GGML_CUDA_CC_BLACKWELL) {
             return ne11 <= MMVQ_MAX_BATCH_SIZE;
         }
+        // Same on sm_86: RTX A4000, Bonsai 2 27B, one forward of n = 4 / 5 / 6 / 7 / 8 tokens with PT up to 4 columns
+        // 28 / 74 / 75 / 76 / 77 ms, up to 8 columns 28 / 38 / 42 / 47 / 54 ms.
+        if (cc == GGML_CUDA_CC_AMPERE_GA10X) {
+            return ne11 <= MMVQ_MAX_BATCH_SIZE;
+        }
         return ne11 <= 4;
     }
 #endif
@@ -506,6 +511,16 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         }
     }
     return ne11 <= MMVQ_MAX_BATCH_SIZE;
+}
+
+bool ggml_cuda_should_use_mmvq(const ggml_tensor * src0, const ggml_tensor * src1, int cc) {
+    // The tensor core kernel of PTQ1_0 also takes 9-16 columns of a plain 2D mat-vec. RTX A4000, Bonsai 2 27B, one forward of
+    // n = 9 / 12 / 16 tokens: 81 / 83 / 84 ms with MMQ, 39 / 41 / 45 ms with this kernel.
+    const bool plain_2d = src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
+    if (plain_2d && ggml_cuda_mma_vec(src0->type, cc, src1->ne[1])) {
+        return true;
+    }
+    return ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
 }
 
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
@@ -1735,13 +1750,23 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, const ggml_cuda_q8_1_layout y_layout, cudaStream_t stream) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
 
     // Same layout the caller handed the quantizer. Do not recompute from ncols_dst here:
     // ggml_cuda_mul_mat_vec_q derives the column count as (ids ? ne2 : ne11).
     const bool y_soa = y_layout == GGML_CUDA_Q8_1_SOA_ISUM || y_layout == GGML_CUDA_Q8_1_Q1B;
 
 #if !defined(GGML_USE_HIP)
+#if !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_PQ2_0) {
+        if (y_layout == GGML_CUDA_Q8_1_PT8) {
+            // plain 2D with 4-16 columns on sm_86: the tensor core kernel
+            GGML_ASSERT(!ids && nchannels_dst == 1 && nsamples_dst == 1);
+            using block_t = std::conditional_t<type == GGML_TYPE_PQ2_0, block_pq2_0, block_ptq1_0>;
+            mul_mat_vec_ptq1_0_mma_switch<block_t>(vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst, stream);
+            return;
+        }
+    }
+#endif
     if constexpr (type == GGML_TYPE_PQ2_0) {
         if (y_layout == GGML_CUDA_Q8_1_PQ2) {
             // layout_host only picks PQ2 for plain 2D calls; bias / gate fusion is applied in the kernel's epilogue
@@ -1751,7 +1776,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         }
     }
     if constexpr (type == GGML_TYPE_PTQ1_0) {
-        // plain 2D PTQ1_0 mat-vec with 2-8 columns: dedicated kernel with full lane utilization,
+        // plain 2D PTQ1_0 mat-vec with 2-8 columns (sm_86: 2-3): dedicated kernels with full lane utilization,
         // see mmvq-ptq1_0.cuh. One column takes the SoA path: the K-block-stationary kernel where it
         // applies, otherwise the generic kernel below.
         if (!ids && !y_soa && mul_mat_vec_ptq1_0_pt_switch(vx, vy, fusion, dst, ncols_x, nrows_x, ncols_dst,
@@ -1768,6 +1793,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
 #endif
     }
 #endif
+
+    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -2149,7 +2176,7 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
-// true when a gate (SwiGLU) fused mat-vec with 2..4 columns runs on the dedicated PTQ1_0 kernel: plain 2D weight and output
+// true when a gate (SwiGLU) fused mat-vec with 2..4 (sm_86: 2..16, PQ2_0 4..16) columns runs on a dedicated kernel: plain 2D weight and output
 // (the PT launcher takes neither channels nor samples), K a multiple of 128, shared memory (twice the partials with a gate)
 // within the limit. The graph check and the launcher use the same rule.
 bool ggml_cuda_mmvq_ptq1_0_can_fuse_mc(const ggml_tensor * src0, const ggml_tensor * dst) {
@@ -2157,15 +2184,21 @@ bool ggml_cuda_mmvq_ptq1_0_can_fuse_mc(const ggml_tensor * src0, const ggml_tens
     GGML_UNUSED(src0); GGML_UNUSED(dst);
     return false;
 #else
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
     const int ncols_dst = (int) dst->ne[1];
-    if (src0->type != GGML_TYPE_PTQ1_0 || ncols_dst < 2 || ncols_dst > 4 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+    const bool mma = ggml_cuda_mma_vec(src0->type, cc, ncols_dst);
+    const int max_cols = mma ? GGML_CUDA_MMA_VEC_MAX_COLS : cc == GGML_CUDA_CC_AMPERE_GA10X ? PTQ1_0_PT_MAX_COLS : 4;
+    if ((src0->type != GGML_TYPE_PTQ1_0 && !mma) || ncols_dst < 2 || ncols_dst > max_cols || src0->ne[2] != 1 || src0->ne[3] != 1 ||
         dst->ne[2] != 1 || dst->ne[3] != 1 || src0->ne[0] % QK_PTQ1_0 != 0 || !ptq1_0_pt_enabled()) {
         return false;
     }
-    const int device = ggml_cuda_get_device();
+    if (mma) {
+        return true;
+    }
     // the launcher picks the rows per work item from the compute capability: use the same rule
-    const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, ggml_cuda_info().devices[device].cc, true);
-    const size_t smem = ptq1_0_pt_smem_bytes((int) (src0->ne[0] / QK_PTQ1_0), ncols_dst, (int) src0->ne[1], rows_per_item, true);
+    const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, cc, true);
+    const size_t smem = ptq1_0_pt_smem_bytes((int) (src0->ne[0] / QK_PTQ1_0), ncols_dst, (int) src0->ne[1], rows_per_item, true, cc);
     return smem <= ggml_cuda_info().devices[device].smpb;
 #endif
 }
@@ -2301,7 +2334,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (pre_q8) {
         GGML_ASSERT(pre_q8->layout == y_layout && pre_q8->ne0 == ne10_padded && pre_q8->ncols == ne11 && ne12 == 1 && ne13 == 1);
     }
-    const size_t q8_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    const size_t q8_bytes = ne13*ne12 * ggml_cuda_q8_1_layout_cols(y_layout, ne11)*ne10_padded * sizeof(block_q8_1)/QK8_1;
 
     // Shared-quantize cache: reuse the previous quantization when the same src1 tensor is
     // consumed again in this graph eval with the same layout (see q8_cache in common.cuh).

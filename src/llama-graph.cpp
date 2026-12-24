@@ -665,19 +665,22 @@ void llm_graph_input_rs::set_input_rs(const llama_memory_recurrent_context * mct
         std::vector<int32_t> rows_stage;
         std::vector<int32_t> ctrl_stage;
         std::vector<int64_t> wrow_stage;
-        const bool rows_host = ggml_backend_buffer_is_host(s_rpl_rows->buffer);
+        if (!rpl_in_place) { // not in the graph otherwise
+            const bool rows_host = ggml_backend_buffer_is_host(s_rpl_rows->buffer);
+            if (!rows_host) { rows_stage.resize(s_rpl_rows->ne[0]); }
+            int32_t * rows = rows_host ? (int32_t *) s_rpl_rows->data : rows_stage.data();
+            for (uint32_t i = 0; i < n_rs; ++i) {
+                rows[i] = mctx_cur->rpl_row(i);
+            }
+            if (!rows_host) { ggml_backend_tensor_set(s_rpl_rows, rows_stage.data(), 0, ggml_nbytes(s_rpl_rows)); }
+        }
         const bool ctrl_host = ggml_backend_buffer_is_host(s_rpl_ctrl->buffer);
         const bool wrow_host = ggml_backend_buffer_is_host(s_rpl_wrow->buffer);
-        if (!rows_host) { rows_stage.resize(s_rpl_rows->ne[0]); }
         if (!ctrl_host) { ctrl_stage.resize(s_rpl_ctrl->ne[0]); }
         if (!wrow_host) { wrow_stage.resize(s_rpl_wrow->ne[0]); }
-        int32_t * rows = rows_host ? (int32_t *) s_rpl_rows->data : rows_stage.data();
         int32_t * ctrl = ctrl_host ? (int32_t *) s_rpl_ctrl->data : ctrl_stage.data();
         int64_t * wrow = wrow_host ? (int64_t *) s_rpl_wrow->data : wrow_stage.data();
 
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            rows[i] = mctx_cur->rpl_row(i);
-        }
         for (uint32_t i = 0; i < ubatch->n_seqs; ++i) {
             int32_t n_rec = 0;
             int32_t bank  = 0;
@@ -687,7 +690,6 @@ void llm_graph_input_rs::set_input_rs(const llama_memory_recurrent_context * mct
             wrow[i]       = bank ^ 1;
         }
 
-        if (!rows_host) { ggml_backend_tensor_set(s_rpl_rows, rows_stage.data(), 0, ggml_nbytes(s_rpl_rows)); }
         if (!ctrl_host) { ggml_backend_tensor_set(s_rpl_ctrl, ctrl_stage.data(), 0, ggml_nbytes(s_rpl_ctrl)); }
         if (!wrow_host) { ggml_backend_tensor_set(s_rpl_wrow, wrow_stage.data(), 0, ggml_nbytes(s_rpl_wrow)); }
     }
@@ -727,6 +729,7 @@ bool llm_graph_input_rs::can_reuse_rs(const llama_memory_recurrent_context * mct
     if (s_rpl_ctrl) {
         res &= s_rpl_rows->ne[0] == mctx_cur->get_n_rs();
         res &= s_rpl_ctrl->ne[0] == 2 * params.ubatch.n_seqs;
+        res &= rpl_in_place == mctx_cur->get_rpl_in_place();
     }
 
     return res;
@@ -4665,7 +4668,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->s_rpl_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
         ggml_set_input(inp->s_rpl_rows);
         inp->s_rpl_main  = ggml_view_1d(ctx0, inp->s_rpl_rows, n_seqs, 0);
-        inp->s_rpl_extra = ggml_view_1d(ctx0, inp->s_rpl_rows, n_rs - n_seqs, n_seqs * inp->s_rpl_rows->nb[0]);
+        inp->rpl_in_place = mctx_cur->get_rpl_in_place();
 
         inp->s_rpl_ctrl = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 2 * n_seqs);
         ggml_set_input(inp->s_rpl_ctrl);

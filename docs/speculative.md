@@ -144,6 +144,17 @@ llama-server -m Qwen3-4B.gguf --spec-type draft-mtp-adaptive \
 
 `--spec-draft-n-min-adaptive` must be in `[1, --spec-draft-n-max]`.
 
+### MTP draft length by probability (`--spec-draft-p-stop`)
+
+`--spec-draft-p-stop P` ends a `draft-mtp` draft after the token that brings the product of the draft
+probabilities below `P`, so likely text gets drafts up to `--spec-draft-n-max` and unlikely text gets short ones.
+Recurrent and hybrid targets need equal draft lengths of all slots in one pass, so there the mean of the products
+ends the drafts of all slots together. Drafts with `P` > 0 are not chained (`LLAMA_MTP_CHAIN`).
+
+Bonsai 2 27B PTQ1_0 on an RTX A4000, temperature 1.0, `--spec-draft-sampling probabilistic`, mean of 4 runs with
+one chat: 55.6 t/s with a fixed draft of 3, 62.0 t/s with `--spec-draft-n-max 7 --spec-draft-p-stop 0.45`.
+With two chats the difference was within the noise.
+
 The controller is `common_spec_controller` in `common/speculative-adaptive.h`. It is shared with
 `ngram-mod`'s adaptive draft length and the suffix tree's adaptive `p_min`; each drafter picks a
 policy (hysteresis, geometric, p_min) instead of carrying its own copy.
@@ -374,6 +385,9 @@ Use exactly one of these options:
 --spec-draft-p-min, --draft-p-min       P
                                         minimum speculative decoding probability (greedy) (default: 0.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_MIN)
+--spec-draft-p-stop                     P
+                                        draft-mtp: end the draft after the token that brings the product of the draft probabilities below P, 0 = off (default: 0.00)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_P_STOP)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
                                         (env: LLAMA_ARG_N_GPU_LAYERS_DRAFT)

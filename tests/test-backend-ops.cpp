@@ -1917,7 +1917,11 @@ struct test_case {
         // determine number of runs
         int n_runs;
         bool is_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
-        if (op_flops(out) > 0) {
+        const bool time_graph = run_whole_graph() && ggml_graph_n_nodes(gf) > 1;
+        if (time_graph) {
+            // Repeating only the output node would omit the projections of a fused operation.
+            n_runs = 1;
+        } else if (op_flops(out) > 0) {
             // based on flops
             const uint64_t GFLOP = 1000 * 1000 * 1000;
             const uint64_t target_flops_cpu =   8ULL * GFLOP;
@@ -1983,7 +1987,7 @@ struct test_case {
         double calculated_flops = (op_flops(out) > 0) ? (op_flops(out) * total_runs) / (total_time_us / 1e6) : 0.0;
         double calculated_bandwidth =
             (op_flops(out) == 0) ? total_mem / (total_time_us / 1e6) / 1024.0 / 1024.0 / 1024.0 : 0.0;
-        size_t calculated_memory_kb = op_size(out) / 1024;
+        size_t calculated_memory_kb = (time_graph ? mem : op_size(out)) / 1024;
 
         test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", true, true, "", avg_time_us,
                            calculated_flops, calculated_bandwidth, calculated_memory_kb, total_runs);
@@ -6449,8 +6453,8 @@ struct test_ssm_conv_bias_silu : public test_case {
 
 // The conv chain of a gated delta net layer (n_t tokens of one sequence), as the hybrid models build it:
 // GET_ROWS (conv state row) -> CONCAT with the new tokens -> CPY of the last window back into a cache row (n_rs == 0),
-// or one CPY per rollback snapshot slot (n_rs > 0: 1 + n_rs slots, as llm_build_delta_net_base::build_conv_state writes
-// them), SSM_CONV -> SILU -> L2_NORM of the leading q/k heads of every token. The CUDA backend can run it as one
+// or SET_ROWS of the windows of the last tokens into the rollback slots (n_rs > 0: 1 + n_rs slots, as
+// llm_graph_context::build_conv_state_store writes them), SSM_CONV -> SILU -> L2_NORM of the leading q/k heads of every token. The CUDA backend can run it as one
 // launch (by default; GGML_CUDA_GDN_FUSION=0 disables it); the L2_NORM, the SILU output and the written cache rows are all checked.
 struct test_gdn_conv_chain : public test_case {
     const int64_t d_conv;
@@ -6499,19 +6503,25 @@ struct test_gdn_conv_chain : public test_case {
         ggml_tensor * xt = ggml_transpose(ctx, ggml_reshape_3d(ctx, x, n_ch, n_t, 1));
         ggml_tensor * conv_input = ggml_concat(ctx, state, xt, 0);
 
-        const int64_t K = n_rs + 1;
-        std::vector<ggml_tensor *> cpys;
-        for (int64_t t = n_rs == 0 ? K : 1; t <= K; ++t) {
-            const int64_t s_idx = n_rs == 0 ? n_t : std::max<int64_t>(0, n_t - K + t);
-            const int64_t row   = n_rs == 0 ? dst_row : (K - t) * mem_size + dst_row;
-            ggml_tensor * last = ggml_view_3d(ctx, conv_input, d_conv - 1, n_ch, 1, conv_input->nb[1],
-                                              conv_input->nb[2], ggml_row_size(conv_input->type, s_idx));
-            ggml_tensor * upd = ggml_view_2d(ctx, cache, (d_conv - 1) * n_ch, 1, cache->nb[1], row * cache->nb[1]);
-            ggml_tensor * cpy = ggml_cpy(ctx, last, upd);
-            if (gf) {
-                ggml_build_forward_expand(gf, cpy);
-            }
-            cpys.push_back(cpy);
+        ggml_tensor * store;
+        if (n_rs == 0) {
+            ggml_tensor * last = ggml_view_3d(ctx, conv_input, d_conv - 1, n_ch, 1, conv_input->nb[1], conv_input->nb[2],
+                                              ggml_row_size(conv_input->type, n_t));
+            store = ggml_cpy(ctx, last, ggml_view_2d(ctx, cache, (d_conv - 1) * n_ch, 1, cache->nb[1], dst_row * cache->nb[1]));
+        } else {
+            const int64_t K  = n_rs + 1;
+            const int64_t kw = std::min(n_t, K);
+            ggml_tensor * order = ggml_scale_bias(ctx, ggml_arange(ctx, 0.0f, (float) K, 1.0f), -1.0f, (float) (K - 1));
+            order = ggml_cast(ctx, order, GGML_TYPE_I32);
+            order = ggml_view_1d(ctx, order, kw, ggml_row_size(GGML_TYPE_I32, K - kw));
+            ggml_tensor * windows = ggml_view_4d(ctx, conv_input, d_conv - 1, kw, n_ch, 1, ggml_element_size(conv_input),
+                                                 conv_input->nb[1], conv_input->nb[2], ggml_row_size(conv_input->type, n_t - (kw - 1)));
+            ggml_tensor * slots = ggml_view_4d(ctx, cache, d_conv - 1, K, n_ch, 1, mem_size * cache->nb[1],
+                                               ggml_row_size(cache->type, d_conv - 1), cache->nb[1], dst_row * cache->nb[1]);
+            store = ggml_set_rows(ctx, slots, windows, order);
+        }
+        if (gf) {
+            ggml_build_forward_expand(gf, store);
         }
 
         ggml_tensor * y  = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_input, w));
@@ -6520,17 +6530,17 @@ struct test_gdn_conv_chain : public test_case {
         ggml_tensor * out = ggml_l2_norm(ctx, qk, 1e-6f);
         ggml_set_name(out, "out");
 
-        outs = { out, y };
-        outs.insert(outs.end(), cpys.begin(), cpys.end());
+        outs = { out, y, store };
         return out;
     }
 
+    // the inputs only: the rollback windows are an overlapping view
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != NULL) {
+                continue;
+            }
             if (t->type == GGML_TYPE_I32) {
-                if (ggml_is_view_op(t->op)) {
-                    continue;
-                }
                 const int32_t row = src_row;
                 ggml_backend_tensor_set(t, &row, 0, sizeof(row));
             } else {
@@ -17090,9 +17100,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // the same with PQ2_0 consumers: q8_1 quantized in the fused kernel (1 column: AoS, 3-8 columns: PQ2 layout)
+    // the same with PQ2_0 consumers: q8_1 quantized in the fused kernel (1 column: AoS, 3-8 columns: PQ2 layout, 4-16 on sm_86: PT8)
     for (int64_t n : {1024, 4096}) {
-        for (int64_t n_tokens : {1, 2, 4, 8, 9}) {
+        for (int64_t n_tokens : {1, 2, 4, 8, 9, 16}) {
             test_cases.emplace_back(new test_add_rms_norm_fwht(n, n_tokens, GGML_TYPE_PQ2_0));
             test_cases.emplace_back(new test_rms_norm_fwht_lookahead(n, n_tokens, GGML_TYPE_PQ2_0));
         }
@@ -17133,7 +17143,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // ARC-LAB fusion tests (arctune): Bonsai 27B shapes and token counts, 3 seeds each
     for (int seed = 0; seed < 3; ++seed) {
-        for (int64_t M : {1, 4, 5, 8}) {
+        for (int64_t M : {1, 4, 5, 8, 12}) {
             test_cases.emplace_back(new test_arclab_glu_rot(17408, M, 512, seed));
             test_cases.emplace_back(new test_arclab_add_norm_rot(5120, M, 512, false, seed));
             test_cases.emplace_back(new test_arclab_dn_gates(5120, 48, M, seed));
@@ -17318,7 +17328,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 10240, n, 5120,  {1, 1}, {1, 1}));
     }
 
-    // GGML_CUDA_PTQ1_J128 (Hopper) and GGML_CUDA_J128_ADA (Ada): the J=128 MMQ kernel needs a row count that is a
+    // GGML_CUDA_PTQ1_J128 (Hopper, sm_86) and GGML_CUDA_J128_ADA (Ada): the J=128 MMQ kernel needs a row count that is a
     // multiple of 128, K a multiple of 256, no batch dims and an MMQ-sized column count. None of the PTQ1_0 cases above
     // has 128-aligned rows, so they never reach it. Bonsai 2 projection widths, full and partial 128-column tiles.
     for (ggml_type t : {GGML_TYPE_PTQ1_0, GGML_TYPE_PQ2_0}) {
@@ -17326,12 +17336,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256,  n, 1024, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 1024, n, 5120, {1, 1}, {1, 1}));
         }
+        // 48 tiles of 128 x 128: one block per tile on a 48 SM GPU, the shapes above split the tiles between blocks
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 1536, 512, 1024, {1, 1}, {1, 1}));
     }
 
     // PTQ1_0 at 9-16 rows (the mul_mm cut-off on Metal) and a row count that is not a multiple of the 4-row group
     for (int64_t n = 9; n <= 16; ++n) {
         for (int64_t k : {1024, 5120}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 67, n, k, {1, 1}, {1, 1}));
+        }
+    }
+    // PQ2_0 around the 4-16 columns of the CUDA tensor core mat-vec (sm_86), K from one block, with and without a multiple of 512
+    for (int64_t n : {3, 4, 5, 8, 9, 13, 16, 17}) {
+        for (int64_t k : {128, 384, 640, 5120}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PQ2_0, GGML_TYPE_F32, 67, n, k, {1, 1}, {1, 1}));
         }
     }
 
@@ -19321,6 +19339,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO5_0));
         }
     }
+    // 5-17 tokens with a turbo6 K: 5-16 on the fused 8x8 tiles on sm_86, 17 and GQA 4 on the F16 conversion
+    for (ggml_type type_V : { GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO6_0 }) {
+        for (int nb : { 5, 8, 9, 16, 17 }) {
+            for (int nr : { 4, 6, 8 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {nr, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO6_0, type_V));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 113, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO6_0, type_V));
+        }
+    }
     // turbo6_0 / turbo5_0 against non-turbo partners (no fused instances), and turbo pairs at GQA 1
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO6_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {1, 1}, 512, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_TURBO6_0));
@@ -19556,6 +19583,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n_slices : {1, 3, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, n_slices, type_KV));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
+        }
+    }
+    // decode with turbo K/V: the fused CUDA kernels read the listed rows in place, up to 4 tokens per slice (8 with a turbo6 K)
+    for (ggml_type type_KV : {GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO5_0, GGML_TYPE_TURBO6_0}) {
+        for (int64_t nb : {1, 2, 4, 5, 8}) {
+            for (int64_t n_slices : {1, 3}) {
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 6, 4096, 1280, nb, n_slices, type_KV));
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000,  256, nb, n_slices, type_KV));
+            }
         }
     }
     // QSA prefill: a few tokens per slice over their group's cells
@@ -19925,23 +19961,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 1, 64, k,
             false, 1, 1, false, false, true, false, {1, 1}));
     }
-    // gate fused PTQ1_0 mat-vec with 2 to 4 columns
-    for (int64_t m : {2, 3, 4}) {
-        for (int64_t k : {512, 5120}) {
-            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, m, 100, k,
-                false, 1, 1, false, false, true, false, {1, 1}));
+    // gate fused PTQ1_0 and PQ2_0 mat-vec with 2 to 16 columns
+    for (ggml_type t : {GGML_TYPE_PTQ1_0, GGML_TYPE_PQ2_0}) {
+        for (int64_t m : {2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17}) {
+            for (int64_t k : {512, 5120}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(t, GGML_GLU_OP_SWIGLU, m, 100, k,
+                    false, 1, 1, false, false, true, false, {1, 1}));
+            }
         }
     }
-    // the other GLU ops of the 2..4 column kernel
+    // the other GLU ops of the multi-column kernel
     for (ggml_glu_op op : {GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP}) {
-        for (int64_t m : {2, 3, 4}) {
+        for (int64_t m : {2, 3, 4, 8, 12}) {
             test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, op, m, 100, 512,
                 false, 1, 1, false, false, true, false, {1, 1}));
         }
     }
-    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 3, 17408, 5120,
-        false, 1, 1, false, false, true, false, {1, 1}));
+    for (int64_t m : {3, 6, 8, 12, 16}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, m, 17408, 5120,
+            false, 1, 1, false, false, true, false, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 3, 5120, 17408,
+        false, 1, 1, false, false, true, false, {1, 1}));
+    // bias and gate with several columns, K with and without a multiple of 512
+    for (ggml_type t : {GGML_TYPE_PTQ1_0, GGML_TYPE_PQ2_0}) {
+        for (int64_t m : {3, 8, 11}) {
+            for (int64_t k : {640, 5120}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(t, GGML_GLU_OP_SWIGLU, m, 100, k,
+                    false, 1, 1, false, true, true, false, {1, 1}));
+            }
+        }
+    }
+
+    // Bonsai 27B decode uses one input column and 17408 output rows.
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 1, 17408, 5120,
         false, 1, 1, false, false, true, false, {1, 1}));
 
     // PTQ1_0 one-column K-block-stationary mat-vec (CUDA, Hopper): at least 4096 rows with a row tail,
@@ -20422,6 +20475,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PQ2_0, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PQ2_0, GGML_TYPE_F32, 5120, n, 17408, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PQ2_0, GGML_TYPE_F32, 10240, n, 5120, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PQ2_0, GGML_TYPE_F32, 248320, n, 5120, {1, 1}, {1, 1}));
         // same sweep for PTQ1_0
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, 5120, n, 17408, {1, 1}, {1, 1}));
@@ -20836,8 +20890,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     // ARC-LAB: Bonsai 2 27B fused FFN gate/up + SwiGLU (PTQ1_0) at decode / MTP-verify batch sizes
-    for (int bs : {1, 4}) {
-        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 17408, bs, 5120,
+    for (int bs : {1, 4, 5, 6, 8}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, bs, 17408, 5120,
                                                             false, 1, 1, false, false, true, false, {1, 1}));
     }
     // Ternary Bonsai 2 27B (qwen35, PTQ1_0) projections at speculative-decoding batch sizes
@@ -21128,6 +21182,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                     }
                 }
             }
+        }
+    }
+
+    // the same for MTP verification with 24 heads on 4 KV heads (Bonsai 2 27B)
+    for (int kv : { 2048, 32768 }) {
+        for (int nb : { 1, 4, 8 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO4_0));
         }
     }
 

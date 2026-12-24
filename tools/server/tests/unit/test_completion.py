@@ -1069,6 +1069,45 @@ def test_completion_checkpoint_hybrid_swa():
     assert_same_output(actual, expected)
 
 
+# --cache-reuse shifts the KV cells, but a recurrent state cannot be shifted: the checkpoints past the common prefix
+# still hold the state of the removed tokens and must not be restored
+def test_completion_checkpoint_after_cache_reuse():
+    global server
+    server = ServerPreset.tinylfm3omni()
+    server.no_mmproj = True
+    server.swa_full = True
+    server.n_slots = 1
+    server.n_batch = 16
+    server.n_ubatch = 1
+    server.cache_ram = 0
+    server.temperature = 0.0
+    server.start()
+
+    def complete(prompt, **kwargs):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 4,
+            "n_probs": 5,
+            "return_tokens": True,
+            **kwargs,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    prefix  = [1000 + i for i in range(40)]
+    removed = [3000, 3001]
+    chunk   = [2000 + i for i in range(60)]
+    suffix  = [5000 + i for i in range(20)]
+
+    expected = complete(prefix + chunk + suffix, cache_prompt=False)
+    complete(prefix + removed + chunk, cache_prompt=True)
+    actual = complete(prefix + chunk + suffix, cache_prompt=True, n_cache_reuse=16)
+
+    assert actual["tokens"] == expected["tokens"]
+    lps = [[p["logprob"] for p in body["completion_probabilities"][0]["top_logprobs"]] for body in (actual, expected)]
+    assert lps[0] == pytest.approx(lps[1], abs=1e-3)
+
+
 # the prompt cache has to be consulted even when the selected slot already holds a usable prefix, and even when the slot was picked by id
 # ref: https://github.com/ggml-org/llama.cpp/issues/28139
 # ref: https://github.com/ggml-org/llama.cpp/issues/28276

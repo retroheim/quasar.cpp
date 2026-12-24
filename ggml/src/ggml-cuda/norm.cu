@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "fwht.cuh"
+#include "unary.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -1004,7 +1005,7 @@ void ggml_cuda_op_add_rms_norm_fused(
 // quantize_q8_1<layout>, so the q8_1 rows are bit-identical to quantizing the F32 result. dst then holds the q8_1 rows
 // (N/32 block_q8_1 per row, the row width needs no padding). ggml_cuda_norm_fwht_q8_prepare lets a single-row q8_1
 // output overlap a and b because every load of a and b happens before the first block_reduce: keep it that way.
-template <int N, int B, bool has_add, bool q8, ggml_cuda_q8_1_layout layout>
+template <int N, int B, bool has_add, bool q8, ggml_cuda_q8_1_layout layout, bool vec_norm = false>
 static __global__ void __launch_bounds__(1024, 1) add_rms_norm_fwht_f32(
         const float * a, const float * b, const float * weight, const float * signs,
         float * sum, float * normed, void * dst_ptr, const float eps, const float fwht_scale) {
@@ -1035,30 +1036,55 @@ static __global__ void __launch_bounds__(1024, 1) add_rms_norm_fwht_f32(
         ggml_cuda_pdl_sync();
     }
 
-    float x[NE];
     float tmp = 0.0f;
+    float scale = 0.0f;
+    float x[NE];
+    if constexpr (!has_add && vec_norm) {
+        constexpr int VPT4 = (N/4 + NT - 1) / NT;
 #pragma unroll
-    for (int i = 0; i < NE; ++i) {
-        const int col = i*NT + tid;
-        float xi;
-        if constexpr (has_add) {
-            xi = __fadd_rn(a[col], b[col]);
-            sum[col] = xi;
-        } else {
-            xi = a[col];
+        for (int k = 0; k < VPT4; ++k) {
+            const int i4 = tid + k*NT;
+            if (i4 < N/4) {
+                const float4 v = ((const float4 *) a)[i4];
+                ((float4 *) s_fwht)[i4] = v;
+                tmp = __fadd_rn(tmp, rms_norm_sumsq4(v));
+            }
         }
-        x[i] = xi;
-        tmp += xi*xi;
-    }
+        tmp = block_reduce<block_reduce_method::SUM, NT>(tmp, s_sum);
+        scale = rms_norm_row_scale(tmp, N, eps);
+#pragma unroll
+        for (int i = 0; i < NE; ++i) {
+            x[i] = s_fwht[i*NT + tid];
+        }
+        __syncthreads();
+    } else {
+#pragma unroll
+        for (int i = 0; i < NE; ++i) {
+            const int col = i*NT + tid;
+            float xi;
+            if constexpr (has_add) {
+                xi = __fadd_rn(a[col], b[col]);
+                sum[col] = xi;
+            } else {
+                xi = a[col];
+            }
+            x[i] = xi;
+            tmp += xi*xi;
+        }
 
-    tmp = block_reduce<block_reduce_method::SUM, NT>(tmp, s_sum);
-    const float scale = rsqrtf(tmp/N + eps);
+        tmp = block_reduce<block_reduce_method::SUM, NT>(tmp, s_sum);
+        scale = rsqrtf(tmp/N + eps);
+    }
 
     float reg[NE];
 #pragma unroll
     for (int i = 0; i < NE; ++i) {
         const int col = i*NT + tid;
-        reg[i]  = scale*x[i]*weight[col];
+        if constexpr (!has_add && vec_norm) {
+            reg[i] = __fmul_rn(__fmul_rn(scale, x[i]), weight[col]);
+        } else {
+            reg[i] = scale*x[i]*weight[col];
+        }
         if (normed) {
             normed[col] = reg[i];
         }
@@ -1075,13 +1101,15 @@ static __global__ void __launch_bounds__(1024, 1) add_rms_norm_fwht_f32(
             dst[i*NT + tid] = reg[i];
         }
     } else {
-        static_assert(layout == GGML_CUDA_Q8_1_AOS || layout == GGML_CUDA_Q8_1_PQ2, "unsupported q8_1 layout");
+        static_assert(layout == GGML_CUDA_Q8_1_AOS || layout == GGML_CUDA_Q8_1_PQ2 || layout == GGML_CUDA_Q8_1_PT || layout == GGML_CUDA_Q8_1_PT8,
+                      "unsupported q8_1 layout");
         char * ycol = (char *) dst_ptr + row*(N/QK8_1)*sizeof(block_q8_1);
         const int iqs = lane % QK8_1;
 #pragma unroll
         for (int i = 0; i < NE; ++i) {
             const float xi = reg[i];
-            const int   kb = (i*NT + tid) / QK8_1;
+            const int   i0 = i*NT + tid;
+            const int   kb = i0 / QK8_1;
 
             float amax = fabsf(xi);
             float bsum = xi;
@@ -1091,9 +1119,171 @@ static __global__ void __launch_bounds__(1024, 1) add_rms_norm_fwht_f32(
             const float  d = amax / 127.0f;
             const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
 
-            if constexpr (layout == GGML_CUDA_Q8_1_PQ2) {
+            if constexpr (layout == GGML_CUDA_Q8_1_PT || layout == GGML_CUDA_Q8_1_PT8) {
+                ggml_cuda_q8_1_pt_store<layout>(dst_ptr, row, N, i0, q, d);
+            } else if constexpr (layout == GGML_CUDA_Q8_1_PQ2) {
                 const int e = iqs;
                 ((int8_t *) ycol)[kb*QK8_1 + (e / 16)*16 + (e % 4)*4 + (e % 16)/4] = q;
+                int isum = q;
+                isum = warp_reduce_sum<QK8_1>(isum);
+                if (iqs == 0) {
+                    ((half2 *) (ycol + N))[kb] = make_half2(__float2half(d), __short_as_half((short) isum));
+                }
+            } else {
+                block_q8_1 * y = (block_q8_1 *) ycol + kb;
+                y->qs[iqs] = q;
+                if (iqs == 0) {
+                    y->ds = make_half2(d, bsum);
+                }
+            }
+        }
+    }
+}
+
+// Multi-CTA variant for N > B (e.g. N = 5120, B = 1024 -> 5 CTAs of 256 threads per row).
+// Each CTA computes the identical 32-warp row RMS scale from L2 and transforms/quantizes its B-element segment.
+template <int N, int B, bool has_add, bool q8, ggml_cuda_q8_1_layout layout, bool vec_norm = false>
+static __global__ void __launch_bounds__(B / 4, 4) add_rms_norm_fwht_multicta_f32(
+        const float * a, const float * b, const float * weight, const float * signs,
+        float * sum, float * normed, void * dst_ptr, const float eps, const float fwht_scale) {
+    static_assert((B == 512 || B == 1024) && N > B && N % B == 0 && N % 1024 == 0, "bad multicta norm+fwht shape");
+    constexpr int NT        = B / 4;
+    constexpr int NE_BLK    = 4;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32, "expected 32-lane warps");
+
+    __shared__ float s_sum[32];
+    __shared__ float s_fwht[B];
+
+    if constexpr (N == 5120) {
+        ggml_cuda_pdl_lc();
+    }
+
+    const int     blk  = (int) blockIdx.x;
+    const int64_t row  = blockIdx.y;
+    const int     tid  = threadIdx.x;
+    const int     warp = tid / warp_size;
+    const int     lane = tid % warp_size;
+
+    a += row * N;
+    if constexpr (has_add) {
+        b   += row * N;
+        sum += row * N;
+    }
+    if (normed) {
+        normed += row * N;
+    }
+
+    if constexpr (N == 5120) {
+        ggml_cuda_pdl_sync();
+    }
+
+    float scale = 0.0f;
+    if constexpr (!has_add && vec_norm) {
+        constexpr int VPT4 = (N / 4 + 1024 - 1) / 1024;
+#pragma unroll
+        for (int vw = warp; vw < 32; vw += NT / warp_size) {
+            const int vtid = vw * warp_size + lane;
+            float vtmp = 0.0f;
+#pragma unroll
+            for (int k = 0; k < VPT4; ++k) {
+                const int i4 = vtid + k * 1024;
+                if (i4 < N / 4) {
+                    const float4 v = ((const float4 *) a)[i4];
+                    vtmp = __fadd_rn(vtmp, rms_norm_sumsq4(v));
+                }
+            }
+            s_sum[vw] = warp_reduce_sum<warp_size>(vtmp);
+        }
+        __syncthreads();
+        if (warp == 0) {
+            s_sum[0] = warp_reduce_sum<warp_size>(s_sum[lane]);
+        }
+        __syncthreads();
+        scale = rms_norm_row_scale(s_sum[0], N, eps);
+    } else {
+        constexpr int NE1024 = N / 1024;
+#pragma unroll
+        for (int vw = warp; vw < 32; vw += NT / warp_size) {
+            const int vtid = vw * warp_size + lane;
+            float vtmp = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NE1024; ++i) {
+                const int col = i * 1024 + vtid;
+                float xi;
+                if constexpr (has_add) {
+                    xi = __fadd_rn(a[col], b[col]);
+                } else {
+                    xi = a[col];
+                }
+                vtmp += xi * xi;
+            }
+            s_sum[vw] = warp_reduce_sum<warp_size>(vtmp);
+        }
+        __syncthreads();
+        if (warp == 0) {
+            s_sum[0] = warp_reduce_sum<warp_size>(s_sum[lane]);
+        }
+        __syncthreads();
+        scale = rsqrtf(s_sum[0] / N + eps);
+    }
+
+    const int base = blk * B;
+    float reg[NE_BLK];
+#pragma unroll
+    for (int i = 0; i < NE_BLK; ++i) {
+        const int col = base + i * NT + tid;
+        float xi;
+        if constexpr (has_add) {
+            xi = __fadd_rn(a[col], b[col]);
+            sum[col] = xi;
+        } else {
+            xi = a[col];
+        }
+        if constexpr (!has_add && vec_norm) {
+            reg[i] = __fmul_rn(__fmul_rn(scale, xi), weight[col]);
+        } else {
+            reg[i] = scale * xi * weight[col];
+        }
+        if (normed) {
+            normed[col] = reg[i];
+        }
+        reg[i]  = reg[i] * fwht_scale;
+        reg[i] *= signs[col];
+    }
+
+    ggml_cuda_fwht_block_butterfly<B, NT>(reg, s_fwht, tid, lane);
+
+    if constexpr (!q8) {
+        float * dst = (float *) dst_ptr + row * N;
+#pragma unroll
+        for (int i = 0; i < NE_BLK; ++i) {
+            dst[base + i * NT + tid] = reg[i];
+        }
+    } else {
+        static_assert(layout == GGML_CUDA_Q8_1_AOS || layout == GGML_CUDA_Q8_1_PQ2 || layout == GGML_CUDA_Q8_1_PT || layout == GGML_CUDA_Q8_1_PT8,
+                      "unsupported q8_1 layout");
+        char * ycol = (char *) dst_ptr + row * (N / QK8_1) * sizeof(block_q8_1);
+        const int iqs = lane % QK8_1;
+#pragma unroll
+        for (int i = 0; i < NE_BLK; ++i) {
+            const float xi = reg[i];
+            const int   i0 = base + i * NT + tid;
+            const int   kb = i0 / QK8_1;
+
+            float amax = fabsf(xi);
+            float bsum = xi;
+            amax = warp_reduce_max<QK8_1>(amax);
+            bsum = warp_reduce_sum<QK8_1>(bsum);
+
+            const float  d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+            if constexpr (layout == GGML_CUDA_Q8_1_PT || layout == GGML_CUDA_Q8_1_PT8) {
+                ggml_cuda_q8_1_pt_store<layout>(dst_ptr, row, N, i0, q, d);
+            } else if constexpr (layout == GGML_CUDA_Q8_1_PQ2) {
+                const int e = iqs;
+                ((int8_t *) ycol)[kb * QK8_1 + (e / 16) * 16 + (e % 4) * 4 + (e % 16) / 4] = q;
                 int isum = q;
                 isum = warp_reduce_sum<QK8_1>(isum);
                 if (iqs == 0) {
@@ -1140,21 +1330,62 @@ void ggml_cuda_op_add_rms_norm_fwht_fused(
     cudaStream_t stream = ctx.stream();
     float * normed_d = normed ? (float *) normed->data : nullptr;
     void * out = q8 ? q8 : dst->data;
+    const bool vec_norm = !add && rms_norm_vector_enabled() && ncols <= 16384 &&
+                          ggml_cuda_is_aligned(a, 16) && ggml_cuda_is_aligned(weight, 16) &&
+                          ((uintptr_t) (normed ? normed->data : rms_norm->data) % 16 == 0);
+    static const bool multicta_enabled = getenv("GGML_CUDA_NORM_FWHT_MULTICTA") == nullptr ||
+                                         atoi(getenv("GGML_CUDA_NORM_FWHT_MULTICTA")) != 0;
+    const size_t row_bytes = (size_t) nrows * ncols * sizeof(float);
+    const size_t out_bytes = q8 ? (size_t) (ggml_cuda_q8_1_layout_cols(q8_layout, nrows) * ncols) * sizeof(block_q8_1) / QK8_1 : row_bytes;
+    auto disjoint = [](const void * p0, size_t s0, const void * p1, size_t s1) {
+        return !p0 || !p1 || (const char *) p0 + s0 <= (const char *) p1 || (const char *) p1 + s1 <= (const char *) p0;
+    };
+    const bool multicta_use = multicta_enabled && (blk == 512 || blk == 1024) && ncols > blk &&
+                              disjoint(out, out_bytes, a->data, row_bytes) &&
+                              (!b || disjoint(out, out_bytes, b->data, row_bytes)) &&
+                              disjoint(normed_d, row_bytes, a->data, row_bytes) &&
+                              (!b || disjoint(normed_d, row_bytes, b->data, row_bytes)) &&
+                              (!add || (disjoint(add->data, row_bytes, a->data, row_bytes) &&
+                                        disjoint(add->data, row_bytes, b->data, row_bytes)));
 #define ARF_ARGS(ADD)                                                                               \
     (const float *) a->data, ADD ? (const float *) b->data : nullptr, (const float *) weight->data, \
         (const float *) signs->data, ADD ? (float *) add->data : nullptr, normed_d, out, eps, fwht_scale
-#define ARF_LAUNCH(NN, BB, ADD, Q8, L)                                                                       \
-    do {                                                                                                     \
-        if constexpr (NN == 5120) {                                                                          \
-            const ggml_cuda_kernel_launch_params lp(dim3((unsigned) nrows), dim3(1024), 0, stream);          \
-            ggml_cuda_kernel_launch(add_rms_norm_fwht_f32<NN, BB, ADD, Q8, L>, lp, ARF_ARGS(ADD));           \
-        } else {                                                                                             \
-            add_rms_norm_fwht_f32<NN, BB, ADD, Q8, L><<<(unsigned) nrows, 1024, 0, stream>>>(ARF_ARGS(ADD)); \
-        }                                                                                                    \
+#define ARF_LAUNCH_V(NN, BB, ADD, Q8, L, VEC)                                                                       \
+    do {                                                                                                            \
+        if constexpr ((BB == 512 || BB == 1024) && NN > BB) {                                                       \
+            if (multicta_use) {                                                                                     \
+                const ggml_cuda_kernel_launch_params lp(                                                            \
+                    dim3((unsigned) (NN / BB), (unsigned) nrows, 1), dim3((unsigned) (BB / 4), 1, 1), 0, stream);   \
+                ggml_cuda_kernel_launch(add_rms_norm_fwht_multicta_f32<NN, BB, ADD, Q8, L, VEC>, lp, ARF_ARGS(ADD));\
+                break;                                                                                              \
+            }                                                                                                       \
+        }                                                                                                           \
+        if constexpr (NN == 5120) {                                                                                 \
+            const ggml_cuda_kernel_launch_params lp(dim3((unsigned) nrows), dim3(1024), 0, stream);                 \
+            ggml_cuda_kernel_launch(add_rms_norm_fwht_f32<NN, BB, ADD, Q8, L, VEC>, lp, ARF_ARGS(ADD));             \
+        } else {                                                                                                    \
+            add_rms_norm_fwht_f32<NN, BB, ADD, Q8, L, VEC><<<(unsigned) nrows, 1024, 0, stream>>>(ARF_ARGS(ADD));   \
+        }                                                                                                           \
+    } while (0)
+#define ARF_LAUNCH(NN, BB, ADD, Q8, L)                     \
+    do {                                                   \
+        if constexpr (!ADD) {                              \
+            if (vec_norm) {                                \
+                ARF_LAUNCH_V(NN, BB, ADD, Q8, L, true);    \
+            } else {                                       \
+                ARF_LAUNCH_V(NN, BB, ADD, Q8, L, false);   \
+            }                                              \
+        } else {                                           \
+            ARF_LAUNCH_V(NN, BB, ADD, Q8, L, false);       \
+        }                                                  \
     } while (0)
 #define ARF_CASE_ADD(NN, BB, ADD) \
     if (!q8) { \
         ARF_LAUNCH(NN, BB, ADD, false, GGML_CUDA_Q8_1_AOS); \
+    } else if (q8_layout == GGML_CUDA_Q8_1_PT) { \
+        ARF_LAUNCH(NN, BB, ADD, true, GGML_CUDA_Q8_1_PT); \
+    } else if (q8_layout == GGML_CUDA_Q8_1_PT8) { \
+        ARF_LAUNCH(NN, BB, ADD, true, GGML_CUDA_Q8_1_PT8); \
     } else if (q8_layout == GGML_CUDA_Q8_1_PQ2) { \
         ARF_LAUNCH(NN, BB, ADD, true, GGML_CUDA_Q8_1_PQ2); \
     } else { \
@@ -1182,7 +1413,272 @@ void ggml_cuda_op_add_rms_norm_fwht_fused(
 #undef ARF_CASE_B
 #undef ARF_CASE_ADD
 #undef ARF_LAUNCH
+#undef ARF_LAUNCH_V
 #undef ARF_ARGS
+}
+
+#if !defined(GGML_USE_HIP)
+template <int B, ggml_cuda_q8_1_layout layout>
+static __global__ void __launch_bounds__(B / 4, B == 512 ? 4 : 2) rms_norm_swiglu_fwht_q8_f32(
+        const float * x, const float * norm_w, const float * gate_z, const float * signs,
+        void * vy, const int64_t K, const int64_t z_s2, const float eps, const float fwht_scale,
+        const int perm_nk, const int perm_rep) {
+    static_assert(B == 512 || B == 1024, "expected 512 or 1024 FWHT block");
+    constexpr int NT            = B / 4;
+    constexpr int NE            = 4;
+    constexpr int HEAD_DIM      = 128;
+    constexpr int HEADS_PER_BLK = B / HEAD_DIM;
+    constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32, "expected 32-lane warps");
+
+    __shared__ float s_fwht[B];
+
+    ggml_cuda_pdl_lc();
+
+    const int64_t blk  = blockIdx.x;
+    const int64_t row  = blockIdx.y;
+    const int     tid  = threadIdx.x;
+    const int     warp = tid / warp_size;
+    const int     lane = tid % warp_size;
+
+    const int64_t h_out = blk * HEADS_PER_BLK + warp;
+    const int64_t h_in  = perm_rep > 1 ? (h_out % perm_rep) * perm_nk + (h_out / perm_rep) : h_out;
+    const int64_t xoff  = row * K    + h_in * HEAD_DIM;
+    const int64_t zoff  = row * z_s2 + h_in * HEAD_DIM;
+
+    ggml_cuda_pdl_sync();
+
+    const float4 xs = ((const float4 *) (x + xoff))[lane];
+    const float4 mw = ((const float4 *) norm_w)[lane];
+    float tmp = rms_norm_sumsq4(xs);
+    tmp = warp_reduce_sum<warp_size>(tmp);
+    const float rscale = rms_norm_row_scale(tmp, HEAD_DIM, eps);
+
+    const float4 gz = ((const float4 *) (gate_z + zoff))[lane];
+    const int    s4 = warp * HEAD_DIM + 4 * lane;
+    s_fwht[s4 + 0] = ggml_cuda_op_silu_single(gz.x) * __fmul_rn(__fmul_rn(rscale, xs.x), mw.x);
+    s_fwht[s4 + 1] = ggml_cuda_op_silu_single(gz.y) * __fmul_rn(__fmul_rn(rscale, xs.y), mw.y);
+    s_fwht[s4 + 2] = ggml_cuda_op_silu_single(gz.z) * __fmul_rn(__fmul_rn(rscale, xs.z), mw.z);
+    s_fwht[s4 + 3] = ggml_cuda_op_silu_single(gz.w) * __fmul_rn(__fmul_rn(rscale, xs.w), mw.w);
+    __syncthreads();
+
+    const int64_t base = blk * B;
+    float reg[NE];
+#pragma unroll
+    for (int i = 0; i < NE; ++i) {
+        reg[i] = (s_fwht[i * NT + tid] * fwht_scale) * signs[base + i * NT + tid];
+    }
+    __syncthreads();
+
+    ggml_cuda_fwht_block_butterfly<B, NT>(reg, s_fwht, tid, lane);
+
+    const int iqs = lane % QK8_1;
+#pragma unroll
+    for (int i = 0; i < NE; ++i) {
+        const float   xi = reg[i];
+        const int64_t i0 = base + i * NT + tid;
+
+        float amax = fabsf(xi);
+        float bsum = xi;
+        amax = warp_reduce_max<QK8_1>(amax);
+        bsum = warp_reduce_sum<QK8_1>(bsum);
+
+        const float  d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+        if constexpr (layout == GGML_CUDA_Q8_1_PT || layout == GGML_CUDA_Q8_1_PT8) {
+            ggml_cuda_q8_1_pt_store<layout>(vy, row, K, i0, q, d);
+        } else if constexpr (layout == GGML_CUDA_Q8_1_PQ2) {
+            char *        ycol = (char *) vy + row * (K * 9 / 8);
+            const int64_t kb   = i0 / QK8_1;
+            const int     e    = iqs;
+            ((int8_t *) ycol)[kb * QK8_1 + (e / 16) * 16 + (e % 4) * 4 + (e % 16) / 4] = q;
+
+            int isum = q;
+            isum = warp_reduce_sum<QK8_1>(isum);
+            if (iqs == 0) {
+                ((half2 *) (ycol + K))[kb] = make_half2(__float2half(d), __short_as_half((short) isum));
+            }
+        } else {
+            block_q8_1 *  y  = (block_q8_1 *) vy;
+            const int64_t ib = (row * K + i0) / QK8_1;
+            y[ib].qs[iqs] = q;
+            if (iqs == 0) {
+                y[ib].ds = make_half2(d, bsum);
+            }
+        }
+    }
+}
+#endif // !defined(GGML_USE_HIP)
+
+void ggml_cuda_op_rms_norm_swiglu_fwht_q8_fused(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * norm_w,
+        const ggml_tensor * gate_z, const ggml_tensor * signs, void * q8_dst,
+        ggml_cuda_q8_1_layout q8_layout, float eps, int blk, int perm_nk, int perm_rep) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(ctx, x, norm_w, gate_z, signs, q8_dst, q8_layout, eps, blk, perm_nk, perm_rep);
+    GGML_ABORT("rms_norm_swiglu_fwht_q8 is CUDA-only");
+#else
+    const int64_t K     = x->ne[0] * x->ne[1];
+    const int64_t nrows = x->ne[2] * x->ne[3];
+    const int64_t z_s2  = (int64_t) (gate_z->nb[2] / sizeof(float));
+    GGML_ASSERT(x->ne[0] == 128 && (blk == 512 || blk == 1024) && K % blk == 0 && signs->ne[0] == K);
+    const float fwht_scale = 1.0f / sqrtf((float) blk);
+    const dim3  grid((unsigned) (K / blk), (unsigned) nrows, 1);
+    const dim3  block((unsigned) (blk / 4), 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+#define LAUNCH_RNSFQ(BB, LL) \
+    ggml_cuda_kernel_launch(rms_norm_swiglu_fwht_q8_f32<BB, LL>, lp, \
+        (const float *) x->data, (const float *) norm_w->data, (const float *) gate_z->data, \
+        (const float *) signs->data, q8_dst, K, z_s2, eps, fwht_scale, perm_nk, perm_rep)
+    switch (q8_layout) {
+        case GGML_CUDA_Q8_1_PT:
+            if (blk == 1024) { LAUNCH_RNSFQ(1024, GGML_CUDA_Q8_1_PT); } else { LAUNCH_RNSFQ(512, GGML_CUDA_Q8_1_PT); }
+            break;
+        case GGML_CUDA_Q8_1_PT8:
+            if (blk == 1024) { LAUNCH_RNSFQ(1024, GGML_CUDA_Q8_1_PT8); } else { LAUNCH_RNSFQ(512, GGML_CUDA_Q8_1_PT8); }
+            break;
+        case GGML_CUDA_Q8_1_PQ2:
+            if (blk == 1024) { LAUNCH_RNSFQ(1024, GGML_CUDA_Q8_1_PQ2); } else { LAUNCH_RNSFQ(512, GGML_CUDA_Q8_1_PQ2); }
+            break;
+        case GGML_CUDA_Q8_1_AOS:
+            if (blk == 1024) { LAUNCH_RNSFQ(1024, GGML_CUDA_Q8_1_AOS); } else { LAUNCH_RNSFQ(512, GGML_CUDA_Q8_1_AOS); }
+            break;
+        default:
+            GGML_ABORT("unsupported q8_1 layout for rms_norm_swiglu_fwht_q8");
+    }
+#undef LAUNCH_RNSFQ
+#endif
+}
+
+#if !defined(GGML_USE_HIP)
+template <int B, ggml_cuda_q8_1_layout layout>
+static __global__ void __launch_bounds__(B / 4, B == 512 ? 4 : 2) sigmoid_mul_fwht_q8_f32(
+        const float * x, const float * gate, const float * signs, void * vy,
+        const int64_t K, const int head_dim, const uint3 hd_fd, const int64_t g_s1, const int64_t g_s2,
+        const float fwht_scale) {
+    static_assert(B == 512 || B == 1024, "expected 512 or 1024 FWHT block");
+    constexpr int NT        = B / 4;
+    constexpr int NE        = 4;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == 32, "expected 32-lane warps");
+
+    __shared__ float s_fwht[B];
+
+    ggml_cuda_pdl_lc();
+
+    const int64_t blk  = blockIdx.x;
+    const int64_t row  = blockIdx.y;
+    const int     tid  = threadIdx.x;
+    const int     lane = tid % warp_size;
+    const int64_t base = blk * B;
+
+    ggml_cuda_pdl_sync();
+
+    float reg[NE];
+#pragma unroll
+    for (int i = 0; i < NE; ++i) {
+        const int64_t i0 = base + i * NT + tid;
+        const int     h  = (int) fastdiv((uint32_t) i0, hd_fd);
+        const int     d  = (int) i0 - h * head_dim;
+        const float   gv = gate[row * g_s2 + (int64_t) h * g_s1 + d];
+        const float   xv = x[row * K + i0];
+        const float   sg = 1.0f / (1.0f + expf(-gv));
+        reg[i] = __fmul_rn(__fmul_rn(sg, xv) * signs[i0], fwht_scale);
+    }
+
+    ggml_cuda_fwht_block_butterfly<B, NT>(reg, s_fwht, tid, lane);
+
+    const int iqs = lane % QK8_1;
+#pragma unroll
+    for (int i = 0; i < NE; ++i) {
+        const float   xi = reg[i];
+        const int64_t i0 = base + i * NT + tid;
+
+        float amax = fabsf(xi);
+        float bsum = xi;
+        amax = warp_reduce_max<QK8_1>(amax);
+        bsum = warp_reduce_sum<QK8_1>(bsum);
+
+        const float  d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+        if constexpr (layout == GGML_CUDA_Q8_1_PT || layout == GGML_CUDA_Q8_1_PT8) {
+            ggml_cuda_q8_1_pt_store<layout>(vy, row, K, i0, q, d);
+        } else if constexpr (layout == GGML_CUDA_Q8_1_PQ2) {
+            char *        ycol = (char *) vy + row * (K * 9 / 8);
+            const int64_t kb   = i0 / QK8_1;
+            const int     e    = iqs;
+            ((int8_t *) ycol)[kb * QK8_1 + (e / 16) * 16 + (e % 4) * 4 + (e % 16) / 4] = q;
+
+            int isum = q;
+            isum = warp_reduce_sum<QK8_1>(isum);
+            if (iqs == 0) {
+                ((half2 *) (ycol + K))[kb] = make_half2(__float2half(d), __short_as_half((short) isum));
+            }
+        } else {
+            block_q8_1 *  y  = (block_q8_1 *) vy;
+            const int64_t ib = (row * K + i0) / QK8_1;
+            y[ib].qs[iqs] = q;
+            if (iqs == 0) {
+                y[ib].ds = make_half2(d, bsum);
+            }
+        }
+    }
+}
+#endif // !defined(GGML_USE_HIP)
+
+void ggml_cuda_op_sigmoid_mul_fwht_q8_fused(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * gate,
+        const ggml_tensor * signs, void * q8_dst, ggml_cuda_q8_1_layout q8_layout, int blk) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(ctx, x, gate, signs, q8_dst, q8_layout, blk);
+    GGML_ABORT("sigmoid_mul_fwht_q8 is CUDA-only");
+#else
+    const int64_t K     = x->ne[0];
+    const int64_t nrows = x->ne[1];
+    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1 && (blk == 512 || blk == 1024) && K % blk == 0 && signs->ne[0] == K);
+
+    int     head_dim = (int) K;
+    int64_t g_s1     = K;
+    int64_t g_s2     = K;
+    if (gate->ne[0] == K && gate->ne[1] == nrows && gate->ne[2] == 1 && gate->ne[3] == 1) {
+        g_s2 = (int64_t) (gate->nb[1] / sizeof(float));
+        g_s1 = g_s2;
+    } else {
+        GGML_ASSERT(gate->ne[0] * gate->ne[1] == K && gate->ne[2] == nrows && gate->ne[3] == 1);
+        head_dim = (int) gate->ne[0];
+        g_s1     = (int64_t) (gate->nb[1] / sizeof(float));
+        g_s2     = (int64_t) (gate->nb[2] / sizeof(float));
+    }
+
+    const uint3 hd_fd      = init_fastdiv_values((uint32_t) head_dim);
+    const float fwht_scale = 1.0f / sqrtf((float) blk);
+    const dim3  grid((unsigned) (K / blk), (unsigned) nrows, 1);
+    const dim3  block((unsigned) (blk / 4), 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+#define LAUNCH_SMFQ(BB, LL) \
+    ggml_cuda_kernel_launch(sigmoid_mul_fwht_q8_f32<BB, LL>, lp, \
+        (const float *) x->data, (const float *) gate->data, (const float *) signs->data, \
+        q8_dst, K, head_dim, hd_fd, g_s1, g_s2, fwht_scale)
+    switch (q8_layout) {
+        case GGML_CUDA_Q8_1_PT:
+            if (blk == 1024) { LAUNCH_SMFQ(1024, GGML_CUDA_Q8_1_PT); } else { LAUNCH_SMFQ(512, GGML_CUDA_Q8_1_PT); }
+            break;
+        case GGML_CUDA_Q8_1_PT8:
+            if (blk == 1024) { LAUNCH_SMFQ(1024, GGML_CUDA_Q8_1_PT8); } else { LAUNCH_SMFQ(512, GGML_CUDA_Q8_1_PT8); }
+            break;
+        case GGML_CUDA_Q8_1_PQ2:
+            if (blk == 1024) { LAUNCH_SMFQ(1024, GGML_CUDA_Q8_1_PQ2); } else { LAUNCH_SMFQ(512, GGML_CUDA_Q8_1_PQ2); }
+            break;
+        case GGML_CUDA_Q8_1_AOS:
+            if (blk == 1024) { LAUNCH_SMFQ(1024, GGML_CUDA_Q8_1_AOS); } else { LAUNCH_SMFQ(512, GGML_CUDA_Q8_1_AOS); }
+            break;
+        default:
+            GGML_ABORT("unsupported q8_1 layout for sigmoid_mul_fwht_q8");
+    }
+#undef LAUNCH_SMFQ
+#endif
 }
 
 void ggml_cuda_op_add_rms_norm_scale_fused(

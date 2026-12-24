@@ -74,19 +74,18 @@ llama_memory_recurrent::llama_memory_recurrent(
         return it->second.get();
     };
 
-    // ARC-LAB: GDN rollback by replay (LLAMA_GDN_REPLAY=0 keeps the snapshot planes). Applies to a single sequence
-    // (or several with LLAMA_GDN_REPLAY_MULTI=1) of a qwen35 model whose recurrent layers all run on CPU, SYCL, Vulkan or CUDA (the backends with a replay
-    // kernel); anything else silently keeps the snapshot path.
+    // ARC-LAB: GDN rollback by replay (LLAMA_GDN_REPLAY=0 keeps the snapshot planes). Applies to a
+    // qwen35 model whose recurrent layers all run on CPU, SYCL, Vulkan or CUDA (the backends with a replay kernel);
+    // anything else silently keeps the snapshot path.
     // Decided before the tensors are created: in replay mode S gets only planes 0 (base) and 1 (record banks), so
     // planes 2..n_rs_seq are not allocated. The snapshot path keeps the full (1 + n_rs_seq)-plane layout.
     {
         const char * env = getenv("LLAMA_GDN_REPLAY");
-        // several sequences (continuous batching with -np > 1) are opt-in: LLAMA_GDN_REPLAY_MULTI=1. The graph, the
-        // record banks and the per-sequence bookkeeping handle them, but llama_memory_seq_cp does not copy pending
-        // records, so a fork of a sequence that still has records to re-apply would lose them.
+        // several sequences (continuous batching with -np > 1): default on CUDA, where it was measured. LLAMA_GDN_REPLAY_MULTI
+        // = 0 / 1 turns it off / on for every backend.
         const char * env_multi = getenv("LLAMA_GDN_REPLAY_MULTI");
-        const bool multi_ok = env_multi && atoi(env_multi) != 0;
-        bool on = !(env && atoi(env) == 0) && n_rs_seq > 0 && (multi_ok || (n_seq_max == 1 && mem_size == 1)) && offload &&
+        const bool multi = n_seq_max > 1 || mem_size > 1;
+        bool on = !(env && atoi(env) == 0) && n_rs_seq > 0 && !(multi && env_multi && atoi(env_multi) == 0) && offload &&
                   model.arch == LLM_ARCH_QWEN35 && type_s == GGML_TYPE_F32 &&
                   getenv("GGML_SYCL_GDN_CHUNKED") == nullptr; // the opt-in chunked prefill has no replay variant
         const uint32_t S = hparams.ssm_d_state;
@@ -108,6 +107,7 @@ llama_memory_recurrent::llama_memory_recurrent(
             const char * reg_name = reg ? ggml_backend_reg_name(reg) : "";
             on = reg && (strcmp(reg_name, "SYCL") == 0 || strcmp(reg_name, "Vulkan") == 0 || strcmp(reg_name, "CUDA") == 0 ||
                          strcmp(reg_name, "CPU") == 0);
+            on = on && (!multi || env_multi || strcmp(reg_name, "CUDA") == 0);
         }
         rpl   = on && any;
         rpl_R = rpl ? R : 0;
@@ -358,6 +358,11 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         // a pending partial rollback is applied at the next decode, so the copy must use the same snapshot row
         if (n_rs_seq != 0 && (uint32_t) seq_id_src < rs_idx.size() && (uint32_t) seq_id_dst < rs_idx.size()) {
             rs_idx[seq_id_dst] = rs_idx[seq_id_src];
+        }
+        // the records stay in the shared cell until the next decode moves one of the sequences
+        if (rpl) {
+            rpl_n   [seq_id_dst] = rpl_n   [seq_id_src];
+            rpl_bank[seq_id_dst] = rpl_bank[seq_id_src];
         }
     }
 }
@@ -864,8 +869,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data_s; // ARC-LAB replay: S rows (base, plane 0)
     uint32_t cell_count = 0;
-    uint32_t rpl_pending = 0;    // ARC-LAB replay: records still to apply to the written base state
-    uint32_t rpl_bank_cur = 0;
+    std::vector<rpl_records> rpl_recs; // ARC-LAB replay: one entry per written cell
 
     // Count the number of cells with the specified seq_id
     // Find all the ranges of cells with this seq id (or all, when -1)
@@ -912,11 +916,12 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
                 } else {
                     cell_ranges_data_s.back().second++;
                 }
-                // single sequence (rpl requires n_seq_max == 1): the pending records of the cell's sequence
+                // sequences that share a cell have the same pending records
+                rpl_recs.push_back({ cell_id_s, 0, 0 });
                 for (const llama_seq_id cell_seq_id : cell.seq_id) {
                     if (cell_seq_id >= 0 && (size_t) cell_seq_id < rpl_n.size()) {
-                        rpl_pending  = rpl_n[cell_seq_id];
-                        rpl_bank_cur = rpl_bank[cell_seq_id];
+                        rpl_recs.back().n    = rpl_n[cell_seq_id];
+                        rpl_recs.back().bank = rpl_bank[cell_seq_id];
                     }
                 }
             }
@@ -955,12 +960,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
-    if (!rpl) {
-        state_write_data(io, cell_ranges_data, cell_ranges_data, 0, 0);
-    } else {
-        GGML_ASSERT(cell_count <= 1); // single sequence
-        state_write_data(io, cell_ranges_data, cell_ranges_data_s, rpl_pending, rpl_bank_cur);
-    }
+    state_write_data(io, cell_ranges_data, rpl ? cell_ranges_data_s : cell_ranges_data, rpl_recs);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1014,10 +1014,11 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 }
 
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
-        const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s, uint32_t rpl_pending, uint32_t rpl_bank_cur) const {
+        const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s, const std::vector<rpl_records> & rpl_recs) const {
     // ARC-LAB replay: with records pending the state is base + records; the header then says 2 (a reader without
     // replay rejects it as an incompatible S layout instead of loading a stale state), and the records follow S
-    const uint32_t s_trans = rpl_pending > 0 ? 2 : 0;
+    const bool has_recs = std::any_of(rpl_recs.begin(), rpl_recs.end(), [](const rpl_records & r) { return r.n > 0; });
+    const uint32_t s_trans = has_recs ? 2 : 0;
     const uint32_t n_layer = hparams.n_layer();
 
     io.write(&s_trans, sizeof(s_trans));
@@ -1110,16 +1111,20 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         }
     }
 
-    if (rpl_pending > 0) {
-        // ARC-LAB replay: the pending update records of the (single) written cell, per layer
-        GGML_ASSERT(cell_ranges_s.size() == 1 && cell_ranges_s[0].second - cell_ranges_s[0].first == 1);
-        const uint32_t cell = cell_ranges_s[0].first;
-        io.write(&rpl_pending, sizeof(rpl_pending));
-        io.write(&rpl_R,       sizeof(rpl_R));
+    if (has_recs) {
+        // ARC-LAB replay: the number of pending update records of each written cell, then the records per layer
+        for (const auto & r : rpl_recs) {
+            io.write(&r.n, sizeof(r.n));
+        }
+        io.write(&rpl_R, sizeof(rpl_R));
         for (uint32_t il = 0; il < n_layer; ++il) {
             if (s_l[il] == nullptr) continue;
-            const size_t off = ((size_t) (size + cell) * hparams.n_embd_s() + (size_t) rpl_bank_cur * n_rs_seq * rpl_R) * sizeof(float);
-            io.write_tensor(s_l[il], off, (size_t) rpl_pending * rpl_R * sizeof(float));
+            for (const auto & r : rpl_recs) {
+                const size_t off = ((size_t) (size + r.cell) * hparams.n_embd_s() + (size_t) r.bank * n_rs_seq * rpl_R) * sizeof(float);
+                if (r.n > 0) {
+                    io.write_tensor(s_l[il], off, (size_t) r.n * rpl_R * sizeof(float));
+                }
+            }
         }
     }
 }
@@ -1362,23 +1367,31 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     }
 
     if (s_trans == 2) {
-        // ARC-LAB replay: pending update records -> bank 0 of the restored cell
-        uint32_t n_rec = 0;
+        // ARC-LAB replay: pending update records -> bank 0 of the restored cells
+        std::vector<uint32_t> n_rec(cell_count);
         uint32_t R_ref = 0;
-        io.read(&n_rec, sizeof(n_rec));
+        for (auto & n : n_rec) {
+            io.read(&n, sizeof(n));
+        }
         io.read(&R_ref, sizeof(R_ref));
-        if (cell_count != 1 || R_ref != rpl_R || n_rec > n_rs_seq) {
-            LLAMA_LOG_ERROR("%s: mismatched replay records (%u cells, %u records of %u floats)\n", __func__, cell_count, n_rec, R_ref);
+        if (R_ref != rpl_R || std::any_of(n_rec.begin(), n_rec.end(), [&](uint32_t n) { return n > n_rs_seq; })) {
+            LLAMA_LOG_ERROR("%s: mismatched replay records (%u cells, records of %u floats)\n", __func__, cell_count, R_ref);
             return false;
         }
         for (uint32_t il = 0; il < n_layer; ++il) {
             if (s_l[il] == nullptr) continue;
-            io.read_tensor(s_l[il], (size_t) (size + head) * hparams.n_embd_s() * sizeof(float), (size_t) n_rec * rpl_R * sizeof(float));
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                if (n_rec[i] > 0) {
+                    io.read_tensor(s_l[il], (size_t) (size + head + i) * hparams.n_embd_s() * sizeof(float), (size_t) n_rec[i] * rpl_R * sizeof(float));
+                }
+            }
         }
-        for (const llama_seq_id seq : cells[head].seq_id) {
-            if (seq >= 0 && (size_t) seq < rpl_n.size()) {
-                rpl_n[seq]    = n_rec;
-                rpl_bank[seq] = 0;
+        for (uint32_t i = 0; i < cell_count; ++i) {
+            for (const llama_seq_id seq : cells[head + i].seq_id) {
+                if (seq >= 0 && (size_t) seq < rpl_n.size()) {
+                    rpl_n[seq]    = n_rec[i];
+                    rpl_bank[seq] = 0;
+                }
             }
         }
     }
@@ -1527,6 +1540,18 @@ bool llama_memory_recurrent_context::get_rpl() const {
 
 int32_t llama_memory_recurrent_context::rpl_row(int i) const {
     return mem->cells[i + mem->head].src0;
+}
+
+bool llama_memory_recurrent_context::get_rpl_in_place() const {
+    if (!mem->rpl || is_full || mem->size == 1) {
+        return false;
+    }
+    for (uint32_t i = 0; i < mem->n; ++i) {
+        if (rpl_row(i) != (int32_t) (mem->head + i)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void llama_memory_recurrent_context::rpl_take(int i, uint32_t n_seq_tokens, int32_t & n_rec, int32_t & bank) const {

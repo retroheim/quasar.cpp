@@ -535,12 +535,149 @@ struct case_clear : ctx_test {
     }
 };
 
+// decode draft-sized batches of changing groups of sequences with a partial rollback after most of them, fork one
+// sequence while its rollback is pending, and move everything to a new context through the whole state. Every sequence
+// must then match a context that only ever decoded the kept tokens of this sequence.
+struct case_multi_seq_mix : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "mix"; }
+
+    const char * description() const override {
+        return "sequences that change batches, roll back, fork and move to a new context match separate contexts";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (arch_reserves_single_seq(mr.model)) {
+            return "the mixed batches are multi-seq graphs";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        struct step {
+            std::vector<llama_seq_id> seqs;
+            int                       n_tokens;
+            std::vector<int>          rollback; // per entry of seqs
+            bool                      fork = false; // seq 0 -> seq 1
+            bool                      save = false;
+        };
+
+        const std::vector<step> steps = {
+            { { 0, 1 },    20, { 0, 0 } },
+            { { 0, 1 },    4,  { 2, 1 } },
+            { { 1, 0 },    4,  { 3, 0 } },
+            { { 2 },       17, { 0 } },
+            { { 0, 2 },    4,  { 1, 2 } },
+            { { 0 },       3,  { 1 }, true },
+            { { 0, 1 },    4,  { 0, 1 } },
+            { { 1, 2 },    4,  { 0, 1 } },
+            { { 2, 0, 1 }, 4,  { 3, 2, 1 } },
+            { { 1 },       5,  { 4 } },
+            { { 0, 1 },    4,  { 1, 1 }, false, true },
+            { { 1, 0 },    4,  { 2, 0 } },
+            { { 0, 1 },    1,  { 0, 0 } },
+        };
+
+        constexpr uint32_t n_seqs = 3;
+
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        ctx_opts opts;
+        opts.n_ctx      = 512;
+        opts.n_batch    = 64;
+        opts.n_ubatch   = 64;
+        opts.n_seq_max  = n_seqs;
+        opts.n_rs_seq   = 4;
+        opts.kv_unified = 1;
+
+        llama_context_ptr ctx = mr.ctx(opts);
+        if (!ctx) {
+            return case_result::fail();
+        }
+
+        if (llama_n_rs_seq(ctx.get()) < opts.n_rs_seq) {
+            return case_result::skip("n_rs_seq is too small");
+        }
+
+        std::vector<llama_tokens> kept(n_seqs);
+
+        for (size_t i = 0; i < steps.size(); ++i) {
+            const step & st = steps[i];
+
+            // the tokens depend on the step, so a rejected token is never decoded again at its position
+            common_batch batch(ctx.get());
+            for (const llama_seq_id s : st.seqs) {
+                for (int j = 0; j < st.n_tokens; ++j) {
+                    const llama_pos   pos = (llama_pos) kept[s].size();
+                    const llama_token tok = gen_token(n_vocab, s + (llama_seq_id) (n_seqs * i), pos);
+                    batch.add(tok, pos, s, false);
+                    kept[s].push_back(tok);
+                }
+            }
+            CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
+                    "decode failed at step " + std::to_string(i));
+
+            for (size_t k = 0; k < st.seqs.size(); ++k) {
+                if (st.rollback[k] > 0) {
+                    auto & tokens = kept[st.seqs[k]];
+                    tokens.resize(tokens.size() - st.rollback[k]);
+                    CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), st.seqs[k], (llama_pos) tokens.size(), -1),
+                            "rollback refused at step " + std::to_string(i));
+                }
+            }
+
+            if (st.fork) {
+                CTX_REQUIRE(seq_rm(ctx.get(), 1), "seq 1 was not removed");
+                llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+                kept[1] = kept[0];
+            }
+
+            if (st.save) {
+                std::vector<uint8_t> state(llama_state_get_size(ctx.get()));
+                CTX_REQUIRE(llama_state_get_data(ctx.get(), state.data(), state.size()) == state.size(), "state save failed");
+                ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx && llama_state_set_data(ctx.get(), state.data(), state.size()) == state.size(), "state load failed");
+            }
+        }
+
+        const llama_token tok_last = gen_token(n_vocab, 0, 0);
+
+        common_batch batch(ctx.get());
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            batch.add(tok_last, (llama_pos) kept[s].size(), (llama_seq_id) s, true);
+        }
+        CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "the last decode failed");
+
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            opts.n_seq_max = 1;
+
+            llama_context_ptr  ctx_ref = mr.ctx(opts);
+            std::vector<float> logits_ref;
+            CTX_REQUIRE(ctx_ref && decode_seq(ctx_ref.get(), kept[s], 0, (llama_pos) kept[s].size(), 0, false) &&
+                        decode_one(ctx_ref.get(), tok_last, (llama_pos) kept[s].size()) &&
+                        get_current_logits(ctx_ref.get(), logits_ref), "the reference decode failed");
+
+            const logits_diff diff = compare_logits(llama_get_logits_ith(ctx.get(), (int) s), logits_ref.data(), logits_ref.size());
+            TLOG_INF("%s: seq %u, %zu tokens, nmse %g\n", __func__, s, kept[s].size(), diff.nmse());
+
+            // other batch shapes than the reference: 2e-5 on CUDA, a lost or doubled update gives more than 1e-3
+            CTX_REQUIRE(diff.nmse() <= 10*NMSE_THRESHOLD,
+                    "seq " + std::to_string(s) + " differs from its own context (nmse " + std::to_string(diff.nmse()) + ")");
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
     cases.push_back(std::make_unique<case_rollback>());
     cases.push_back(std::make_unique<case_rollback_bound>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
+    cases.push_back(std::make_unique<case_multi_seq_mix>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
     cases.push_back(std::make_unique<case_clear>());
 

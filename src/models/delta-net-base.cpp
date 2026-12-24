@@ -129,6 +129,31 @@ ggml_tensor * llm_build_delta_net_base::build_kda_conv1d(
     return ggml_reshape_4d(ctx0, conv_out, head_dim, n_heads, n_seq_tokens, n_seqs);
 }
 
+ggml_tensor * llm_build_delta_net_base::build_rpl_rows(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        ssm_states_all,
+        int                  plane,
+        int64_t              n_seqs) {
+    const auto * mctx_cur = inp->mctx;
+
+    const int64_t n_embd_s = hparams.n_embd_s();
+    const int64_t size     = mctx_cur->get_size();
+    const int64_t head     = mctx_cur->get_head();
+    const int32_t rs_z     = plane == 0 ? mctx_cur->get_rs_z() : -1; // a cleared state has no records
+    const size_t  row_size = ssm_states_all->nb[1];
+
+    ggml_tensor * rows = ggml_view_2d(ctx0, ssm_states_all, n_embd_s, size, row_size, plane * size * row_size);
+    if (!inp->rpl_in_place) {
+        return build_rs(rows, inp->s_rpl_rows, inp->s_rpl_main, n_embd_s, n_seqs, mctx_cur->get_n_rs(), head, size, rs_z);
+    }
+
+    // every state is read from the cell it is written to, so no sequence can read a row that another one overwrites
+    if (rs_z >= 0) {
+        ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, ggml_view_1d(ctx0, rows, n_embd_s, rs_z * row_size), 0.0f));
+    }
+    return ggml_view_2d(ctx0, rows, n_embd_s, n_seqs, row_size, head * row_size);
+}
+
 ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         llm_graph_input_rs * inp,
         ggml_tensor *        ssm_states_all,
@@ -185,8 +210,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         // both banks of this cell's records: [R*(K-1), 2, n_seqs]
         ggml_tensor * rec = ggml_view_3d(ctx0, ssm_states_all, R * (K - 1), 2, n_seqs, rec_size, row_size,
                 (size_t) (mem_size + kv_head) * row_size);
+        ggml_tensor * rec_in = rec;
+        if (mem_size > 1 && !inp->rpl_in_place) {
+            rec_in = ggml_view_3d(ctx0, build_rpl_rows(inp, ssm_states_all, 1, n_seqs), R * (K - 1), 2, n_seqs, rec_size, row_size, 0);
+        }
 
-        ggml_tensor * gdn_out = ggml_gated_delta_net_replay(ctx0, q, k, v, g, b, s, rec, inp->s_rpl_ctrl, (int) K);
+        ggml_tensor * gdn_out = ggml_gated_delta_net_replay(ctx0, q, k, v, g, b, s, rec_in, inp->s_rpl_ctrl, (int) K);
         res->add_fused_node({n_seq_tokens > 1 ? LLM_FUSED_OP_GDN_CH : LLM_FUSED_OP_GDN_AR, gdn_out, il});
 
         ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,

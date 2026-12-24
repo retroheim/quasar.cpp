@@ -5,22 +5,112 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
 
 common_suffix_tree::common_suffix_tree(int max_depth)
-    : _max_depth(max_depth)
-    , _root(std::make_unique<common_suffix_node>())
-{}
+    : _max_depth(max_depth) {
+    clear();
+}
 
 common_suffix_tree::~common_suffix_tree() = default;
 
 void common_suffix_tree::clear() {
-    _root = std::make_unique<common_suffix_node>();
+    if (_nodes.capacity() > (1u << 20)) {
+        std::vector<node>().swap(_nodes);
+        std::vector<edge>().swap(_edges);
+    }
+    _nodes.assign(1, node{});
+    _edges.clear();
+    _maps.resize(1);
+    _maps[0].clear();
+    _nodes[0].extra_head = -2;
+    _frontier.assign((size_t) std::max(0, _max_depth) + 1, -1);
+    _frontier[0] = 0;
     _tokens.clear();
     _n_inserted = 0;
+}
+
+int32_t common_suffix_tree::_find_child(int32_t parent_idx, llama_token tok) const {
+    const node & n = _nodes[parent_idx];
+    if (n.first_child >= 0 && n.first_tok == tok) {
+        return n.first_child;
+    }
+    if (n.extra_head == -1) {
+        return -1;
+    }
+    if (n.extra_head <= -2) {
+        const auto & mp = _maps[-(n.extra_head + 2)];
+        const auto it = mp.find(tok);
+        return it == mp.end() ? -1 : it->second;
+    }
+    for (int32_t e = n.extra_head; e >= 0; e = _edges[e].next) {
+        if (_edges[e].tok == tok) {
+            return _edges[e].child;
+        }
+    }
+    return -1;
+}
+
+int32_t common_suffix_tree::_get_or_add_child(int32_t parent_idx, llama_token tok) {
+    int32_t child_idx = _find_child(parent_idx, tok);
+    if (child_idx >= 0) {
+        _nodes[child_idx].count++;
+    } else {
+        if (_nodes.size() >= (size_t) std::numeric_limits<int32_t>::max()) {
+            return -1;
+        }
+        child_idx = (int32_t) _nodes.size();
+        node child_node;
+        child_node.count = 1;
+        _nodes.push_back(child_node);
+
+        const int32_t extra = _nodes[parent_idx].extra_head;
+        if (extra <= -2) {
+            _maps[-(extra + 2)].emplace(tok, child_idx);
+        } else if (_nodes[parent_idx].first_child < 0) {
+            _nodes[parent_idx].first_tok   = tok;
+            _nodes[parent_idx].first_child = child_idx;
+        } else {
+            int n_extra = 0;
+            for (int32_t e = extra; e >= 0; e = _edges[e].next) {
+                n_extra++;
+            }
+            if (n_extra < 8 && _edges.size() < (size_t) std::numeric_limits<int32_t>::max() &&
+                    _maps.size() < (size_t) std::numeric_limits<int32_t>::max() - 2) {
+                const int32_t edge_idx = (int32_t) _edges.size();
+                _edges.push_back({ tok, child_idx, extra });
+                _nodes[parent_idx].extra_head = edge_idx;
+            } else {
+                if (_maps.size() >= (size_t) std::numeric_limits<int32_t>::max() - 2) {
+                    return -1;
+                }
+                const int32_t map_idx = (int32_t) _maps.size();
+                auto & mp = _maps.emplace_back();
+                mp.reserve((size_t) n_extra + 4);
+                mp.emplace(_nodes[parent_idx].first_tok, _nodes[parent_idx].first_child);
+                for (int32_t e = extra; e >= 0; e = _edges[e].next) {
+                    mp.emplace(_edges[e].tok, _edges[e].child);
+                }
+                mp.emplace(tok, child_idx);
+                _nodes[parent_idx].first_tok   = -1;
+                _nodes[parent_idx].first_child = -1;
+                _nodes[parent_idx].extra_head  = -(map_idx + 2);
+            }
+        }
+    }
+
+    const int64_t child_count = _nodes[child_idx].count;
+    const int32_t cur_best    = _nodes[parent_idx].best_child;
+    if (cur_best < 0 || child_count > _nodes[cur_best].count) {
+        _nodes[parent_idx].best_tok   = tok;
+        _nodes[parent_idx].best_child = child_idx;
+    }
+    return child_idx;
 }
 
 void common_suffix_tree::extend(const llama_token * tokens, int n_tokens) {
@@ -30,76 +120,28 @@ void common_suffix_tree::extend(const llama_token * tokens, int n_tokens) {
     _tokens.insert(_tokens.end(), tokens, tokens + n_tokens);
     const int new_size = (int)_tokens.size();
 
-    // Insert/update suffixes that are affected by the new tokens.
-    // For any position i, the suffix covers tokens[i .. min(i+max_depth, end)].
-    // Positions within max_depth of the old end had truncated suffixes that
-    // can now be extended with new tokens.
-    const int reinsert_from = std::max(0, old_size - _max_depth);
+    if (_max_depth <= 0) {
+        _n_inserted = new_size;
+        return;
+    }
 
-    for (int i = reinsert_from; i < new_size; ++i) {
-        if (i < _n_inserted) {
-            const int old_len = std::min(old_size - i, _max_depth);
-            const int new_len = std::min(new_size - i, _max_depth);
-            if (new_len > old_len) {
-                _extend_suffix(i, old_len, new_len);
-            }
-        } else {
-            _insert_suffix(i);
+    const size_t est_nodes = _nodes.size() + (size_t) n_tokens * (size_t) std::min(_max_depth, 32);
+    if (est_nodes > _nodes.capacity() && est_nodes <= (1u << 22)) {
+        _nodes.reserve(est_nodes);
+    }
+
+    // Advance the active suffix frontier in O(max_depth) per token instead of re-walking from root.
+    for (int t = 0; t < n_tokens; ++t) {
+        const llama_token tok = tokens[t];
+        const int cur_size    = old_size + t;
+        const int max_k       = std::min(cur_size, _max_depth - 1);
+        for (int k = max_k; k >= 0; --k) {
+            const int32_t parent = _frontier[k];
+            _frontier[k + 1]     = parent >= 0 ? _get_or_add_child(parent, tok) : -1;
         }
     }
 
     _n_inserted = new_size;
-}
-
-void common_suffix_tree::_insert_suffix(int start_pos) {
-    const int total = (int)_tokens.size();
-    const int len = std::min(total - start_pos, _max_depth);
-    if (len <= 0) return;
-
-    common_suffix_node * node = _root.get();
-
-    for (int i = 0; i < len; ++i) {
-        const llama_token tok = _tokens[start_pos + i];
-        auto it = node->children.find(tok);
-        if (it == node->children.end()) {
-            auto child = std::make_unique<common_suffix_node>();
-            auto * child_ptr = child.get();
-            child_ptr->count = 1;
-            node->children[tok] = std::move(child);
-            node = child_ptr;
-        } else {
-            node = it->second.get();
-            node->count++;
-        }
-    }
-}
-
-void common_suffix_tree::_extend_suffix(int start_pos, int old_len, int new_len) {
-    common_suffix_node * node = _root.get();
-
-    for (int i = 0; i < old_len; ++i) {
-        const llama_token tok = _tokens[start_pos + i];
-        auto it = node->children.find(tok);
-        if (it == node->children.end()) {
-            return;
-        }
-        node = it->second.get();
-    }
-
-    for (int i = old_len; i < new_len; ++i) {
-        const llama_token tok = _tokens[start_pos + i];
-        auto it = node->children.find(tok);
-        if (it == node->children.end()) {
-            auto child = std::make_unique<common_suffix_node>();
-            auto * child_ptr = child.get();
-            child_ptr->count = 1;
-            node->children[tok] = std::move(child);
-            node = child_ptr;
-        } else {
-            node = it->second.get();
-            node->count++;
-        }
-    }
 }
 
 std::vector<llama_token> common_suffix_tree::speculate(
@@ -111,65 +153,64 @@ std::vector<llama_token> common_suffix_tree::speculate(
 
     std::vector<llama_token> best_draft;
 
-    if (!_root || n_context <= 0 || max_spec_tokens <= 0) return best_draft;
+    if (_nodes.empty() || _max_depth <= 0 || n_context <= 0 || max_spec_tokens <= 0) return best_draft;
 
     if (n_context > _max_depth) {
         context += (n_context - _max_depth);
         n_context = _max_depth;
     }
 
+    const bool is_history_tail = (size_t) n_context <= _tokens.size() &&
+        std::memcmp(context, _tokens.data() + (_tokens.size() - (size_t) n_context),
+                    (size_t) n_context * sizeof(llama_token)) == 0;
+
     float best_score = 0.0f;
+    std::vector<llama_token> draft;
+    draft.reserve((size_t) max_spec_tokens);
 
     for (int match_len = std::max(1, min_match_len); match_len <= n_context; ++match_len) {
-        const llama_token * ctx = context + (n_context - match_len);
-
-        const common_suffix_node * node = _root.get();
-        bool matched = true;
-        for (int i = 0; i < match_len; ++i) {
-            auto it = node->children.find(ctx[i]);
-            if (it == node->children.end()) {
-                matched = false;
-                break;
+        int32_t node_idx = -1;
+        if (is_history_tail) {
+            node_idx = _frontier[match_len];
+        } else {
+            const llama_token * ctx = context + (n_context - match_len);
+            node_idx = 0;
+            for (int i = 0; i < match_len; ++i) {
+                node_idx = _find_child(node_idx, ctx[i]);
+                if (node_idx < 0) {
+                    break;
+                }
             }
-            node = it->second.get();
         }
 
-        if (!matched) break;
-        if (node->count < min_match_count) continue;
-        if (node->children.empty()) continue;
+        if (node_idx < 0) break;
+        if (_nodes[node_idx].count < min_match_count) continue;
+        if (_nodes[node_idx].best_child < 0) continue;
 
         // Speculate: greedily follow highest-count child
         // Probability decays multiplicatively: prob *= child_count / parent_count
         const int draft_limit = std::min(max_spec_tokens, match_len + 8);
 
-        std::vector<llama_token> draft;
+        draft.clear();
         float score = 0.0f;
         float prob  = 1.0f;
-        const common_suffix_node * cur = node;
+        int32_t cur = node_idx;
 
         for (int i = 0; i < draft_limit; ++i) {
-            if (cur->children.empty()) break;
+            const int32_t best_child = _nodes[cur].best_child;
+            if (best_child < 0) break;
 
-            llama_token best_tok   = -1;
-            int64_t     best_count = 0;
-            for (const auto & [token, child] : cur->children) {
-                if (child->count > best_count) {
-                    best_count = child->count;
-                    best_tok   = token;
-                }
-            }
-
-            prob *= (float)best_count / (float)cur->count;
+            prob *= (float) _nodes[best_child].count / (float) _nodes[cur].count;
             if (prob < min_token_prob) break;
 
             score += prob;
-            draft.push_back(best_tok);
-            cur = cur->children.at(best_tok).get();
+            draft.push_back(_nodes[cur].best_tok);
+            cur = best_child;
         }
 
         if (score > best_score && !draft.empty()) {
             best_score = score;
-            best_draft = std::move(draft);
+            best_draft = draft;
         }
     }
 

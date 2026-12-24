@@ -29,7 +29,9 @@ size_t align_up(size_t value, size_t alignment) {
 // target - it isn't propagated to this test executable, so a preprocessor
 // #ifdef here would reflect nothing about how the linked libggml-cuda was
 // actually built. Query it the same way ggml_backend_get_version_string's
-// caller would: through the backend's runtime feature list.
+// caller would: through the backend's runtime feature list. The macro is
+// defined exactly when GGML_CUDA_FA_QUANTS is "all", which the backend
+// reports as the FA_QUANTS feature.
 bool backend_has_fa_all_quants(ggml_backend_t backend) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
     auto get_features_fn = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(
@@ -38,7 +40,7 @@ bool backend_has_fa_all_quants(ggml_backend_t backend) {
         return false;
     }
     for (const ggml_backend_feature * f = get_features_fn(reg); f->name != nullptr; ++f) {
-        if (std::strcmp(f->name, "FA_ALL_QUANTS") == 0) {
+        if (std::strcmp(f->name, "FA_QUANTS") == 0 && std::strcmp(f->value, "all") == 0) {
             return true;
         }
     }

@@ -74,6 +74,9 @@ struct common_speculative_draft_params {
     // can be used to constraint the max draft based on the remaining context size
     int32_t n_max = -1;
 
+    // the same for the n-gram and suffix drafters (-1 = n_max)
+    int32_t n_max_ngram = -1;
+
     llama_pos   pos0;
     llama_token id_last;
 

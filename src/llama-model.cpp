@@ -2181,6 +2181,117 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    // Synthesize a trimmed top-K MTP draft head from model.output when the GGUF carries no explicit draft_head.
+    // Verification still uses the full trunk vocabulary, so generation distribution is unchanged.
+    if (ml.load_mtp && hparams.n_layer_nextn > 0 && !no_alloc() && output != nullptr && d2t == nullptr &&
+            getenv("LLAMA_MTP_DRAFT_HEAD_OFF") == nullptr) {
+        const char *  auto_env = getenv("LLAMA_MTP_AUTO_DRAFT_HEAD");
+        const int64_t n_k_req  = auto_env ? atoll(auto_env) : 65536;
+        const uint32_t il_mtp  = hparams.n_layer();
+        if (n_k_req >= 1024 && il_mtp < layers.size() && output->ne[1] > n_k_req &&
+                output->ne[2] == 1 && output->ne[3] == 1 && ggml_is_contiguous(output)) {
+            auto &       mtp_layer = layers[il_mtp];
+            const size_t row_bytes = ggml_row_size(output->type, output->ne[0]);
+            if (!mtp_layer.nextn.draft_head && !mtp_layer.nextn.draft_head_ids && !mtp_layer.nextn.shared_head_head &&
+                    mtp_layer.wq && mtp_layer.wq->buffer && output->nb[1] == row_bytes) {
+                std::vector<int32_t> sel_ids;
+                const char * ids_path = getenv("LLAMA_MTP_DRAFT_HEAD_IDS");
+                if (ids_path && ids_path[0] != '\0') {
+                    if (FILE * fp = std::fopen(ids_path, "rb")) {
+                        int32_t id_val = 0;
+                        while (std::fread(&id_val, sizeof(int32_t), 1, fp) == 1) {
+                            if (id_val >= 0 && id_val < output->ne[1]) {
+                                sel_ids.push_back(id_val);
+                            }
+                        }
+                        std::fclose(fp);
+                        std::sort(sel_ids.begin(), sel_ids.end());
+                        sel_ids.erase(std::unique(sel_ids.begin(), sel_ids.end()), sel_ids.end());
+                    } else {
+                        LLAMA_LOG_WARN("%s: could not open LLAMA_MTP_DRAFT_HEAD_IDS='%s', falling back to BPE rank order\n",
+                                __func__, ids_path);
+                    }
+                }
+                if (sel_ids.empty()) {
+                    const int32_t n_voc = (int32_t) std::min<int64_t>(output->ne[1], vocab.n_tokens());
+                    std::vector<uint8_t> picked((size_t) output->ne[1], 0);
+                    sel_ids.reserve((size_t) n_k_req);
+                    for (int32_t id = 0; id < n_voc && (int64_t) sel_ids.size() < n_k_req; ++id) {
+                        if (!vocab.is_unused(id) && (vocab.is_control(id) || vocab.is_eog(id) ||
+                                vocab.is_user_defined(id) || vocab.is_byte(id))) {
+                            picked[id] = 1;
+                            sel_ids.push_back(id);
+                        }
+                    }
+                    for (int32_t id = 0; id < (int32_t) output->ne[1] && (int64_t) sel_ids.size() < n_k_req; ++id) {
+                        if (!picked[id] && (id >= n_voc || !vocab.is_unused(id))) {
+                            picked[id] = 1;
+                            sel_ids.push_back(id);
+                        }
+                    }
+                    std::sort(sel_ids.begin(), sel_ids.end());
+                }
+
+                const int64_t n_k = (int64_t) sel_ids.size();
+                if (n_k >= 1024 && n_k < output->ne[1]) {
+                    ggml_init_params dh_ip = {
+                        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+                        /*.mem_buffer =*/ nullptr,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ggml_context_ptr dh_ctx { ggml_init(dh_ip) };
+                    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(mtp_layer.wq->buffer);
+                    if (dh_ctx && buft) {
+                        ggml_tensor * dh_w   = ggml_new_tensor_2d(dh_ctx.get(), output->type, output->ne[0], n_k);
+                        ggml_tensor * dh_ids = ggml_new_tensor_1d(dh_ctx.get(), GGML_TYPE_I32, n_k);
+                        char dh_name[GGML_MAX_NAME];
+                        snprintf(dh_name, sizeof(dh_name), "blk.%u.nextn.draft_head.weight", il_mtp);
+                        ggml_set_name(dh_w, dh_name);
+                        snprintf(dh_name, sizeof(dh_name), "blk.%u.nextn.draft_head_ids.weight", il_mtp);
+                        ggml_set_name(dh_ids, dh_name);
+
+                        ggml_backend_buffer_ptr dh_buf { ggml_backend_alloc_ctx_tensors_from_buft(dh_ctx.get(), buft) };
+                        if (dh_buf) {
+                            ggml_backend_buffer_set_usage(dh_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                            std::vector<uint8_t> full_out(ggml_nbytes(output));
+                            ggml_backend_tensor_get(output, full_out.data(), 0, full_out.size());
+                            std::vector<uint8_t> dh_bytes((size_t) n_k * row_bytes);
+                            for (int64_t k = 0; k < n_k; ++k) {
+                                memcpy(dh_bytes.data() + (size_t) k * row_bytes,
+                                       full_out.data() + (size_t) sel_ids[k] * row_bytes, row_bytes);
+                            }
+                            std::vector<uint8_t>().swap(full_out);
+                            ggml_backend_tensor_set(dh_w, dh_bytes.data(), 0, dh_bytes.size());
+                            ggml_backend_tensor_set(dh_ids, sel_ids.data(), 0, sel_ids.size() * sizeof(int32_t));
+
+                            const auto it_h = hdmd.rot.find(output);
+                            if (it_h != hdmd.rot.end()) {
+                                hdmd.rot.emplace(dh_w, it_h->second);
+                            }
+                            const auto it_ws = w_scales.scale.find(output);
+                            if (it_ws != w_scales.scale.end()) {
+                                w_scales.scale[dh_w] = it_ws->second;
+                            }
+                            const auto it_is = w_scales.input_scale.find(output);
+                            if (it_is != w_scales.input_scale.end()) {
+                                w_scales.input_scale[dh_w] = it_is->second;
+                            }
+
+                            std::vector<ggml_backend_buffer_ptr> dh_bufs;
+                            dh_bufs.emplace_back(std::move(dh_buf));
+                            pimpl->ctxs_bufs.emplace_back(std::move(dh_ctx), std::move(dh_bufs));
+                            mtp_layer.nextn.draft_head     = dh_w;
+                            mtp_layer.nextn.draft_head_ids = dh_ids;
+                            LLAMA_LOG_INFO("%s: synthesized MTP draft head (%lld / %lld vocab rows, %s, %.1f MiB; LLAMA_MTP_AUTO_DRAFT_HEAD=0 turns it off)\n",
+                                    __func__, (long long) n_k, (long long) output->ne[1], ggml_type_name(output->type),
+                                    dh_bytes.size() / 1048576.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     return true;
 }
 

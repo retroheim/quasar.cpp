@@ -591,16 +591,20 @@ private:
     std::vector<int32_t>    mtp_chain_out;
     std::vector<int32_t>    mtp_chain_tok;     // mtp_chain_out mapped to token ids
 
-    // ARC-LAB: chain graphs are kept per batch shape, each with its own scheduler, so a draft whose shape (rows, steps)
-    // and per-step KV lengths match an earlier one reuses its built and allocated graph: no build, split or allocation
-    // per draft, and the regular decodes keep their own reusable graph in gf_res_prev
-    struct mtp_chain_entry {
+    // ARC-LAB: graphs kept per batch shape, each with its own scheduler, so a batch whose shape (rows, sequences, chain
+    // steps) and KV lengths match an earlier one reuses its built and allocated graph: no build, split or allocation, and
+    // the other decodes keep their own reusable graph in gf_res_prev. Used by chained MTP drafts and by the small batches
+    // of a speculative target
+    struct graph_cache_entry {
         ggml_backend_sched_ptr sched;
         std::array<llm_graph_result_ptr, 2> res;
         llm_graph_result * active = nullptr;
     };
-    std::map<uint32_t, mtp_chain_entry> mtp_chain_cache;
-    mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens);
+    std::map<uint64_t, graph_cache_entry> graph_cache;
+    graph_cache_entry * graph_cache_cur = nullptr; // the entry whose scheduler + graphs are swapped in
+    bool                graph_cache_tgt = true;    // false after a failed allocation
+    graph_cache_entry * graph_cache_find(const llama_ubatch & ubatch);
+    void                graph_cache_swap(graph_cache_entry * entry); // nullptr: back to the context's own
     uint32_t                mtp_chain_n_out = 0;
 
     // ARC-LAB: LLAMA_MTP_DRAFT_TIMING=1: per chain decode, whether its cached graph was reused (else why not) and the

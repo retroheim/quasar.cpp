@@ -374,3 +374,76 @@ def test_mtp_draft_matches_target():
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+
+
+@pytest.mark.parametrize("n_max,p_stop,max_batch", [(3, "0", "0"), (7, "0.45", "0"), (7, "0", "8")])
+def test_mtp_two_slots_match_single_slot(monkeypatch, n_max: int, p_stop: str, max_batch: str):
+    # two active slots: same tokens and same acceptance as one slot alone
+    # with p_stop the drafts of both slots end together: other draft lengths than alone, same tokens
+    # with max_batch 8 one slot drafts 7 tokens and two slots draft 3 each: same tokens
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_SLOTS", "2")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_STOP", p_stop)
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH", max_batch)
+    global server
+    server = ServerPreset.small_test()
+    server.spec_type = "draft-mtp"
+    server.spec_draft_n_max = n_max
+    server.n_slots = 2
+    server.kv_unified = True
+    server.start()
+
+    def complete(id_slot, topic):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": f"<|im_start|>user\nList three {topic}.<|im_end|>\n<|im_start|>assistant\n",
+            "n_predict": 96, "temperature": 0.0, "top_k": 1, "return_tokens": True, "ignore_eos": True, "cache_prompt": False, "id_slot": id_slot,
+        })
+        assert res.status_code == 200
+        return res.body["tokens"], res.body["timings"]["draft_n"], res.body["timings"]["draft_n_accepted"]
+
+    tasks = [(0, "colors"), (1, "animals that can swim")]
+    alone = [complete(*t) for t in tasks]
+    together = parallel_function_calls([(complete, t) for t in tasks])
+    print("drafted, accepted:", [r[1:] for r in alone], [r[1:] for r in together])
+    assert all(n_accepted > 0 for _, _, n_accepted in alone)
+    assert [r[0] for r in together] == [r[0] for r in alone]
+    if max_batch != "0":
+        assert all(t[1] < a[1] for t, a in zip(together, alone))
+    elif p_stop == "0":
+        assert together == alone
+    else:
+        # n_predict - n_accepted steps, most drafts end before n_max tokens
+        assert all(n_draft < (96 - n_accepted) * n_max // 2 for _, n_draft, n_accepted in alone)
+
+
+def test_mtp_with_ngram_copies_matches_plain(monkeypatch):
+    # copies of up to 15 tokens next to MTP drafts of up to 7, one and two active slots: same tokens as without drafts
+    text = " ".join(f"item {i} is {c}," for i, c in enumerate(["red", "green", "blue", "black", "white", "brown"]))
+    prompt = f"<|im_start|>user\nRepeat: {text}<|im_end|>\n<|im_start|>assistant\n{text} {text} item 0 is"
+
+    def run(spec: bool):
+        global server
+        server = ServerPreset.small_test()
+        server.n_slots = 2
+        server.kv_unified = True
+        if spec:
+            monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH", "8")
+            monkeypatch.setenv("LLAMA_ARG_SPEC_NGRAM_MAX_BATCH", "16")
+            server.spec_type = "draft-mtp,ngram-mod"
+            server.spec_draft_n_max = 7
+        server.start()
+
+        def complete(id_slot):
+            res = server.make_request("POST", "/completion", data={
+                "prompt": prompt, "n_predict": 96, "temperature": 0.0, "top_k": 1, "return_tokens": True, "ignore_eos": True, "cache_prompt": False, "id_slot": id_slot,
+            })
+            assert res.status_code == 200
+            return res.body["tokens"], res.body["timings"].get("draft_n_accepted", 0)
+
+        res = [complete(0)] + parallel_function_calls([(complete, (i,)) for i in range(2)])
+        server.stop()
+        return res
+
+    plain, spec = run(False), run(True)
+    print("accepted:", [r[1] for r in spec])
+    assert [r[0] for r in spec] == [r[0] for r in plain]
+    assert all(r[1] > 0 for r in spec)

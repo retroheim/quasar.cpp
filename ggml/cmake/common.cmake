@@ -77,6 +77,10 @@ function(ggml_cuda_fattn_instances DIR OUT_SRCS)
                 list(APPEND FA_COMBINATIONS ${TYPE_K}-${TYPE_V})
             endforeach()
         endforeach()
+        # No vec kernel instances (and no fattn.cu dispatch) exist for the fork's f8_e4m3 <-> pq2_0m pairs.
+        list(REMOVE_ITEM FA_COMBINATIONS f8_e4m3-pq2_0m pq2_0m-f8_e4m3)
+        # Fork-only fattn.cu paths (native KV-stream attention, wider turbo5/6 pairs) need every vec instance.
+        add_compile_definitions(GGML_CUDA_FA_ALL_QUANTS)
     else()
         set(FA_COMBINATIONS f16-f16)
 

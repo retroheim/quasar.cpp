@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <climits>
 #include <deque>
 #include <exception>
 #include <iterator>
@@ -3088,18 +3089,6 @@ private:
             }
         }
 
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
-
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-            spill_checkpoint(slot, cur); // quasar [TAG_QUASAR_CKPT_SPILL]
-
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
-        }
-
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
@@ -3111,6 +3100,23 @@ private:
                     ++it;
                 }
             }
+        }
+
+        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+            // make room for the new checkpoint, if needed
+            // the first one is the restore point of new chats with the same system prompt, so it goes last
+            auto it = slot.prompt.checkpoints.begin();
+            if (slot.prompt.checkpoints.size() > 1) {
+                ++it;
+            }
+            const auto & cur = **it;
+
+            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+
+            spill_checkpoint(slot, cur); // quasar [TAG_QUASAR_CKPT_SPILL]
+
+            slot.prompt.checkpoints.erase(it);
         }
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
@@ -4250,6 +4256,13 @@ private:
         }
         const bool spec_over_slots = params_base.speculative.draft.n_max_slots > 0 &&
                                      n_slots_generating > params_base.speculative.draft.n_max_slots;
+        // draft tokens per slot, next to its sampled token (--spec-draft-max-batch)
+        const auto draft_limit = [&](int n_max_batch) {
+            return n_max_batch > 0 && n_slots_generating > 0 ? std::max(0, n_max_batch / n_slots_generating - 1) : INT_MAX;
+        };
+        const int n_draft_batch = draft_limit(params_base.speculative.draft.n_max_batch);
+        const int n_ngram_batch = params_base.speculative.n_max_batch_ngram > 0 ?
+            draft_limit(params_base.speculative.n_max_batch_ngram) : n_draft_batch;
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
@@ -4276,7 +4289,8 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = spec_over_slots ? 0 : slot.get_n_draft_max();
+                const int n_draft_max = spec_over_slots ? 0 : std::min(n_draft_batch, slot.get_n_draft_max());
+                const int n_ngram_max = spec_over_slots ? 0 : std::min(n_ngram_batch, slot.get_n_draft_max());
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4308,6 +4322,7 @@ private:
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_max,
+                            /* .n_max_ngram = */ n_ngram_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ &slot.spec_prompt,
@@ -4387,6 +4402,9 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
+        // a long prompt adds at most one micro-batch per step while other slots generate, so that they do not stall
+        const int32_t n_batch_fill = generating.empty() ? n_batch : std::min(n_batch, batch.size() + n_ubatch);
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
@@ -4395,7 +4413,7 @@ private:
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() >= n_batch_fill) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -4553,6 +4571,8 @@ private:
                                     size_t head_c = n_past; // cache
                                     size_t head_p = n_past; // current prompt
 
+                                    const int n_common = n_past;
+
                                     if (mctx) {
                                         // we should never reach this
                                         GGML_ABORT("not supported by multimodal");
@@ -4592,6 +4612,9 @@ private:
                                             head_c += 1;
                                         }
                                     }
+
+                                    // the checkpoints past the common prefix hold the state of the old tokens, not of the shifted ones
+                                    slot.prompt.checkpoints.remove_if([&](const auto & ckpt) { return ckpt->n_tokens > n_common; });
 
                                     SLT_DBG(slot, "after context reuse, new n_past = %d\n", n_past);
                                 }
@@ -4873,7 +4896,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
