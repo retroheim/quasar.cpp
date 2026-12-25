@@ -29,7 +29,7 @@ static __global__ void k_elem_chain(const float * __restrict__ src,
             case TQ_CHAIN_CLAMP:    v = fminf(fmaxf(v, desc.p0[k]), desc.p1[k]); break;
             case TQ_CHAIN_SILU:     v = v / (1.0f + expf(-v)); break;
             case TQ_CHAIN_SIGMOID:  v = 1.0f / (1.0f + expf(-v)); break;
-            case TQ_CHAIN_SOFTPLUS: v = (v > 20.0f) ? v : log1pf(expf(v)); break;  // same form as op_softplus
+            case TQ_CHAIN_SOFTPLUS: v = (v > 20.0f) ? v : logf(1.0f + expf(v)); break;  // same form as op_softplus
             case TQ_CHAIN_GELU:     v = ggml_cuda_op_gelu_single(v); break;  // same form as op_gelu
             case TQ_CHAIN_RELU:     v = fmaxf(v, 0.0f); break;
             case TQ_CHAIN_NEG:      v = -v; break;

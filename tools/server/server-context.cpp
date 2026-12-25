@@ -4251,14 +4251,25 @@ private:
 
         // with many sequences per batch, drafting costs more than it saves (--spec-draft-max-slots)
         int n_slots_generating = 0;
+        // a pending replay cannot be shortened: its rows come off the draft batch limit first
+        int n_slots_replaying = 0;
+        int n_replay_rows     = 0;
         for (const auto & slot : slots) {
-            n_slots_generating += slot.state == SLOT_STATE_GENERATING ? 1 : 0;
+            if (slot.state != SLOT_STATE_GENERATING) {
+                continue;
+            }
+            n_slots_generating++;
+            if (!slot.spec_draft.empty()) {
+                n_slots_replaying++;
+                n_replay_rows += (int) slot.spec_draft.size() + 1;
+            }
         }
         const bool spec_over_slots = params_base.speculative.draft.n_max_slots > 0 &&
                                      n_slots_generating > params_base.speculative.draft.n_max_slots;
         // draft tokens per slot, next to its sampled token (--spec-draft-max-batch)
         const auto draft_limit = [&](int n_max_batch) {
-            return n_max_batch > 0 && n_slots_generating > 0 ? std::max(0, n_max_batch / n_slots_generating - 1) : INT_MAX;
+            const int n_drafting = n_slots_generating - n_slots_replaying;
+            return n_max_batch > 0 && n_drafting > 0 ? std::max(0, (n_max_batch - n_replay_rows) / n_drafting - 1) : INT_MAX;
         };
         const int n_draft_batch = draft_limit(params_base.speculative.draft.n_max_batch);
         const int n_ngram_batch = params_base.speculative.n_max_batch_ngram > 0 ?
@@ -4292,11 +4303,11 @@ private:
                 const int n_draft_max = spec_over_slots ? 0 : std::min(n_draft_batch, slot.get_n_draft_max());
                 const int n_ngram_max = spec_over_slots ? 0 : std::min(n_ngram_batch, slot.get_n_draft_max());
 
+                // stale candidates: a replay never reads them, a new draft refills them
+                slot.spec_draft_q.clear();
+
                 if (n_draft_max > 0 || n_ngram_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
-
-                    // stale candidates: a replay never reads them, a new draft refills them
-                    slot.spec_draft_q.clear();
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse

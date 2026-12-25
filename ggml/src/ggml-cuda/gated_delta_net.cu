@@ -41,7 +41,7 @@ static __global__ void gdn_activate_raw_gates(const float * g, const float * bet
     for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x*gridDim.x) {
         const int64_t h = i % H;
         const float x = g[i] + raw_dt_bias[h];
-        g_out[i]    = raw_a[h] * ((x > 20.0f) ? x : log1pf(expf(x)));
+        g_out[i]    = raw_a[h] * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
         beta_out[i] = 1.0f / (1.0f + expf(-beta[i]));
     }
 }
@@ -154,7 +154,7 @@ gated_delta_net_cuda(const float * q,
             float g0 = *g_t;
             if constexpr (RAW) {
                 const float x = g0 + raw_dt_bias[h_idx];
-                g0 = raw_a[h_idx] * ((x > 20.0f) ? x : log1pf(expf(x)));
+                g0 = raw_a[h_idx] * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
             }
             const float g_val = G_PRECOMPUTED ? g0 : expf(g0);
 
