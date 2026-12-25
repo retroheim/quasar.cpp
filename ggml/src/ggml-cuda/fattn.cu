@@ -3771,7 +3771,7 @@ static bool ggml_cuda_fattn_turbo_mma_applies(const int device, const ggml_tenso
         return false;
     }
     // 5-16 queries (one or two 8x8 tiles), measured on an RTX A4000
-    const bool use_8x8 = cc == GGML_CUDA_CC_AMPERE_GA10X && ggml_cuda_fattn_mma_turbo_8x8_compiled(Q->ne[0], K->type, V->type) &&
+    const bool use_8x8 = cc == GGML_CUDA_CC_AMPERE_GA10X && ampere_mma_available(cc) && ggml_cuda_fattn_mma_turbo_8x8_compiled(Q->ne[0], K->type, V->type) &&
         ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
     return Q->ne[1] <= (use_8x8 ? 16 : 4);
 }

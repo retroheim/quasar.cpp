@@ -2188,7 +2188,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const char *  auto_env = getenv("LLAMA_MTP_AUTO_DRAFT_HEAD");
         const int64_t n_k_req  = auto_env ? atoll(auto_env) : 65536;
         const uint32_t il_mtp  = hparams.n_layer();
-        if (n_k_req >= 1024 && il_mtp < layers.size() && output->ne[1] > n_k_req &&
+        // GPU only: that is where it pays off, and CPU repack buffers cannot be read back
+        ggml_backend_dev_t out_dev = output->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) : nullptr;
+        if (out_dev != nullptr && ggml_backend_dev_type(out_dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                n_k_req >= 1024 && il_mtp < layers.size() && output->ne[1] > n_k_req &&
                 output->ne[2] == 1 && output->ne[3] == 1 && ggml_is_contiguous(output)) {
             auto &       mtp_layer = layers[il_mtp];
             const size_t row_bytes = ggml_row_size(output->type, output->ne[0]);
@@ -2235,7 +2238,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 const int64_t n_k = (int64_t) sel_ids.size();
                 if (n_k >= 1024 && n_k < output->ne[1]) {
                     ggml_init_params dh_ip = {
-                        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+                        /*.mem_size   =*/ 3 * ggml_tensor_overhead(),
                         /*.mem_buffer =*/ nullptr,
                         /*.no_alloc   =*/ true,
                     };
@@ -2249,6 +2252,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         ggml_set_name(dh_w, dh_name);
                         snprintf(dh_name, sizeof(dh_name), "blk.%u.nextn.draft_head_ids.weight", il_mtp);
                         ggml_set_name(dh_ids, dh_name);
+
+                        const auto   it_ws = w_scales.scale.find(output);
+                        ggml_tensor * ws   = it_ws != w_scales.scale.end() ? it_ws->second : nullptr;
+                        ggml_tensor * dh_s = ws && !ggml_is_scalar(ws) ? ggml_new_tensor_1d(dh_ctx.get(), GGML_TYPE_F32, n_k) : nullptr;
+                        if (dh_s) {
+                            ggml_format_name(dh_s, "blk.%u.nextn.draft_head.scale", il_mtp);
+                        }
 
                         ggml_backend_buffer_ptr dh_buf { ggml_backend_alloc_ctx_tensors_from_buft(dh_ctx.get(), buft) };
                         if (dh_buf) {
@@ -2268,9 +2278,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                             if (it_h != hdmd.rot.end()) {
                                 hdmd.rot.emplace(dh_w, it_h->second);
                             }
-                            const auto it_ws = w_scales.scale.find(output);
-                            if (it_ws != w_scales.scale.end()) {
-                                w_scales.scale[dh_w] = it_ws->second;
+                            if (dh_s) {
+                                std::vector<float> full_s((size_t) ggml_nelements(ws));
+                                std::vector<float> sel_s((size_t) n_k);
+                                ggml_backend_tensor_get(ws, full_s.data(), 0, ggml_nbytes(ws));
+                                for (int64_t k = 0; k < n_k; ++k) {
+                                    sel_s[k] = full_s[sel_ids[k]];
+                                }
+                                ggml_backend_tensor_set(dh_s, sel_s.data(), 0, ggml_nbytes(dh_s));
+                                w_scales.scale[dh_w] = dh_s;
+                            } else if (ws) {
+                                w_scales.scale[dh_w] = ws;
                             }
                             const auto it_is = w_scales.input_scale.find(output);
                             if (it_is != w_scales.input_scale.end()) {

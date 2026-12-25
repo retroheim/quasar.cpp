@@ -1670,7 +1670,7 @@ static inline bool ggml_cuda_pq2_multicol(int ncols_dst) {
 #define GGML_CUDA_MMA_VEC_MAX_COLS 16
 static inline bool ggml_cuda_mma_vec(const ggml_type type, const int cc, const int64_t ncols_dst) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    return (type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_PQ2_0) && cc == GGML_CUDA_CC_AMPERE_GA10X &&
+    return (type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_PQ2_0) && cc == GGML_CUDA_CC_AMPERE_GA10X && turing_mma_available(cc) &&
         ncols_dst >= GGML_CUDA_MMA_VEC_MIN_COLS && ncols_dst <= GGML_CUDA_MMA_VEC_MAX_COLS && !ggml_cuda_batch_invariant();
 #else
     GGML_UNUSED_VARS(type, cc, ncols_dst);

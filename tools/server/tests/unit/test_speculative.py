@@ -392,17 +392,19 @@ def test_mtp_two_slots_match_single_slot(monkeypatch, n_max: int, p_stop: str, m
     server.kv_unified = True
     server.start()
 
-    def complete(id_slot, topic):
+    def complete(prompts):
         res = server.make_request("POST", "/completion", data={
-            "prompt": f"<|im_start|>user\nList three {topic}.<|im_end|>\n<|im_start|>assistant\n",
-            "n_predict": 96, "temperature": 0.0, "top_k": 1, "return_tokens": True, "ignore_eos": True, "cache_prompt": False, "id_slot": id_slot,
+            "prompt": prompts,
+            "n_predict": 96, "temperature": 0.0, "top_k": 1, "return_tokens": True, "ignore_eos": True, "cache_prompt": False,
         })
         assert res.status_code == 200
-        return res.body["tokens"], res.body["timings"]["draft_n"], res.body["timings"]["draft_n_accepted"]
+        bodies = res.body if isinstance(res.body, list) else [res.body]
+        return [(b["tokens"], b["timings"]["draft_n"], b["timings"]["draft_n_accepted"]) for b in bodies]
 
-    tasks = [(0, "colors"), (1, "animals that can swim")]
-    alone = [complete(*t) for t in tasks]
-    together = parallel_function_calls([(complete, t) for t in tasks])
+    prompts = [f"<|im_start|>user\nList three {t}.<|im_end|>\n<|im_start|>assistant\n" for t in ("colors", "animals that can swim")]
+    alone = [complete(p)[0] for p in prompts]
+    # one request with both prompts: both slots start in the same server step, so they really generate together
+    together = complete(prompts)
     print("drafted, accepted:", [r[1:] for r in alone], [r[1:] for r in together])
     assert all(n_accepted > 0 for _, _, n_accepted in alone)
     assert [r[0] for r in together] == [r[0] for r in alone]
@@ -447,3 +449,21 @@ def test_mtp_with_ngram_copies_matches_plain(monkeypatch):
     print("accepted:", [r[1] for r in spec])
     assert [r[0] for r in spec] == [r[0] for r in plain]
     assert all(r[1] > 0 for r in spec)
+
+
+@pytest.mark.parametrize("max_batch,ngram_max_batch,drafts", [("8", "1", False), ("1", "8", True)])
+def test_ngram_max_batch_has_its_own_allowance(monkeypatch, max_batch: str, ngram_max_batch: str, drafts: bool):
+    # a batch of 1 leaves no room for a draft: that switches off the drafter it limits, and only that one
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH", max_batch)
+    monkeypatch.setenv("LLAMA_ARG_SPEC_NGRAM_MAX_BATCH", ngram_max_batch)
+    global server
+    server = ServerPreset.small_test()
+    server.spec_type = "ngram-mod"
+    server.start()
+    text = " ".join(f"item {i} is {c}," for i, c in enumerate(["red", "green", "blue", "black", "white", "brown"]))
+    res = server.make_request("POST", "/completion", data={
+        "prompt": f"<|im_start|>user\nRepeat: {text}<|im_end|>\n<|im_start|>assistant\n{text} {text} item 0 is",
+        "n_predict": 96, "temperature": 0.0, "top_k": 1, "ignore_eos": True,
+    })
+    assert res.status_code == 200
+    assert (res.body["timings"].get("draft_n", 0) > 0) == drafts

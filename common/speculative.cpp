@@ -336,7 +336,7 @@ static bool spec_below_p_min(const llama_token_data_array * cur_p, float p_min) 
     return cur_p->data[0].p < p_min;
 }
 
-// longest draft this call may return, <= 0: no limit
+// longest draft this call may return, < 0: no limit, 0: the drafter does not run for this sequence
 static int32_t spec_draft_limit(common_speculative_type type, const common_speculative_draft_params & dp) {
     const bool ngram = type >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE && type <= COMMON_SPECULATIVE_TYPE_SUFFIX;
     return ngram && dp.n_max_ngram >= 0 ? dp.n_max_ngram : dp.n_max;
@@ -3347,7 +3347,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (drafting[seq_id]) {
                     sampled[seq_id] = common_sampler_sample(smpls[seq_id].get(), ctx_dft, i_last[seq_id], true);
-                    p_draft[seq_id] *= common_sampler_get_candidates(smpls[seq_id].get(), true)->data[0].p;
+                    // the drafted token: a probabilistic sampler does not always take the top one
+                    const auto * cand = common_sampler_get_candidates(smpls[seq_id].get(), true);
+                    p_draft[seq_id] *= cand->data[cand->selected].p;
                     p_sum += p_draft[seq_id];
                 }
             }
@@ -4876,13 +4878,25 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     for (auto & impl : spec->impls) {
-        {
+        // sequences this drafter may not draft for wait for the next one
+        std::vector<llama_seq_id> off;
+        bool any_on = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (dp.drafting && spec_draft_limit(impl->type, dp) == 0) {
+                dp.drafting = false;
+                off.push_back(seq_id);
+            }
+            any_on = any_on || dp.drafting;
+        }
+
+        if (any_on) {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
         }
 
-        int n_drafting = 0;
+        int n_drafting = (int) off.size();
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -4926,6 +4940,10 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting) {
                 n_drafting++;
             }
+        }
+
+        for (const llama_seq_id seq_id : off) {
+            dparams[seq_id].drafting = true;
         }
 
         if (n_drafting == 0) {

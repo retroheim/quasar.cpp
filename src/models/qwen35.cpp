@@ -819,7 +819,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     const char * kv_env   = getenv("LLAMA_MTP_KV_ONLY");
     const char * lean_env = getenv("LLAMA_MTP_PREFILL_LEAN");  // the lean prefill implies the K/V-only head pass
     const bool kv_only_on = kv_env ? atoi(kv_env) != 0 : (has_gpu || llama_sycl_present() || (lean_env && atoi(lean_env) != 0));
-    const bool kv_only    = kv_only_on && n_outputs == 0 && cparams.embeddings_nextn_masked;
+    // fused QKV weights have no separate K/V to multiply
+    const bool kv_only    = kv_only_on && n_outputs == 0 && cparams.embeddings_nextn_masked && layer.wk && layer.wv;
 
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();  // an unread input would have no buffer
@@ -856,11 +857,17 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         }
 
         ggml_tensor * Kcur = build_lora_mm(layer.wk, cur);
+        if (layer.wk_b) {
+            Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+        }
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
         cb(Kcur, "mtp_Kcur_normed", il);
 
         ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
+        if (layer.wv_b) {
+            Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+        }
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
         cb(Vcur, "mtp_Vcur", il);
 

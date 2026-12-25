@@ -132,7 +132,7 @@ gdn_replay_f32(const float * q, const float * k, const float * v, const float * 
         if constexpr (RAW) {
             beta_val = 1.0f / (1.0f + expf(-beta_val));
             const float x = g0 + raw_dt_bias[h_idx];
-            g0 = raw_a[h_idx] * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
+            g0 = raw_a[h_idx] * ((x > 20.0f) ? x : log1pf(expf(x)));
         }
         const float g_val = expf(g0);
 

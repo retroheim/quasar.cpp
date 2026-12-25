@@ -4292,7 +4292,7 @@ private:
                 const int n_draft_max = spec_over_slots ? 0 : std::min(n_draft_batch, slot.get_n_draft_max());
                 const int n_ngram_max = spec_over_slots ? 0 : std::min(n_ngram_batch, slot.get_n_draft_max());
 
-                if (n_draft_max > 0) {
+                if (n_draft_max > 0 || n_ngram_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them

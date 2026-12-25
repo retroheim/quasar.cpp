@@ -1209,14 +1209,14 @@ static bool ggml_cuda_gdn_conv_match(ggml_backend_cuda_context & ctx, const ggml
                     !(ca->flags & GGML_TENSOR_FLAG_OUTPUT) && !(sr->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                     ggml_node_get_use_count(cgraph, real_idx[0]) == 1 &&
                     ggml_node_get_use_count(cgraph, real_idx[1]) == 1 &&
-                    ggml_node_get_use_count(cgraph, real_idx[2]) == (ca->src[1] == ca ? 2 : 1) && // ggml_cast: the node is its own src[1]
+                    ggml_node_get_use_count(cgraph, real_idx[2]) == 2 && // ggml_cast: the node is its own src[1]
                     K >= 2 && Kw == std::min<int64_t>(n_t, K) && Kw >= 1 && Kw <= GGML_CUDA_GDN_CONV_MAX_SNAP &&
                     ar->type == GGML_TYPE_F32 && ar->ne[0] == K && ggml_nrows(ar) == 1 &&
                     ggml_get_op_params_f32(ar, 0) == 0.0f && ggml_get_op_params_f32(ar, 1) == (float) K &&
                     ggml_get_op_params_f32(ar, 2) == 1.0f &&
                     sc->src[0] == ar && sc->type == GGML_TYPE_F32 &&
                     ggml_get_op_params_f32(sc, 0) == -1.0f && ggml_get_op_params_f32(sc, 1) == (float) (K - 1) &&
-                    ca->src[0] == sc && ca->src[1] && ca->src[1]->data == ca->data && ca->type == GGML_TYPE_I32 && ggml_is_contiguous(ca) &&
+                    ca->src[0] == sc && ca->src[1] == ca && ca->type == GGML_TYPE_I32 && ggml_is_contiguous(ca) &&
                     so && so->op == GGML_OP_VIEW && so->view_src == ca && so->ne[0] == Kw && ggml_nrows(so) == 1 &&
                     so->nb[0] == sizeof(int32_t) && so->view_offs == (size_t) (K - Kw) * sizeof(int32_t) &&
                     win && win->op == GGML_OP_VIEW && win->view_src == cc && win->type == GGML_TYPE_F32 &&
@@ -4300,8 +4300,8 @@ static int ggml_cuda_try_mmvf_pair(ggml_backend_cuda_context & ctx, ggml_cgraph 
                         ok = false;
                     }
                 }
-                // mm0 and mm1_r stay live until gdn reads them as raw gates
-                for (int q = j_mm1 + 1; ok && q < i_gdn; ++q) {
+                // mm0 and mm1_r stay live until gdn reads them as raw gates, also while it writes its own output
+                for (int q = j_mm1 + 1; ok && q <= i_gdn; ++q) {
                     const ggml_tensor * t = cgraph->nodes[q];
                     if (t == sig || ggml_cuda_is_view_or_noop(t)) {
                         continue;

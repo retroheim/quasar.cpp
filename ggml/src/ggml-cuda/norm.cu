@@ -1349,7 +1349,7 @@ void ggml_cuda_op_add_rms_norm_fwht_fused(
     auto disjoint = [](const void * p0, size_t s0, const void * p1, size_t s1) {
         return !p0 || !p1 || (const char *) p0 + s0 <= (const char *) p1 || (const char *) p1 + s1 <= (const char *) p0;
     };
-    const bool multicta_use = multicta_enabled && (blk == 512 || blk == 1024) && ncols > blk &&
+    const bool multicta_use = multicta_enabled && (blk == 512 || blk == 1024) && ncols > blk && nrows <= 65535 && // grid.y limit
                               disjoint(out, out_bytes, a->data, row_bytes) &&
                               (!b || disjoint(out, out_bytes, b->data, row_bytes)) &&
                               disjoint(normed_d, row_bytes, a->data, row_bytes) &&

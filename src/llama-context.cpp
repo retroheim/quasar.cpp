@@ -2595,6 +2595,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_find(const llama_u
     e.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false,
                                          cparams.op_offload));
     ggml_backend_sched_set_growable(e.sched.get()); // no reserve: the KV length or output count of a shape can grow
+    ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
     for (auto & res : e.res) { res.reset(new llm_graph_result(max_nodes)); }
     return &(graph_cache[key] = std::move(e));
 }
