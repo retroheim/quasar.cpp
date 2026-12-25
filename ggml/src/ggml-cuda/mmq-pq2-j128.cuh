@@ -877,45 +877,44 @@ static __global__ void mul_mat_q_pq2_j128(
             ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile, col_in_tile,
                                      ncols_dst - jt*J - 1);
         }
-        return;
-    }
-
-    // One code path for every segment (a single inlined segment keeps one register allocation): a
-    // segment that ends its tile writes dst; the trailing one (which ends inside a tile) writes the
-    // partial sums of all 128 columns to the fixup buffer of block b and is necessarily the last.
-    while (kbc < kbc_stop) {
-        const int t  = kbc / nkb;
-        const int jt = t % ntx;
-        const int it = t / ntx;
-        const bool ends_tile = kb0_stop == nkb;
-        const bool whole     = ADD && ends_tile && kb0_start == 0; // completes its tile alone: adds the residual
-        float acc[2][4][4] = {{{0.0f}}};
-        if (whole) {
-            ggml_cuda_pq2_j128_res_hint(res, stride_col_dst, it*I + q*ROWS, jt*J, ncols_dst);
-        }
-        ggml_cuda_pq2_j128_segment<CPA,COMPACT,D1,XT,S128>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, kb0_start, kb0_stop, ph);
-        if (!ends_tile) {
-            ggml_cuda_pq2_j128_store(acc, tmp_fixup + (int64_t) b*(J*I), I, row_in_tile, col_in_tile, J - 1);
-            return;
-        }
-        if constexpr (ADD) {
+    } else {
+        // One code path for every segment (a single inlined segment keeps one register allocation): a
+        // segment that ends its tile writes dst; the trailing one (which ends inside a tile) writes the
+        // partial sums of all 128 columns to the fixup buffer of block b and is necessarily the last.
+        while (kbc < kbc_stop) {
+            const int t  = kbc / nkb;
+            const int jt = t % ntx;
+            const int it = t / ntx;
+            const bool ends_tile = kb0_stop == nkb;
+            const bool whole     = ADD && ends_tile && kb0_start == 0; // completes its tile alone: adds the residual
+            float acc[2][4][4] = {{{0.0f}}};
             if (whole) {
-                const int64_t off = (int64_t) jt*J*stride_col_dst + it*I;
-                ggml_cuda_pq2_j128_store_add(acc, dst_add + off, res + off, stride_col_dst, row_in_tile, col_in_tile,
-                                             ncols_dst - jt*J - 1);
-            } else {
-                ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile,
-                                         col_in_tile, ncols_dst - jt*J - 1);
+                ggml_cuda_pq2_j128_res_hint(res, stride_col_dst, it*I + q*ROWS, jt*J, ncols_dst);
             }
-        } else {
-            ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile, col_in_tile,
-                                     ncols_dst - jt*J - 1);
-        }
+            ggml_cuda_pq2_j128_segment<CPA,COMPACT,D1,XT,S128>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, kb0_start, kb0_stop, ph);
+            if (!ends_tile) {
+                ggml_cuda_pq2_j128_store(acc, tmp_fixup + (int64_t) b*(J*I), I, row_in_tile, col_in_tile, J - 1);
+                return;
+            }
+            if constexpr (ADD) {
+                if (whole) {
+                    const int64_t off = (int64_t) jt*J*stride_col_dst + it*I;
+                    ggml_cuda_pq2_j128_store_add(acc, dst_add + off, res + off, stride_col_dst, row_in_tile, col_in_tile,
+                                                 ncols_dst - jt*J - 1);
+                } else {
+                    ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile,
+                                             col_in_tile, ncols_dst - jt*J - 1);
+                }
+            } else {
+                ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile, col_in_tile,
+                                         ncols_dst - jt*J - 1);
+            }
 
-        kbc += nkb;
-        kbc -= kbc % nkb;
-        kb0_start = 0;
-        kb0_stop  = min(nkb, kbc_stop - kbc);
+            kbc += nkb;
+            kbc -= kbc % nkb;
+            kb0_start = 0;
+            kb0_stop  = min(nkb, kbc_stop - kbc);
+        }
     }
 #else
     NO_DEVICE_CODE;

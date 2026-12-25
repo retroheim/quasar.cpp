@@ -1146,6 +1146,10 @@ template <int N, int B, bool has_add, bool q8, ggml_cuda_q8_1_layout layout, boo
 static __global__ void __launch_bounds__(B / 4, 4) add_rms_norm_fwht_multicta_f32(
         const float * a, const float * b, const float * weight, const float * signs,
         float * sum, float * normed, void * dst_ptr, const float eps, const float fwht_scale) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(a, b, weight, signs, sum, normed, dst_ptr, eps, fwht_scale);
+    NO_DEVICE_CODE; // written for 32-lane warps, not launched on HIP
+#else
     static_assert((B == 512 || B == 1024) && N > B && N % B == 0 && N % 1024 == 0, "bad multicta norm+fwht shape");
     constexpr int NT        = B / 4;
     constexpr int NE_BLK    = 4;
@@ -1298,6 +1302,7 @@ static __global__ void __launch_bounds__(B / 4, 4) add_rms_norm_fwht_multicta_f3
             }
         }
     }
+#endif // GGML_USE_HIP
 }
 
 // ncols: the row width; blk: the Hadamard block width (the transform matrix is blk x blk, applied to each blk-element
@@ -1333,8 +1338,12 @@ void ggml_cuda_op_add_rms_norm_fwht_fused(
     const bool vec_norm = !add && rms_norm_vector_enabled() && ncols <= 16384 &&
                           ggml_cuda_is_aligned(a, 16) && ggml_cuda_is_aligned(weight, 16) &&
                           ((uintptr_t) (normed ? normed->data : rms_norm->data) % 16 == 0);
+#if defined(GGML_USE_HIP)
+    static const bool multicta_enabled = false;
+#else
     static const bool multicta_enabled = getenv("GGML_CUDA_NORM_FWHT_MULTICTA") == nullptr ||
                                          atoi(getenv("GGML_CUDA_NORM_FWHT_MULTICTA")) != 0;
+#endif
     const size_t row_bytes = (size_t) nrows * ncols * sizeof(float);
     const size_t out_bytes = q8 ? (size_t) (ggml_cuda_q8_1_layout_cols(q8_layout, nrows) * ncols) * sizeof(block_q8_1) / QK8_1 : row_bytes;
     auto disjoint = [](const void * p0, size_t s0, const void * p1, size_t s1) {
