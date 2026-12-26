@@ -12473,8 +12473,8 @@ struct test_mul_mat_fusion : public test_case {
     // mat-vecs have no epilogue at all, so those cases check the numbers only.
     const char * required_fusion() override {
         if (m > 1 && !(use_id && ggml_is_quantized(type) && m <= 4)) {
-            // dense multi-column GLU epilogue: ternary weights on sm_86 (the counter reports -2 elsewhere)
-            const bool mc = !use_id && with_gate && (type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PTQ1_0) && (m == 4 || m == 8);
+            // dense multi-column GLU epilogue: ternary weights on sm_86 (the counter reports -2 elsewhere), no broadcast bias
+            const bool mc = !use_id && with_gate && !with_bias && (type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PTQ1_0) && (m == 4 || m == 8);
             return mc ? "mul_mat_glu_mc" : nullptr;
         }
         return with_gate ? "mul_mat_glu" : (with_bias ? "mul_mat_bias" : nullptr);
