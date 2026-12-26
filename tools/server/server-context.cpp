@@ -75,11 +75,13 @@ static common_speculative_output_limits server_output_limits(const common_params
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 // idxs has one entry more than draft to sample the token after the replay, or as many for a part of a split replay
+// the first n_silent tokens do not advance grammar or reasoning state (synthetic drafts)
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
-        const llama_tokens & draft) {
+        const llama_tokens & draft,
+        size_t n_silent = 0) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 || idxs.size() == draft.size());
 
     std::vector<llama_token> result;
@@ -88,7 +90,7 @@ static std::vector<llama_token> server_accept_replay(
     for (size_t i = 0; i < draft.size(); ++i) {
         // the token is discarded - the call is what advances the sampler over this position
         common_sampler_sample(smpl, ctx, idxs[i]);
-        common_sampler_accept(smpl, draft[i], true);
+        common_sampler_accept(smpl, draft[i], i >= n_silent);
         result.push_back(draft[i]);
     }
 
@@ -4279,17 +4281,23 @@ private:
                 n_slots_replaying++;
             }
         }
-        // a step verifies at most --spec-draft-max-batch rows (the n-gram limit if that is larger). The pending replays
-        // share what the other generating slots leave, and a longer replay is split over several steps
-        const int n_rows_max = params_base.speculative.draft.n_max_batch > 0 ?
-            std::max(params_base.speculative.draft.n_max_batch, params_base.speculative.n_max_batch_ngram) : 0;
-        const int n_replay_max = n_rows_max > 0 && n_slots_replaying > 0 ?
-            std::max(2, (n_rows_max - (n_slots_generating - n_slots_replaying)) / n_slots_replaying) : INT_MAX;
+        // a step verifies at most --spec-draft-max-batch rows (--spec-ngram-max-batch for a copied draft). The pending
+        // replays share what the other generating slots leave, and a longer replay is split over several steps
+        const auto replay_max = [&](const server_slot & slot) {
+            if (n_slots_replaying == 0 || slot.spec_draft.empty()) {
+                return INT_MAX;
+            }
+            const int n_max_ngram = params_base.speculative.n_max_batch_ngram;
+            const int n_rows_max  = n_max_ngram > 0 && common_speculative_last_is_ngram(spec.get(), slot.id) ?
+                n_max_ngram : params_base.speculative.draft.n_max_batch;
+            return n_rows_max > 0 ?
+                std::max(2, (n_rows_max - (n_slots_generating - n_slots_replaying)) / n_slots_replaying) : INT_MAX;
+        };
         // the rows of the replays come off the draft batch limit first
         int n_replay_rows = 0;
         for (const auto & slot : slots) {
             if (slot.state == SLOT_STATE_GENERATING && !slot.spec_draft.empty()) {
-                n_replay_rows += std::min(n_replay_max, (int) slot.spec_draft.size() + 1);
+                n_replay_rows += std::min(replay_max(slot), (int) slot.spec_draft.size() + 1);
             }
         }
         const bool spec_over_slots = params_base.speculative.draft.n_max_slots > 0 &&
@@ -4434,7 +4442,7 @@ private:
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
-            slot.split_replay(n_replay_max);
+            slot.split_replay(replay_max(slot));
             slot.handle_last_sampled_token(batch);
         });
 
@@ -5484,7 +5492,9 @@ private:
                     llama_tokens known = slot.spec_draft;
                     known.push_back(slot.spec_replay_rest.front());
                     slot.spec_replay_rest.erase(slot.spec_replay_rest.begin());
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, known);
+                    // only the last token of a synthetic replay comes from the target
+                    const size_t n_silent = synth_probs.empty() ? 0 : known.size() - (slot.spec_replay_rest.empty() ? 1 : 0);
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, known, n_silent);
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(

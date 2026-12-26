@@ -163,9 +163,9 @@ policy (hysteresis, geometric, p_min) instead of carrying its own copy.
 
 `--spec-draft-max-batch N` shortens the drafts of the model-based types so that all generating slots together verify at most `N` tokens in one pass, 0 = no limit (default). A pass costs about the same up to the width of the mat-vec kernel: 8 columns on an RTX A4000.
 
-`--spec-ngram-max-batch N` is the same limit for the drafts of the n-gram and suffix types, 0 = use `--spec-draft-max-batch` (default). It is a separate limit and can be larger than the one for the model-based types.
+`--spec-ngram-max-batch N` is the same limit for the drafts of the n-gram and suffix types, 0 = use `--spec-draft-max-batch` (default). It is a separate limit and can be larger than the one for the model-based types, so a pass with such a draft can verify more than `--spec-draft-max-batch` tokens.
 
-A context that cannot roll back partially replays the accepted tokens of a rejected draft. A replay that does not fit the limit is split over several steps. Each generating slot takes at least one token per step, and a replaying slot two, so a lower limit than that cannot be met. A copied draft costs nothing to make and is mostly accepted, so a wider pass pays.
+A context that cannot roll back partially replays the accepted tokens of a rejected draft. A replay that does not fit the limit of the drafter that made the draft is split over several steps. Each generating slot takes at least one token per step, and a replaying slot two, so a lower limit than that cannot be met. A copied draft costs nothing to make and is mostly accepted, so a wider pass pays.
 
 
 ### DSpark (`draft-dspark`)

@@ -336,10 +336,13 @@ static bool spec_below_p_min(const llama_token_data_array * cur_p, float p_min) 
     return cur_p->data[0].p < p_min;
 }
 
+static bool spec_is_ngram(common_speculative_type type) {
+    return type >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE && type <= COMMON_SPECULATIVE_TYPE_SUFFIX;
+}
+
 // longest draft this call may return, < 0: no limit, 0: the drafter does not run for this sequence
 static int32_t spec_draft_limit(common_speculative_type type, const common_speculative_draft_params & dp) {
-    const bool ngram = type >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE && type <= COMMON_SPECULATIVE_TYPE_SUFFIX;
-    return ngram && dp.n_max_ngram >= 0 ? dp.n_max_ngram : dp.n_max;
+    return spec_is_ngram(type) && dp.n_max_ngram >= 0 ? dp.n_max_ngram : dp.n_max;
 }
 
 static bool spec_seq_truncate(llama_memory_t mem, llama_seq_id seq_id, llama_pos p0) {
@@ -4959,6 +4962,11 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+}
+
+bool common_speculative_last_is_ngram(const common_speculative * spec, llama_seq_id seq_id) {
+    const common_speculative_impl * impl = spec->impl_last[seq_id];
+    return impl != nullptr && spec_is_ngram(impl->type);
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
