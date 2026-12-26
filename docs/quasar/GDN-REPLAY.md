@@ -64,7 +64,7 @@ Codegen benchmark (`scripts/quasar-codegen-bench.py`, 8 distinct ~5k-token repo-
 `test-backend-ops -o GATED_DELTA_NET_REPLAY`: replay chain versus the snapshot chain on
 the same backend must match exactly (max |diff| = 0), and the replay chain must match the CPU backend (NMSE <= 1e-7).
 Cases cover prompt-sized launches, partial and full rejection, a prompt after pending records, 1, 2, 3 and 4
-sequences with different pending record counts per sequence, and raw gates (the kernel applies softplus and sigmoid).
+sequences with different pending record counts per sequence, and raw gates (the kernel applies softplus and sigmoid). The raw gate case is compared with the CPU backend only, not with the snapshot chain.
 
 ## Limits
 
@@ -75,7 +75,7 @@ sequences with different pending record counts per sequence, and raw gates (the 
 ## Server validation (NVIDIA)
 
 ```
-build-cuda/bin/test-backend-ops -b CUDA0 -o GATED_DELTA_NET_REPLAY      # exact replay == snapshot
+build-cuda/bin/test-backend-ops -b CUDA0 -o GATED_DELTA_NET_REPLAY      # exact replay == snapshot (raw gates: CPU only)
 LLAMA_GDN_REPLAY_MULTI=1 scripts/quasar-serve-bonsai.sh 9b              # check "GDN rollback by replay: on" with -lv 4
 scripts/quasar-codegen-bench.py --url http://127.0.0.1:8091 --scenario distinct --requests 8 --concurrency 4 --temp 0 --no-think
 ```

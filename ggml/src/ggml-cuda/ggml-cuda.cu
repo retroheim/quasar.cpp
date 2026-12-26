@@ -7684,6 +7684,13 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "sigmoid_mul_fwht_q8") == 0) {
         return turing ? ctx->fusion_stats.sigmoid_mul_fwht_q8 : -2;
     }
+    // the _ga10x names count the same fusions, for shapes that only sm_86 is sure to take
+    if (strcmp(name, "norm_swiglu_fwht_q8_ga10x") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.norm_swiglu_fwht_q8 : -2;
+    }
+    if (strcmp(name, "sigmoid_mul_fwht_q8_ga10x") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.sigmoid_mul_fwht_q8 : -2;
+    }
     return -1;
 }
 

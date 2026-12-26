@@ -709,14 +709,19 @@ struct case_shared_batch : ctx_test {
 };
 
 // a later decode of two other sequences moves the cell of a sequence that can still roll back: the rollback window and
-// its snapshots have to move with it
+// its snapshots have to move with it. If a rollback is pending, that decode applies it and closes the window
 struct case_moved_rollback : ctx_test {
+    const bool pending;
+
+    explicit case_moved_rollback(bool pending) : pending(pending) {}
+
     test_group group() const override { return TEST_GROUP_RS; }
 
-    const char * name() const override { return "moved_rollback"; }
+    const char * name() const override { return pending ? "moved_pending_rollback" : "moved_rollback"; }
 
     const char * description() const override {
-        return "a sequence moved to another cell can still roll back";
+        return pending ? "a sequence moved while a rollback is pending refuses a second one"
+                       : "a sequence moved to another cell can still roll back";
     }
 
     std::string skip_reason(model_run & mr) const override {
@@ -761,18 +766,33 @@ struct case_moved_rollback : ctx_test {
                     llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, last_ref.get()) == 0,
                 "the decode to roll back failed");
 
+        // the next position of sequence 0
+        const llama_pos p0 = pending ? 10 : 6;
+        if (pending) {
+            if (!llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 0, p0, -1)) {
+                return case_result::skip("the model cannot roll back");
+            }
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, p0, -1), "the rollback failed");
+        }
+
         // one token for sequences 2 and 1: they become neighbors and sequence 0 moves out of their way
         common_batch batch(ctx.get());
         batch.add(gen_token(n_vocab, 2, 4), 4, 2, true);
         batch.add(gen_token(n_vocab, 1, 4), 4, 1, true);
         CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "the decode failed");
 
-        if (!llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 0, 6, -1)) {
-            return case_result::skip("the model cannot roll back");
+        if (pending) {
+            // the snapshots are still counted from the position before the first rollback
+            CTX_REQUIRE(!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, p0 - 2, -1),
+                    "a second rollback was accepted after the first one was applied");
+        } else {
+            if (!llama_memory_seq_rm(llama_get_memory(ctx_ref.get()), 0, p0, -1)) {
+                return case_result::skip("the model cannot roll back");
+            }
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, p0, -1), "the moved sequence cannot roll back");
         }
-        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 6, -1), "the moved sequence cannot roll back");
 
-        for (llama_pos pos = 6; pos < 10; ++pos) {
+        for (llama_pos pos = p0; pos < p0 + 4; ++pos) {
             const llama_token tok = gen_token(n_vocab, 0, pos);
 
             std::vector<float> logits;
@@ -938,7 +958,8 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_clear>());
     cases.push_back(std::make_unique<case_seq_keep>());
     cases.push_back(std::make_unique<case_shared_batch>());
-    cases.push_back(std::make_unique<case_moved_rollback>());
+    cases.push_back(std::make_unique<case_moved_rollback>(false));
+    cases.push_back(std::make_unique<case_moved_rollback>(true));
 
     return cases;
 }

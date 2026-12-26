@@ -8620,7 +8620,13 @@ struct test_norm_gate_fwht_q8 : public test_case {
     std::string vars() override { return VARS_TO_STR5(swiglu, n_head, n_t, n_rep, wtype); }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
-    const char * required_fusion() override { return swiglu ? "norm_swiglu_fwht_q8" : "sigmoid_mul_fwht_q8"; }
+    const char * required_fusion() override {
+        // PTQ1_0 with 1 or more than 4 columns: the q8_1 layout and the mat-vec limit both allow it on sm_86
+        if (wtype == GGML_TYPE_PTQ1_0 && (n_t == 1 || n_t > 4)) {
+            return swiglu ? "norm_swiglu_fwht_q8_ga10x" : "sigmoid_mul_fwht_q8_ga10x";
+        }
+        return swiglu ? "norm_swiglu_fwht_q8" : "sigmoid_mul_fwht_q8";
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t K = S * n_head;

@@ -751,6 +751,16 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
     }
 
+    // a decode that gathers a cell applies its pending rollback without moving the older snapshots back with it,
+    // so that cell cannot roll back again (the cells of this ubatch get a new window below)
+    for (auto & cell : cells) {
+        for (const llama_seq_id seq_id : cell.seq_id) {
+            if (rs_idx[seq_id] != 0) {
+                cell.rs_max = 0;
+            }
+        }
+    }
+
     // update the pos of the used seqs
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const uint32_t i = s*n_seq_tokens;

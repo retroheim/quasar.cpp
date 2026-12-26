@@ -4636,7 +4636,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_MAX_SLOTS"));
     add_opt(common_arg(
         {"--spec-draft-max-batch"}, "N",
-        string_format("shorten the drafts so that all generating slots together verify at most N tokens per step, 0 = no limit (default: %d)", params.speculative.draft.n_max_batch),
+        string_format("shorten the drafts of the model-based types so that all generating slots together verify at most N tokens per step (a pending replay can exceed it), 0 = no limit (default: %d)", params.speculative.draft.n_max_batch),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
@@ -4646,7 +4646,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH"));
     add_opt(common_arg(
         {"--spec-ngram-max-batch"}, "N",
-        string_format("--spec-draft-max-batch for the drafts of the n-gram and suffix types, 0 = same limit (default: %d)", params.speculative.n_max_batch_ngram),
+        string_format("--spec-draft-max-batch for the drafts of the n-gram and suffix types, can be larger, 0 = same limit (default: %d)", params.speculative.n_max_batch_ngram),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
