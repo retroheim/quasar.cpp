@@ -4635,6 +4635,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_MAX_SLOTS"));
     add_opt(common_arg(
+        {"--spec-draft-max-batch"}, "N",
+        string_format("shorten the drafts of the model-based types so that all generating slots together verify at most N tokens per step, 0 = no limit (default: %d)", params.speculative.draft.n_max_batch),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.n_max_batch = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH"));
+    add_opt(common_arg(
+        {"--spec-ngram-max-batch"}, "N",
+        string_format("--spec-draft-max-batch for the drafts of the n-gram and suffix types, can be larger, 0 = same limit (default: %d)", params.speculative.n_max_batch_ngram),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.n_max_batch_ngram = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_NGRAM_MAX_BATCH"));
+    add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",
         [](common_params & params, const std::string & value) {
@@ -4700,6 +4720,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-p-stop"}, "P",
+        string_format("draft-mtp: end the draft after the token that brings the product of the draft probabilities below P, 0 = off (default: %.2f)",
+                      (double)params.speculative.draft.p_stop),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.p_stop = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_STOP"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},

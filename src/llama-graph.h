@@ -392,6 +392,9 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // I32 [n_rs]: cache row of each state without the rollback offset, set when cells move and there are snapshot planes
+    ggml_tensor * s_src = nullptr;
+
     // GDN rows mode only (see build_rs_write_rows): I64 [n_write*n_seqs]
     // cache-row indices for the snapshot SET_ROWS scatter; created lazily,
     // shared across recurrent layers
@@ -401,9 +404,9 @@ public:
     // ARC-LAB GDN rollback by replay (llama_memory_recurrent::rpl), null when off:
     ggml_tensor * s_rpl_rows  = nullptr; // I32 [n_rs]: plane-0 S row each state is read from (no rollback plane)
     ggml_tensor * s_rpl_main  = nullptr; // view [n_seqs]
-    ggml_tensor * s_rpl_extra = nullptr; // view [n_rs - n_seqs]
     ggml_tensor * s_rpl_ctrl  = nullptr; // I32 [2, n_seqs]: {records to re-apply, their bank}
     ggml_tensor * s_rpl_wrow  = nullptr; // I64 [n_seqs]: bank the new records go to
+    bool          rpl_in_place = false;  // the graph reads the states and records from their cells (get_rpl_in_place)
 
     const llama_memory_recurrent_context * mctx;
 

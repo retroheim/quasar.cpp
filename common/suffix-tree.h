@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -15,12 +14,7 @@
 // Used to find matching patterns in context and generate draft tokens
 // by following the most frequent continuation path.
 //
-// Reference: "Suffix Decoding" (Saxena et al., 2024) — arXiv:2411.04975
-
-struct common_suffix_node {
-    int64_t count = 0;
-    std::unordered_map<llama_token, std::unique_ptr<common_suffix_node>> children;
-};
+// Reference: "Suffix Decoding" (Saxena et al., 2024) - arXiv:2411.04975
 
 class common_suffix_tree {
 public:
@@ -55,11 +49,31 @@ public:
     int  token_count() const { return (int)_tokens.size(); }
 
 private:
+    // Flat arena node: inline first child covers single-branch paths without extra edges,
+    // small multi-branch nodes chain through _edges, and high-degree hubs promote into _maps.
+    struct node {
+        int64_t     count       = 0;
+        llama_token first_tok   = -1;
+        int32_t     first_child = -1;
+        int32_t     extra_head  = -1; // -1: none, >= 0: _edges head, <= -2: _maps[-(extra_head + 2)]
+        llama_token best_tok    = -1;
+        int32_t     best_child  = -1;
+    };
+
+    struct edge {
+        llama_token tok   = -1;
+        int32_t     child = -1;
+        int32_t     next  = -1;
+    };
+
     int _max_depth;
-    std::unique_ptr<common_suffix_node> _root;
+    std::vector<node> _nodes;
+    std::vector<edge> _edges;
+    std::vector<std::unordered_map<llama_token, int32_t>> _maps;
+    std::vector<int32_t> _frontier;
     std::vector<llama_token> _tokens;
     int _n_inserted = 0;
 
-    void _insert_suffix(int start_pos);
-    void _extend_suffix(int start_pos, int old_len, int new_len);
+    int32_t _find_child(int32_t parent_idx, llama_token tok) const;
+    int32_t _get_or_add_child(int32_t parent_idx, llama_token tok);
 };

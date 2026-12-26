@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
 
-from glob import glob
-import os
-
 HEAD_SIZES_KQ = [40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576]
 
 # DKQ -> DV override for asymmetric head dims.
@@ -104,8 +101,8 @@ def get_short_name(long_quant_name):
     return long_quant_name.replace("GGML_TYPE_", "").lower()
 
 
-for filename in glob("*.cu"):
-    os.remove(filename)
+# No "delete every *.cu" pass: the fork keeps hand-written instances here (turbo, pq2_0m, dkq640); open("w") replaces generated files.
+# shortcut: a generated file dropped from the lists above is not removed, delete it by hand.
 
 for type_k in TYPES_KV_TILE_MMA:
     for type_v in TYPES_KV_TILE_MMA:

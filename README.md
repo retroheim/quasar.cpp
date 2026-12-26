@@ -150,6 +150,8 @@ tested batch size and with each route forced. The one deliberate exception is th
 ### ⚙️ Kernels
 - **CUDA**: expert tables in MMVQ / MMQ / MMVF with fused gate/up + GLU, ik types in MMQ,
   capture-always CUDA-graph prefill (opt-in)
+- **CUDA, ternary**: tensor core kernels for `PTQ1_0` on sm_86 Ampere cards, see
+  [`CUDA-TERNARY-SPEED.md`](docs/quasar/CUDA-TERNARY-SPEED.md)
 - **Vulkan**: 2× faster `PTQ1_0` prefill on RDNA4, fused gated-delta-net gates, RDNA4 coopmat
   subgroup pinning, opt-in command-buffer replay
 - **CPU**: ik_llama AVX2 tile kernels (10–30× over the scalar path for ik types) and an iqk MoE
@@ -163,6 +165,8 @@ tested batch size and with each route forced. The one deliberate exception is th
 ### 🚀 Serving
 - Speculative decoding with MTP heads, n-gram, DFlash and suffix trees, combinable
 - `--spec-draft-max-slots` stops drafting once enough slots are busy that it no longer pays
+- `--spec-draft-max-batch` shortens the drafts when several slots share one verification pass
+- `--spec-ngram-max-batch` gives drafts copied from the context (n-gram, suffix) their own, wider limit
 - Prompt-cache reuse with checkpoints for hybrid linear-attention models
 - `scripts/quasar-serve-bonsai.sh`: the measured-best launch configs, one command
 

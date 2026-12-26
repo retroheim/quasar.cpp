@@ -1451,7 +1451,7 @@ void llama_context::sched_reserve() {
         sched.reset();
     }
 
-    mtp_chain_cache.clear();  // ARC-LAB: built under the old settings
+    graph_cache.clear();  // ARC-LAB: built under the old settings
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1999,6 +1999,9 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        for (auto & [key, e] : graph_cache) {
+            e.active = nullptr;
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2531,8 +2534,12 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
 
     ggml_tensor *            src = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
     const ggml_backend_dev_t dev = model.dev_layer(model.hparams.n_layer());
-    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
-        (src->type != GGML_TYPE_PTQ1_0 && src->type != GGML_TYPE_F16 && src->type != GGML_TYPE_F32)) {
+    const bool type_ok = src->type == GGML_TYPE_PTQ1_0 || src->type == GGML_TYPE_PQ2_0 ||
+                         src->type == GGML_TYPE_Q4_K   || src->type == GGML_TYPE_Q5_K  ||
+                         src->type == GGML_TYPE_Q6_K   || src->type == GGML_TYPE_Q8_0  ||
+                         src->type == GGML_TYPE_F16    || src->type == GGML_TYPE_BF16  ||
+                         src->type == GGML_TYPE_F32;
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || !type_ok) {
         LLAMA_LOG_INFO("%s: MTP chain: no device copy of token_embd (%s), host lookups\n", __func__, ggml_type_name(src->type));
         return;
     }
@@ -2572,22 +2579,41 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
             ggml_type_name(src->type), staging.size() / 1048576.0, ggml_backend_dev_name(dev));
 }
 
-llama_context::mtp_chain_entry * llama_context::mtp_chain_entry_for(uint32_t n_tokens) {
-    const uint32_t key = (cparams.mtp_chain_n << 16) | n_tokens;
-    auto it = mtp_chain_cache.find(key);
-    if (it != mtp_chain_cache.end()) {
+llama_context::graph_cache_entry * llama_context::graph_cache_find(const llama_ubatch & ubatch) {
+    // graph reuse compares sequence ids only for equal_seqs() ubatches (llm_graph_params::allow_reuse)
+    const uint64_t seq_key = ubatch.equal_seqs() ? (uint64_t) ubatch.seq_id_unq[0] + 1 : 0;
+    const uint64_t key     = ((uint64_t) cparams.mtp_chain_n << 49) | (seq_key << 40) |
+                             ((uint64_t) ubatch.n_seqs_unq << 32) | ubatch.n_tokens;
+    auto it = graph_cache.find(key);
+    if (it != graph_cache.end()) {
+        it->second.last_use = ++graph_cache_uses;
         return &it->second;
     }
-    if (mtp_chain_cache.size() >= 16) {  // shapes are catch-up rows (1..n_max+1) + steps: a handful in practice
+    if (graph_cache.size() >= 16) {  // each entry holds compute buffers: drop only the least recently used shape
         synchronize();
-        mtp_chain_cache.clear();
+        graph_cache.erase(std::min_element(graph_cache.begin(), graph_cache.end(),
+                [](const auto & a, const auto & b) { return a.second.last_use < b.second.last_use; }));
     }
     const size_t max_nodes = graph_max_nodes();
-    mtp_chain_entry e;
+    graph_cache_entry e;
     e.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false,
                                          cparams.op_offload));
+    ggml_backend_sched_set_growable(e.sched.get()); // no reserve: the KV length or output count of a shape can grow
+    ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
     for (auto & res : e.res) { res.reset(new llm_graph_result(max_nodes)); }
-    return &(mtp_chain_cache[key] = std::move(e));
+    e.last_use = ++graph_cache_uses;
+    return &(graph_cache[key] = std::move(e));
+}
+
+void llama_context::graph_cache_swap(graph_cache_entry * entry) {
+    for (graph_cache_entry * e : { graph_cache_cur, entry }) {
+        if (e) {
+            std::swap(sched,              e->sched);
+            std::swap(gf_res_prev,        e->res);
+            std::swap(gf_res_prev_active, e->active);
+        }
+    }
+    graph_cache_cur = entry;
 }
 
 void llama_context::host_timing_stats::report(const char * tag) {
@@ -3201,7 +3227,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        bool allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
+        if (!allocated && graph_cache_cur && cparams.mtp_chain_n == 0) {
+            // no memory for one more compute buffer: go back to the buffer reserved for this context
+            LLAMA_LOG_WARN("%s: not enough memory to keep a graph per batch shape, drafts of varying length will be slower\n", __func__);
+            graph_cache_tgt = false;
+            graph_cache_swap(nullptr);
+            synchronize();
+            graph_cache.clear();
+
+            gf_res_prev_active = nullptr;
+            res = get_gf_res_prev();
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            gf        = model.build_graph(graph_params(res, ubatch, mctx, gtype));
+            allocated = gf && ggml_backend_sched_alloc_graph(sched.get(), gf);
+        }
+        if (!allocated) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
@@ -3862,17 +3905,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        // ARC-LAB: a chained MTP draft runs on the cached scheduler + graph of its batch shape (mtp_chain_cache)
-        mtp_chain_entry * chain_e = cparams.mtp_chain_n > 0 ? mtp_chain_entry_for(ubatch.n_tokens) : nullptr;
-        if (chain_e) {
-            std::swap(sched,       chain_e->sched);
-            std::swap(gf_res_prev, chain_e->res);
-            std::swap(gf_res_prev_active, chain_e->active);
+        // ARC-LAB: a chained MTP draft and the small batches of a speculative target (the draft length changes from step to
+        // step) run on the cached scheduler + graph of their batch shape
+        const bool chain = cparams.mtp_chain_n > 0;
+        if (chain || (graph_cache_tgt && cparams.n_rs_seq > 0 && ubatch.n_tokens <= 16 && !cparams.pipeline_parallel &&
+                      !kv_stream_phase_arena.configured)) {
+            graph_cache_swap(graph_cache_find(ubatch));
         }
+        const auto swap_back = [](llama_context * ctx) { ctx->graph_cache_swap(nullptr); };
+        std::unique_ptr<llama_context, decltype(swap_back)> swap_guard(this, swap_back);
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
-        if (chain_e) {
+        if (chain) {
             // the per-step argmax rows, mapped to tokens in get_mtp_chain_ids()
             if (res && res->t_mtp_chain_ids) {
                 // one copy of all the ids (LLAMA_MTP_CHAIN_TIGHT bit 16)
@@ -3892,9 +3937,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
                 mtp_chain_n_out = (uint32_t) res->t_mtp_chain.size();
             }
-            std::swap(sched,       chain_e->sched);
-            std::swap(gf_res_prev, chain_e->res);
-            std::swap(gf_res_prev_active, chain_e->active);
         }
 
         if (!res) {

@@ -74,6 +74,13 @@ static int ggml_cuda_env_tristate(const char * name) {
     return e == nullptr ? -1 : (atoi(e) != 0 ? 1 : 0);
 }
 
+// GGML_CUDA_MMQ_SCALE128=1: MMQ activations in the D4 layout share one scale per 128 values instead of one per 32. The
+// PTQ1_0 J=128 kernel then sums a whole block in integers. Faster prefill, slightly coarser rounding: off by default.
+static bool ggml_cuda_mmq_scale128() {
+    static const bool enabled = ggml_cuda_env_tristate("GGML_CUDA_MMQ_SCALE128") == 1;
+    return enabled;
+}
+
 // GGML_CUDA_PREFILL_OPT: the prefill paths that measured faster with byte-identical output
 // (GGML_CUDA_GDN_L8P, GGML_CUDA_PTQ1_J128, GGML_CUDA_FWHT_MMQ with GGML_CUDA_FWHT_MMQ_GLU).
 // Unset: on for the NVIDIA architectures where it was measured (A100 cc 800, Ada cc 890, Hopper cc 900-999,
@@ -1010,6 +1017,16 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * GGML_CUDA_RESTR
     }
 }
 
+// softplus of the fused GDN and chain kernels, the same as the unfused op_softplus so fusing does not change results.
+// HIP keeps log(1 + e): log1pf lowers the occupancy of those kernels
+static __device__ __forceinline__ float ggml_cuda_softplus_fused(const float x) {
+#if defined(GGML_USE_HIP)
+    return (x > 20.0f) ? x : logf(1.0f + expf(x));
+#else
+    return (x > 20.0f) ? x : log1pf(expf(x));
+#endif
+}
+
 static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 #if CUDART_VERSION >= 12080
     const nv_bfloat16 e = __nv_cvt_e8m0_to_bf16raw(x);
@@ -1305,6 +1322,7 @@ enum ggml_cuda_q8_1_layout : int {
     GGML_CUDA_Q8_1_PQ2      = 3, // PQ2_0, 3-8 columns, plain 2D, Ada: permuted qs plus half2 (d, int sum) per block (mmvq-pq2_0.cuh)
     GGML_CUDA_Q8_1_Q1B      = 4, // Q1_0, one column: per 32-block, word j = elements j, 8+j, 16+j, 24+j (bit-serial dot), then half2 (d, exact int sum) per block
     GGML_CUDA_Q8_1_MMQ_D4   = 5, // MMQ src1 (block_q8_1_mmq, d4 scales), written by the fused prefill rotation (GGML_CUDA_FWHT_MMQ)
+    GGML_CUDA_Q8_1_PT8      = 6, // PTQ1_0 and PQ2_0, 4-16 columns on the tensor cores: the pieces of PT, interleaved over 8 columns (mmvq-ptq1_0.cuh)
 };
 
 // Column-count helper, not the layout decision. 2-8 columns and MoE (ids) take the planar
@@ -1328,6 +1346,31 @@ static constexpr __host__ __device__ ggml_cuda_q8_1_layout ggml_cuda_q8_1_layout
 
 // ggml_cuda_q8_1_layout_host is defined below ggml_cuda_info(); it reads the device
 // compute capability, which is not declared yet at this point in the header.
+
+// PT and PT8: the 16-byte piece p of the 128-element block kb of a column. p = 0..7: elements 16p .. 16p + 15, p = 8: the four (d, sum) pairs.
+// PT keeps a column together, PT8 puts the same piece of 8 columns side by side.
+template <ggml_cuda_q8_1_layout layout>
+static __device__ __forceinline__ char * ggml_cuda_q8_1_pt_piece(void * vy, const int64_t col, const int64_t ne0, const int64_t kb, const int p) {
+    static_assert(layout == GGML_CUDA_Q8_1_PT || layout == GGML_CUDA_Q8_1_PT8, "not a planar layout");
+    if constexpr (layout == GGML_CUDA_Q8_1_PT8) {
+        return (char *) vy + (col / 8)*(ne0*9) + ((kb*9 + p)*8 + col % 8)*16;
+    }
+    return (char *) vy + col*(ne0*9/8) + (p*(ne0/QK_PTQ1_0) + kb)*16;
+}
+
+// store element i0 of a column: q, and once per 32 elements d and their exact sum (|sum| <= 32*127 fits int16, read back with __half_as_short)
+template <ggml_cuda_q8_1_layout layout>
+static __device__ __forceinline__ void ggml_cuda_q8_1_pt_store(
+        void * vy, const int64_t col, const int64_t ne0, const int64_t i0, const int8_t q, const float d) {
+    const int64_t kb = i0 / QK_PTQ1_0;
+    const int     e  = (int) (i0 % QK_PTQ1_0);
+    ggml_cuda_q8_1_pt_piece<layout>(vy, col, ne0, kb, e / 16)[e % 16] = q;
+    int isum = q;
+    isum = warp_reduce_sum<QK8_1>(isum);
+    if (e % QK8_1 == 0) {
+        ((half2 *) ggml_cuda_q8_1_pt_piece<layout>(vy, col, ne0, kb, 8))[e / QK8_1] = make_half2(__float2half(d), __short_as_half((short) isum));
+    }
+}
 
 // Warp-transposed (SoA) q8_1 activation layout for the ternary MMVQ.
 //
@@ -1632,7 +1675,28 @@ static inline bool ggml_cuda_pq2_multicol(int ncols_dst) {
 #endif
 }
 
+// Columns of a plain 2D PTQ1_0 or PQ2_0 mat-vec that the tensor core kernel takes (mmvq-ptq1_0.cuh), sm_86 only
+#define GGML_CUDA_MMA_VEC_MIN_COLS 4
+#define GGML_CUDA_MMA_VEC_MAX_COLS 16
+static inline bool ggml_cuda_mma_vec(const ggml_type type, const int cc, const int64_t ncols_dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return (type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_PQ2_0) && cc == GGML_CUDA_CC_AMPERE_GA10X && turing_mma_available(cc) &&
+        ncols_dst >= GGML_CUDA_MMA_VEC_MIN_COLS && ncols_dst <= GGML_CUDA_MMA_VEC_MAX_COLS && !ggml_cuda_batch_invariant();
+#else
+    GGML_UNUSED_VARS(type, cc, ncols_dst);
+    return false;
+#endif
+}
+
+// columns a buffer in this layout has room for
+static inline int64_t ggml_cuda_q8_1_layout_cols(const ggml_cuda_q8_1_layout layout, const int64_t ncols) {
+    return layout == GGML_CUDA_Q8_1_PT8 ? GGML_PAD(ncols, 8) : ncols;
+}
+
 static inline ggml_cuda_q8_1_layout ggml_cuda_q8_1_layout_host(ggml_type type_src0, int ncols_dst, bool has_ids, bool plain_2d = true) {
+    if (plain_2d && !has_ids && ggml_cuda_mma_vec(type_src0, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, ncols_dst)) {
+        return GGML_CUDA_Q8_1_PT8;
+    }
     if (type_src0 == GGML_TYPE_PQ2_0 && plain_2d && !has_ids && ggml_cuda_pq2_multicol(ncols_dst)) {
         return GGML_CUDA_Q8_1_PQ2;
     }
@@ -1890,6 +1954,11 @@ struct ggml_backend_cuda_context {
         int64_t mul_mat_bias  = 0;   // ADD epilogues folded into a mat-vec (bias or a full
                                      // same-shape residual: both arrive as fusion x_bias)
         int64_t mul_mat_glu   = 0;   // GLU epilogues folded into a mat-vec or MMQ launch
+        int64_t gdn_conv      = 0;   // GDN conv chains launched as one kernel
+        int64_t gdn_raw_gates = 0;   // GDN replay ops fed with the raw gate mat-vecs
+        int64_t gdn_replay_cache = 0; // GDN replay ops that wrote their own cache rows
+        int64_t norm_swiglu_fwht_q8  = 0; // RMS_NORM .. SwiGLU .. FWHT .. Q8 chains launched
+        int64_t sigmoid_mul_fwht_q8  = 0; // SIGMOID MUL FWHT Q8 chains launched
     } fusion_stats;
 #ifdef USE_CUDA_GRAPH
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;

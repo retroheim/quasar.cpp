@@ -13,7 +13,7 @@ SYCL backends could run it, so Vulkan and CUDA servers kept the snapshot planes.
 | CUDA: stand-alone kernel, same expressions as `gated_delta_net_cuda` so replayed states are bit-identical to snapshots | `ggml-cuda/gated_delta_net_replay.{cu,cuh}` |
 | Runtime: replay is allowed when every recurrent layer is on CPU, SYCL, Vulkan or CUDA | `src/llama-memory-recurrent.cpp` |
 | Graph inputs (`ctrl`, `rows`, `wrow`) work in device buffers, not only host buffers | `src/llama-graph.cpp` |
-| Several sequences per launch (batched `SET_ROWS` of the records), opt-in | `src/models/delta-net-base.cpp` |
+| Several sequences per launch (batched `SET_ROWS` of the records), default on CUDA | `src/models/delta-net-base.cpp` |
 | Tests: replay chain with 1-4 sequences, per-sequence controls | `tests/test-backend-ops.cpp` |
 
 Replay applies to qwen35-family models (Ternary Bonsai 2 9B/27B), F32 state, `S = 128`, scalar gate.
@@ -23,7 +23,7 @@ Replay applies to qwen35-family models (Ternary Bonsai 2 9B/27B), F32 state, `S 
 | Variable | Effect |
 |---|---|
 | `LLAMA_GDN_REPLAY=0` | keep the snapshot planes |
-| `LLAMA_GDN_REPLAY_MULTI=1` | allow replay with `-np > 1` (off by default, see limits) |
+| `LLAMA_GDN_REPLAY_MULTI=0/1` | replay with `-np > 1` off / on for every backend (default: on for CUDA only) |
 
 The server log line `llama_memory_recurrent: GDN rollback by replay: on|off` shows the decision (needs `-lv 4`).
 
@@ -61,24 +61,21 @@ Codegen benchmark (`scripts/quasar-codegen-bench.py`, 8 distinct ~5k-token repo-
 
 ## Correctness checks
 
-`test-backend-ops -o GATED_DELTA_NET_REPLAY` (14 cases, CPU and Vulkan0): replay chain versus the snapshot chain on
+`test-backend-ops -o GATED_DELTA_NET_REPLAY`: replay chain versus the snapshot chain on
 the same backend must match exactly (max |diff| = 0), and the replay chain must match the CPU backend (NMSE <= 1e-7).
 Cases cover prompt-sized launches, partial and full rejection, a prompt after pending records, 1, 2, 3 and 4
-sequences with different pending record counts per sequence.
+sequences with different pending record counts per sequence, and raw gates (the kernel applies softplus and sigmoid). The raw gate case is compared with the CPU backend only, not with the snapshot chain.
 
 ## Limits
 
-- **`llama_memory_seq_cp` does not copy pending records.** Forking a sequence that still has records to re-apply
-  would lose them, which is why `-np > 1` is opt-in. `llama-server` does not fork recurrent sequences in the normal
-  flow (it uses state checkpoints), and the four-slot runs above behave identically to the snapshot path.
-- Whole-context state save (`seq_id = -1`) with several cells in replay mode is not supported (single-sequence
-  saves are).
-- CUDA is compile-verified only (sm_86); HIP builds the same kernel but is untested; MUSA reports unsupported.
+- Sequences that share a cell keep the same pending records, and a partial rollback is refused while the cell is shared.
+- `LLAMA_STATE_SEQ_FLAGS_ON_DEVICE` saves need one contiguous cell range, as without replay.
+- HIP builds the same kernel but is untested; MUSA reports unsupported.
 
 ## Server validation (NVIDIA)
 
 ```
-build-cuda/bin/test-backend-ops -b CUDA0 -o GATED_DELTA_NET_REPLAY      # 14 cases, exact replay == snapshot
+build-cuda/bin/test-backend-ops -b CUDA0 -o GATED_DELTA_NET_REPLAY      # exact replay == snapshot (raw gates: CPU only)
 LLAMA_GDN_REPLAY_MULTI=1 scripts/quasar-serve-bonsai.sh 9b              # check "GDN rollback by replay: on" with -lv 4
 scripts/quasar-codegen-bench.py --url http://127.0.0.1:8091 --scenario distinct --requests 8 --concurrency 4 --temp 0 --no-think
 ```

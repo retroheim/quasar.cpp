@@ -74,6 +74,9 @@ struct common_speculative_draft_params {
     // can be used to constraint the max draft based on the remaining context size
     int32_t n_max = -1;
 
+    // the same for the n-gram and suffix drafters (-1 = n_max)
+    int32_t n_max_ngram = -1;
+
     llama_pos   pos0;
     llama_token id_last;
 
@@ -113,6 +116,9 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// the last draft of this sequence came from an n-gram or suffix drafter
+bool common_speculative_last_is_ngram(const common_speculative * spec, llama_seq_id seq_id);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

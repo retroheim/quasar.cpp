@@ -374,6 +374,13 @@ private:
     // SWA
     const uint32_t n_swa = 0;
 
+    // the KV lengths of the graphs are padded to this, a graph can be reused until the padded length changes
+    // on a GPU a new graph costs more than attention over up to 1023 empty cells
+    // some backends are also faster with padded lengths (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+    const uint32_t n_kv_pad = 256;
+
+    uint32_t pad_n_kv(uint32_t n_kv) const;
+
     const bool is_indexer = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE

@@ -29,7 +29,7 @@ bool cuda_has_fa_all_quants() {
         return false;
     }
     for (const ggml_backend_feature * f = get_features_fn(reg); f->name != nullptr; ++f) {
-        if (std::strcmp(f->name, "FA_ALL_QUANTS") == 0) {
+        if (std::strcmp(f->name, "FA_QUANTS") == 0 && std::strcmp(f->value, "all") == 0) {
             return true;
         }
     }

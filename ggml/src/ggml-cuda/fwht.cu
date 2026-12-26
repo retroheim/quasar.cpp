@@ -328,7 +328,7 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
 bool ggml_cuda_op_fwht_signed(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
                               const ggml_tensor * signs, ggml_tensor * dst, const ggml_tensor * post) {
     if (post) {
-        return fwht_launch<float>(ctx, (const float *) src->data, (float *) dst->data, 128, ggml_nrows(dst),
+        return fwht_launch<float>(ctx, (const float *) src->data, (float *) dst->data, 128, ggml_nelements(dst) / 128,
                                   1 / sqrtf(128), (const float *) signs->data, 1, (const float *) post->data);
     }
     return fwht_dispatch(ctx, src, dst, signs);
@@ -349,7 +349,7 @@ template <int N, int NT, typename T, bool has_signs, bool glu = false>
 __launch_bounds__(NT, 1)
 __global__ void fwht_quantize_mmq_d4_block(const T * src, fwht_q8_1_mmq_d4 * y, const int64_t n_rows, const float scale,
                                            const float * signs, const int n_blk, const int64_t K, const int64_t ncols,
-                                           const float * glu_up = nullptr) {
+                                           const float * glu_up, const bool scale128) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int NE        = N / NT;
     static_assert(NE >= 1 && N % NT == 0 && NT % warp_size == 0, "bad FWHT block shape");
@@ -410,6 +410,10 @@ __global__ void fwht_quantize_mmq_d4_block(const T * src, fwht_q8_1_mmq_d4 * y, 
         for (int offset = 32/8; offset > 0; offset >>= 1) {
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, warp_size));
         }
+        if (scale128) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax,  8, warp_size));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, 16, warp_size));
+        }
         const float d_inv = 127.0f / amax;
         char4 q;
         q.x = roundf(xi.x*d_inv);
@@ -441,6 +445,7 @@ bool ggml_cuda_fwht_quantize_mmq_d4(const void * x, ggml_type xt, const float * 
     const dim3 g((unsigned) rows, 1, 1), b(FWHT_BLOCK_THREADS, 1, 1);
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(g, b, 0, stream);
     fwht_q8_1_mmq_d4 * y = (fwht_q8_1_mmq_d4 *) out;
+    const bool scale128 = ggml_cuda_mmq_scale128();
 #define FQM_CASE(NN) \
     case NN: \
         if (xt == GGML_TYPE_F32) { \
@@ -456,11 +461,11 @@ bool ggml_cuda_fwht_quantize_mmq_d4(const void * x, ggml_type xt, const float * 
         switch (n) {
 #define FQN_CASE(NN) case NN: \
             if (xt == GGML_TYPE_F32) { \
-                if (signs) ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, float, true>,  lp, (const float *) x, y, rows, scale, signs, n_blk, K, ncols, (const float *) nullptr); \
-                else       ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, float, false>, lp, (const float *) x, y, rows, scale, (const float *) nullptr, 1, K, ncols, (const float *) nullptr); \
+                if (signs) ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, float, true>,  lp, (const float *) x, y, rows, scale, signs, n_blk, K, ncols, (const float *) nullptr, scale128); \
+                else       ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, float, false>, lp, (const float *) x, y, rows, scale, (const float *) nullptr, 1, K, ncols, (const float *) nullptr, scale128); \
             } else { \
-                if (signs) ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, half, true>,   lp, (const half *) x, y, rows, scale, signs, n_blk, K, ncols, (const float *) nullptr); \
-                else       ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, half, false>,  lp, (const half *) x, y, rows, scale, (const float *) nullptr, 1, K, ncols, (const float *) nullptr); \
+                if (signs) ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, half, true>,   lp, (const half *) x, y, rows, scale, signs, n_blk, K, ncols, (const float *) nullptr, scale128); \
+                else       ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, half, false>,  lp, (const half *) x, y, rows, scale, (const float *) nullptr, 1, K, ncols, (const float *) nullptr, scale128); \
             } \
             return true;
             FQN_CASE(512)
@@ -478,7 +483,7 @@ bool ggml_cuda_fwht_quantize_mmq_d4(const void * x, ggml_type xt, const float * 
         }
         switch (n) {
 #define FQG_CASE(NN) case NN: ggml_cuda_kernel_launch(fwht_quantize_mmq_d4_block<NN, FWHT_BLOCK_THREADS, float, true, true>, lp, \
-                (const float *) x, y, rows, scale, signs, n_blk, K, ncols, glu_up); return true;
+                (const float *) x, y, rows, scale, signs, n_blk, K, ncols, glu_up, scale128); return true;
             FQG_CASE(512)
             FQG_CASE(1024)
             FQG_CASE(2048)

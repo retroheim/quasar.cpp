@@ -360,6 +360,7 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    float p_stop  = 0.0f; // MTP: end the draft when the probability of all its tokens together is below this (0 = off)
 
     // stop drafting once the sequence is this long (0 = never). Measured when a deep verify batch ran on the
     // vector FA kernel and the draft context grew with the conversation (Bonsai 2 27B on a 4070: +85% at zero
@@ -371,6 +372,8 @@ struct common_params_speculative_draft {
     // in one batch the GPU is already busy and the multi-column verify costs more than the accepted
     // tokens save: on a 9070 XT with Bonsai 2 9B, MTP+ngram drafting is +23% at 1 slot, -26% at 8.
     int32_t n_max_slots = 0;
+    // shorten the drafts so that one verification pass over all generating slots has at most this many tokens (0 = no limit). A pass costs about the same up to the width of the mat-vec kernel, 8 columns on an RTX A4000.
+    int32_t n_max_batch = 0;
     // draft (MTP) context window (0 = full history): it keeps only the last n_window rows and is sized for
     // them, so its cells are reused, its cache stays small and on the device, and a draft pass costs the same
     // at any depth. The MTP head predicts the next few tokens from recent context: 16k rows accept as many
@@ -431,6 +434,9 @@ struct common_params_speculative_suffix {
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
+    // like draft.n_max_batch, for the n-gram and suffix drafters (0 = use draft.n_max_batch): a copied draft costs nothing and is mostly accepted, so a wider pass pays. The next kernel width is 16 columns on an RTX A4000.
+    int32_t n_max_batch_ngram = 0;
+
     double synth_len = -1.0;
     std::vector<double> synth_rates;
 
@@ -454,11 +460,55 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
-        });
-
-        return needs_rs_seq ? draft.n_max : 0u;
+        // cap automatic n-gram/suffix rollback to 8 tokens so large default draft limits do not bloat recurrent state; longer drafts use checkpoints
+        constexpr int32_t n_rs_ngram_max = 8;
+        // a short explicit limit (drafter or --spec-ngram-max-batch) gets its full window: a checkpoint per pass costs more than the pass
+        constexpr int32_t n_rs_ngram_full = 15;
+        const int32_t n_max_batch = n_max_batch_ngram > 0 ? n_max_batch_ngram : draft.n_max_batch;
+        const int32_t n_batch_max = n_max_batch > 0 ? n_max_batch - 1 : INT32_MAX;
+        // a drafter whose shortest draft is over the cap always uses checkpoints, the window would only cost memory
+        const auto n_rs_ngram = [&](int32_t n_short, int32_t n_long) {
+            n_long = std::max(0, std::min(n_long, n_batch_max));
+            if (n_long <= n_rs_ngram_full) {
+                return n_long;
+            }
+            return n_short > n_rs_ngram_max ? 0 : std::clamp<int32_t>(n_long, 0, n_rs_ngram_max);
+        };
+        int32_t n_rs = 0;
+        for (const auto t : types) {
+            switch (t) {
+                case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                    n_rs = std::max(n_rs, std::max(0, draft.n_max));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                    n_rs = std::max(n_rs, n_rs_ngram(std::min(ngram_simple.size_n, ngram_simple.size_m), ngram_simple.size_m));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                    n_rs = std::max(n_rs, std::min<int32_t>(n_rs_ngram_max, ngram_map_k.size_m));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                    n_rs = std::max(n_rs, std::min<int32_t>(n_rs_ngram_max, ngram_map_k4v.size_m));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                    n_rs = std::max(n_rs, n_rs_ngram(std::min(ngram_mod.n_min, ngram_mod.n_max), ngram_mod.n_max));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                    n_rs = std::max(n_rs, n_rs_ngram_max);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_SUFFIX:
+                    n_rs = std::max(n_rs, std::min<int32_t>(n_rs_ngram_max, std::max(0, suffix.n_max)));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NONE:
+                case COMMON_SPECULATIVE_TYPE_COUNT:
+                    break;
+            }
+        }
+        return (uint32_t) n_rs;
     }
 };
 

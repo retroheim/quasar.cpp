@@ -336,6 +336,15 @@ static bool spec_below_p_min(const llama_token_data_array * cur_p, float p_min) 
     return cur_p->data[0].p < p_min;
 }
 
+static bool spec_is_ngram(common_speculative_type type) {
+    return type >= COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE && type <= COMMON_SPECULATIVE_TYPE_SUFFIX;
+}
+
+// longest draft this call may return, < 0: no limit, 0: the drafter does not run for this sequence
+static int32_t spec_draft_limit(common_speculative_type type, const common_speculative_draft_params & dp) {
+    return spec_is_ngram(type) && dp.n_max_ngram >= 0 ? dp.n_max_ngram : dp.n_max;
+}
+
 static bool spec_seq_truncate(llama_memory_t mem, llama_seq_id seq_id, llama_pos p0) {
     return llama_memory_seq_rm(mem, seq_id, p0, -1);
 }
@@ -2224,6 +2233,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        // DFlash2: no block longer than any caller can use. The selector needs the same length for all sequences,
+        // and each one walks it only to its own limit
+        int32_t n_draft = params.n_max;
+        if (is_dflash2) {
+            int32_t n_longest = 0;
+            for (const auto & dp : dparams) {
+                if (dp.drafting) {
+                    n_longest = std::max(n_longest, dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max);
+                }
+            }
+            if (n_longest > 0) {
+                n_draft = n_longest;
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -2245,7 +2269,6 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = is_lilicorr ? block_size : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2285,6 +2308,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             auto & result = *dp.result;
 
             if (is_dflash2 || is_lilicorr) {
+                const int32_t n_walk = is_dflash2 && dp.n_max > 0 ? std::min(n_block_tokens, dp.n_max + 1) : n_block_tokens;
                 // Both DFlash and LiliCorr greedily walk the candidate lattice.
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
@@ -2297,7 +2321,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     std::vector<beam_path> beams = {
                         { 0.0f, {} }
                     };
-                    for (int32_t i = 1; i < n_block_tokens; ++i) {
+                    for (int32_t i = 1; i < n_walk; ++i) {
                         const float *          row = lattice + (size_t) (beg + i) * n_embd_dec;
                         std::vector<beam_path> expanded;
                         expanded.reserve(beams.size() * selector_top_k);
@@ -2372,7 +2396,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 std::vector<int32_t> sorted_idx;
 
                 int32_t predecessor = 0;
-                for (int32_t i = 1; i < (is_dflash2 ? n_block_tokens : params.n_max + 1); ++i) {
+                for (int32_t i = 1; i < (is_dflash2 ? n_walk : params.n_max + 1); ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                     const int32_t top_k = is_dflash2 ? selector_top_k : lilicorr_top_k;
                     const float * scores = row + top_k + (size_t) predecessor * top_k;
@@ -2739,8 +2763,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 why = "shared-memory or multi-head MTP";
             } else if (n_seq != 1) {
                 why = "more than one sequence";
-            } else if (this->params.p_min > 0.0f) {
-                why = "p_min > 0";
+            } else if (this->params.p_min > 0.0f || this->params.p_stop > 0.0f) {
+                why = "p_min or p_stop > 0";
             }
             chain_mode = why == nullptr;
             if (chain_mode) {
@@ -3229,6 +3253,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
         std::vector<char> catchup_in_batch(n_seq, 0);
+        std::vector<llama_token> sampled(n_seq);
+        std::vector<float> p_draft(n_seq, 1.0f); // product of the probabilities of the drafted tokens
+
+        // a recurrent target decodes the same number of tokens per sequence in one pass and needs another pass for the rest,
+        // so there p_stop ends all drafts together, by the mean of p_draft
+        const llama_model * model_tgt = llama_get_model(params.ctx_tgt);
+        const bool equal_drafts = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -3322,6 +3353,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // whole prefix at the next head. dropped sequences are simply not re-added.
             batch.clear();
 
+            float     p_sum = 0.0f;
+            const int n_sum = n_drafting;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (drafting[seq_id]) {
+                    sampled[seq_id] = common_sampler_sample(smpls[seq_id].get(), ctx_dft, i_last[seq_id], true);
+                    // probability of the drafted token: the sampled one with rejection, else the top one
+                    const auto * cand = common_sampler_get_candidates(smpls[seq_id].get(), true);
+                    p_draft[seq_id] *= cand->data[dparams[seq_id].result_q ? cand->selected : 0].p;
+                    p_sum += p_draft[seq_id];
+                }
+            }
+            g_mtp_dt.lap(g_mtp_dt.wait);
+
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (!drafting[seq_id]) {
                     continue;
@@ -3329,8 +3373,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                g_mtp_dt.lap(g_mtp_dt.wait);
+                const llama_token id_sampled = sampled[seq_id];
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -3382,7 +3425,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // the global cap (adaptive depth, LAB_SPEC_DRAFT_N_MAX) and the caller's per-draft cap (the server's
                 // depth-dependent draft size, PrismML db166a3c5)
                 if (draft_cap(seq_id) <= (int) result.size() ||
-                        (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                        (dp.n_max > 0 && dp.n_max <= (int) result.size()) ||
+                        (equal_drafts ? p_sum / n_sum : p_draft[seq_id]) < params.p_stop) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -3716,6 +3760,12 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             result.resize(sinfo.len.limit());
         }
 
+        // cut to the limit of the call here, the acceptance below is measured against this length
+        const int32_t n_limit = spec_draft_limit(type, dparams);
+        if (n_limit > 0 && result.size() > (size_t) n_limit) {
+            result.resize(n_limit);
+        }
+
         // store length of drafted n-gram for later acceptance analysis
         sinfo.n_draft_last = result.size();
     }
@@ -3931,6 +3981,8 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
     struct seq_info {
         std::unique_ptr<common_suffix_tree> tree;
         size_t cache_size = 0;
+        llama_tokens tokens_buf;
+        llama_tokens context_buf;
 
         // adaptive p_min (common_spec_controller P_MIN): tighten when we keep generating low-acceptance drafts
         size_t n_draft_last = 0;
@@ -4014,7 +4066,8 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
             if (from == 0 && max_history > 0 && prompt_tgt.size() + 1 > max_history) {
                 from = prompt_tgt.size() + 1 - max_history;
             }
-            llama_tokens tokens_new;
+            auto & tokens_new = sinfo.tokens_buf;
+            tokens_new.clear();
             tokens_new.reserve(prompt_tgt.size() + 1 - from);
             for (size_t j = from; j < prompt_tgt.size(); ++j) {
                 tokens_new.push_back(prompt_tgt[j]);
@@ -4026,7 +4079,8 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
         }
 
         const int ctx_len = std::min((int) (prompt_tgt.size() + 1), sinfo.tree->max_depth());
-        llama_tokens context;
+        auto & context = sinfo.context_buf;
+        context.clear();
         context.reserve(ctx_len);
         const int ctx_start = (int) prompt_tgt.size() + 1 - ctx_len;
         for (int j = ctx_start; j < (int) prompt_tgt.size(); ++j) {
@@ -4036,8 +4090,8 @@ struct common_speculative_impl_suffix : public common_speculative_impl {
 
         const int min_match_len = std::max(1, params.min_match_len);
         int n_spec = params.n_max;
-        if (dp.n_max >= 0) {
-            n_spec = std::min(n_spec, dp.n_max);
+        if (const int32_t n_limit = spec_draft_limit(type, dp); n_limit >= 0) {
+            n_spec = std::min(n_spec, n_limit);
         }
 
         result = sinfo.tree->speculate(context.data(), (int) context.size(), n_spec, sinfo.pmin.p_min(), 1, min_match_len);
@@ -4835,13 +4889,25 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     for (auto & impl : spec->impls) {
-        {
+        // sequences this drafter may not draft for wait for the next one
+        std::vector<llama_seq_id> off;
+        bool any_on = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (dp.drafting && spec_draft_limit(impl->type, dp) == 0) {
+                dp.drafting = false;
+                off.push_back(seq_id);
+            }
+            any_on = any_on || dp.drafting;
+        }
+
+        if (any_on) {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
         }
 
-        int n_drafting = 0;
+        int n_drafting = (int) off.size();
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -4856,14 +4922,15 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
+                const int32_t n_max = spec_draft_limit(impl->type, dp);
+                if (n_max > 0) {
+                    if (!result.empty() && (int) result.size() > n_max) {
+                        SPC_DBG("truncating draft to %d tokens\n", n_max);
+                        result.resize(n_max);
 
                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
                         if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
+                            dp.result_q->resize(n_max);
                         }
                     }
                 }
@@ -4886,6 +4953,10 @@ void common_speculative_draft(common_speculative * spec) {
             }
         }
 
+        for (const llama_seq_id seq_id : off) {
+            dparams[seq_id].drafting = true;
+        }
+
         if (n_drafting == 0) {
             break;
         }
@@ -4899,6 +4970,11 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+}
+
+bool common_speculative_last_is_ngram(const common_speculative * spec, llama_seq_id seq_id) {
+    const common_speculative_impl * impl = spec->impl_last[seq_id];
+    return impl != nullptr && spec_is_ngram(impl->type);
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {

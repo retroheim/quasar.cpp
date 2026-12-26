@@ -2809,6 +2809,9 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_dispatch_ncols1_8(ggml_backend_cu
     const ggml_tensor * Q = dst->src[0]; // ncols2 == 8: (1,8),(2,8),(4,8)
     if (Q->ne[1] <= 1) { ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 1, 8, type_K, type_V>(ctx, dst); return; }
     if (Q->ne[1] <= 2) { ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 2, 8, type_K, type_V>(ctx, dst); return; }
+    if constexpr (ggml_cuda_fattn_mma_turbo_8x8_compiled(DKQ, type_K, type_V)) {
+        if (Q->ne[1] > 4) { ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 8, 8, type_K, type_V>(ctx, dst); return; }
+    }
     ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 4, 8, type_K, type_V>(ctx, dst); // Q->ne[1] in {3,4}
 }
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
@@ -3742,6 +3745,38 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return kernel;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_fattn_turbo56_mma_matched(const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    // turbo6/turbo6 single-token decode at 512 stays on the f16 conversion.
+    return ggml_cuda_fattn_mma_turbo56_pair_compiled(K->type, V->type) &&
+        (Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) &&
+        !(Q->ne[0] == 512 && Q->ne[1] == 1 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO6_0);
+}
+
+// true if the op runs on the fused turbo MMA kernels, which read K/V in place: no f16 scratch is needed
+static bool ggml_cuda_fattn_turbo_mma_applies(const int device, const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const int cc = ggml_cuda_info().devices[device].cc;
+    // The 256-wide turbo2 pair stays on VEC.
+    const bool turbo234_matched = K->type == V->type &&
+        (((K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0) && (Q->ne[0] == 128 || Q->ne[0] == 256)) ||
+         (K->type == GGML_TYPE_TURBO2_0 && Q->ne[0] == 128));
+    if (!ggml_cuda_turbo_mma_fused() || !(ggml_cuda_fattn_turbo56_mma_matched(dst) || turbo234_matched) ||
+            V->ne[0] != Q->ne[0] || !turing_mma_available(cc) || ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false;
+    }
+    // 5-16 queries (one or two 8x8 tiles), measured on an RTX A4000
+    const bool use_8x8 = cc == GGML_CUDA_CC_AMPERE_GA10X && ampere_mma_available(cc) && ggml_cuda_fattn_mma_turbo_8x8_compiled(Q->ne[0], K->type, V->type) &&
+        ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
+    return Q->ne[1] <= (use_8x8 ? 16 : 4);
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_UNUSED(device);
@@ -3752,6 +3787,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_fattn_turbo_mma_applies(device, dst)) {
+        return ggml_nbytes(dst);
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 
@@ -3947,22 +3988,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // The fused loaders read consecutive K/V rows. Indexed bias and row lists require the generic dispatch.
+    // The fused loaders follow kv_rows. An indexed bias requires the generic dispatch.
     {
         const ggml_tensor * Q = dst->src[0];
-        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        // turbo6/turbo6 single-token decode at 512 stays on the f16 conversion.
-        const bool turbo56_matched = ggml_cuda_fattn_mma_turbo56_pair_compiled(K->type, V->type) &&
-            (Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) &&
-            !(Q->ne[0] == 512 && Q->ne[1] == 1 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO6_0);
-        // The 256-wide turbo2 pair stays on VEC.
-        const bool turbo234_matched = K->type == V->type &&
-            (((K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0) && (Q->ne[0] == 128 || Q->ne[0] == 256)) ||
-             (K->type == GGML_TYPE_TURBO2_0 && Q->ne[0] == 128));
-        if (ggml_cuda_turbo_mma_fused() && (turbo56_matched || turbo234_matched)
-                && Q->ne[1] <= 4 && V->ne[0] == Q->ne[0] && turing_mma_available(cc)
-                && dst->src[5] == nullptr && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
-            if (turbo56_matched) {
+        if (ggml_cuda_fattn_turbo_mma_applies(device, dst)) {
+            if (ggml_cuda_fattn_turbo56_mma_matched(dst)) {
                 switch (Q->ne[0]) {
                     case 128: ggml_cuda_flash_attn_ext_mma_turbo56<128>(ctx, dst); return;
                     case 256: ggml_cuda_flash_attn_ext_mma_turbo56<256>(ctx, dst); return;

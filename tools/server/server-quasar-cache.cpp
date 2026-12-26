@@ -145,22 +145,26 @@ size_t server_prompt_checkpoints_pick_drop(const server_ckpt_list & ckpts, size_
         return 0;
     }
 
-    const auto it_end = server_prompt_checkpoint_end(ckpts);
+    const size_t i_end = std::distance(ckpts.begin(), server_prompt_checkpoint_end(ckpts));
     size_t freed = 0;
-    size_t i_end = 0;
-    size_t i = 0;
-    for (auto it = ckpts.begin(); it != ckpts.end() && freed < n_over; ++it, ++i) {
-        if (it == it_end) {
-            i_end = i;
-            continue;
+    const auto take = [&](size_t i) {
+        if (freed < n_over) {
+            drop[i] = true;
+            freed  += (*std::next(ckpts.begin(), i))->size();
         }
-        drop[i] = true;
-        freed  += (*it)->size();
-    }
+    };
 
-    if (freed < n_over && !keep_end) {
-        drop[i_end] = true;
-        freed += (*it_end)->size();
+    for (size_t i = 1; i < ckpts.size(); ++i) {
+        if (i != i_end) {
+            take(i);
+        }
+    }
+    // the first checkpoint is the restore point of new chats with the same system prompt
+    if (i_end != 0) {
+        take(0);
+    }
+    if (!keep_end) {
+        take(i_end);
     }
 
     return freed;
@@ -198,19 +202,20 @@ size_t server_prompt_cache_trim_checkpoints(server_prompt_cache & cache, size_t 
         }
 
         auto & ckpts = state.prompt.checkpoints;
-        const auto it_end = server_prompt_checkpoint_end(ckpts);
-        for (auto it = ckpts.begin(); it != ckpts.end() && size + size_reserve > cache.limit_size;) {
-            if (it == it_end) {
+        std::vector<bool> drop;
+        size -= server_prompt_checkpoints_pick_drop(ckpts, size + size_reserve - cache.limit_size, true, drop);
+
+        size_t i = 0;
+        for (auto it = ckpts.begin(); it != ckpts.end(); ++i) {
+            if (!drop[i]) {
                 ++it;
                 continue;
             }
-            const size_t removed = (*it)->size();
             SRV_WRN(" - cache size limit reached, dropping context checkpoint (n_tokens = %" PRId64 ", size = %.3f MiB) of cached prompt with %d tokens\n",
-                    (*it)->n_tokens, removed / (1024.0 * 1024.0), state.prompt.n_tokens());
+                    (*it)->n_tokens, (*it)->size() / (1024.0 * 1024.0), state.prompt.n_tokens());
             if (cache.spill && !state.prompt.tokens.has_mtmd) {
                 cache.spill->put(state.prompt.tokens.get_tokens(), **it);
             }
-            size -= removed;
             it = ckpts.erase(it);
         }
     }

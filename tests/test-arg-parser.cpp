@@ -351,6 +351,22 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        // rollback window: short n-gram drafts fit completely, long ones keep the small window, both limits by --spec-ngram-max-batch
+        common_params p;
+        argv = {"binary_name", "--spec-type", "draft-mtp,ngram-mod", "--spec-draft-n-max", "7", "--spec-ngram-mod-n-min", "3", "--spec-ngram-mod-n-max", "15"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.speculative.need_n_rs_seq() == 15);
+        p.speculative.ngram_mod.n_max = 64;
+        assert(p.speculative.need_n_rs_seq() == 8);
+        p.speculative.draft.n_max_batch = 8;
+        assert(p.speculative.need_n_rs_seq() == 7);
+        argv = {"binary_name", "--spec-ngram-max-batch", "16"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.speculative.n_max_batch_ngram == 16);
+        assert(p.speculative.need_n_rs_seq() == 15);
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));

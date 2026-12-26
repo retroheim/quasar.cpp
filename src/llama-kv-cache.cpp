@@ -176,6 +176,17 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
     return type_v;
 }
 
+// GPU attention pads the cell count to 1024 to keep the graph shape stable, on the CPU every padded cell costs time
+static uint32_t llama_kv_padding(const llama_model & model, bool offload, uint32_t n_layer) {
+    for (uint32_t il = 0; offload && il < n_layer; ++il) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return 1024;
+        }
+    }
+    return 256;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -200,7 +211,7 @@ llama_kv_cache::llama_kv_cache(
                      size_t   kv_stream_maximum_pool_bytes,
                    uint32_t   n_kv_vram_cells) :
     model(model), hparams(hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), n_kv_pad(llama_kv_padding(model, offload, hparams.n_layer_all)), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -1283,22 +1294,25 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
-    auto & cells = v_cells[seq_to_stream[seq_id]];
-    auto & head  = v_heads[seq_to_stream[seq_id]];
+    // the other sequences can live in their own streams
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        auto & cells = v_cells[s];
+        auto & head  = v_heads[s];
 
-    uint32_t new_head = cells.size();
+        uint32_t new_head = cells.size();
 
-    for (uint32_t i = 0; i < cells.size(); ++i) {
-        if (cells.seq_keep(i, seq_id)) {
-            if (new_head == cells.size()) {
-                new_head = i;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.seq_keep(i, seq_id)) {
+                if (new_head == cells.size()) {
+                    new_head = i;
+                }
             }
         }
-    }
 
-    // If we freed up a slot, set head to it so searching can start there.
-    if (new_head != cells.size() && new_head < head) {
-        head = new_head;
+        // If we freed up a slot, set head to it so searching can start there.
+        if (new_head != cells.size() && new_head < head) {
+            head = new_head;
+        }
     }
 }
 
@@ -2224,6 +2238,10 @@ const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     return v_cells[seq_to_stream[seq_id]];
 }
 
+uint32_t llama_kv_cache::pad_n_kv(uint32_t n_kv) const {
+    return std::min(get_size(), std::max(n_kv_pad, GGML_PAD(n_kv, n_kv_pad)));
+}
+
 uint32_t llama_kv_cache::get_n_kv_prefix(const slot_info & sinfo, uint32_t n_rows) const {
     GGML_ASSERT(sinfo.n_stream() == 1);
 
@@ -2244,10 +2262,7 @@ uint32_t llama_kv_cache::get_n_kv_prefix(const slot_info & sinfo, uint32_t n_row
         --p1;
     }
 
-    // same padding as get_n_kv
-    const uint32_t n_pad_cur = 256u;
-
-    return std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(p1, n_pad_cur)));
+    return pad_n_kv(p1);
 }
 
 uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
@@ -2259,14 +2274,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
-    // pad the n_kv value so that the graph remains constant across batches and can be reused
-    // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        result = std::max(pad_n_kv(cells.used_max_p1()), result);
     }
 
     return result;
@@ -2344,8 +2355,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -2360,9 +2369,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
 
-    // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+    return pad_n_kv(n_max);
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {

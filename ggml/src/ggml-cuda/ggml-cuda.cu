@@ -4009,7 +4009,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    if (!use_mmq_few && !is_tq_weight && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    if (!use_mmq_few && !is_tq_weight && ggml_cuda_should_use_mmvq(src0, src1, cc)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
@@ -5577,6 +5577,11 @@ static ggml_cuda_l2_hint_t ggml_cuda_l2_hint_for_node(const ggml_cgraph * cgraph
         }
         bool partner = false;
         if (nj->src[1] == cur->src[1]) {
+            static const bool multi_mm = getenv("GGML_CUDA_PTQ1_MULTI_MM") == nullptr ||
+                                         atoi(getenv("GGML_CUDA_PTQ1_MULTI_MM")) != 0;
+            if (multi_mm && j <= i + 2) {
+                partner = true;
+            }
             for (int k = i + 1; k <= std::min(j + 8, cgraph->n_nodes - 1) && !partner; k++) {
                 const ggml_tensor * g = cgraph->nodes[k];
                 partner = g->op == GGML_OP_GLU && ((g->src[0] == cur && g->src[1] == nj) || (g->src[0] == nj && g->src[1] == cur));
@@ -5909,27 +5914,32 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                if (timing) {
-                    ggml_cuda_op_timing_of(cuda_ctx->device).record(node, cuda_ctx->stream(cuda_ctx->device, 0));
-                }
-
                 // GDN decode conv chain: the conv-state gather moves into the fused launch at its CONCAT, which
                 // also computes the conv-state CPY, SSM_CONV + SILU and the q/k L2_NORM (marked done)
                 if (!cuda_ctx->gdn_conv().done.empty() && cuda_ctx->gdn_conv().done.count(node)) {
                     continue;
                 }
                 if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active &&
+                        !ggml_cuda_fusion_disabled() &&
                         ggml_cuda_try_gdn_conv_gather_skip(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
-                if (node->op == GGML_OP_CONCAT && !is_concurrent_event_active &&
-                        ggml_cuda_try_gdn_conv_fused(*cuda_ctx, cgraph, i)) {
-                    continue;
-                }
-
                 // recurrent-state gather folded into the GDN kernel (no temp, no kernel)
                 if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active &&
                         ggml_cuda_try_gdn_gather_skip(*cuda_ctx, cgraph, i)) {
+                    continue;
+                }
+                if (node->op == GGML_OP_CONT && !is_concurrent_event_active && !ggml_cuda_fusion_disabled() &&
+                        ggml_cuda_try_attn_gate_cont_skip(*cuda_ctx, cgraph, i)) {
+                    continue;
+                }
+
+                if (timing) {
+                    ggml_cuda_op_timing_of(cuda_ctx->device).record(node, cuda_ctx->stream(cuda_ctx->device, 0));
+                }
+
+                if (node->op == GGML_OP_CONCAT && !is_concurrent_event_active &&
+                        ggml_cuda_try_gdn_conv_fused(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
 
@@ -7652,6 +7662,34 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "mul_mat_glu") == 0) {
         return ctx->fusion_stats.mul_mat_glu;
+    }
+    // -2: this device does not use the fused kernel, so there is nothing to count
+    const int  cc     = ggml_cuda_info().devices[ctx->device].cc;
+    const bool turing = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
+    if (strcmp(name, "gdn_conv") == 0) {
+        return GGML_CUDA_CC_IS_NVIDIA(cc) ? ctx->fusion_stats.gdn_conv : -2;
+    }
+    if (strcmp(name, "mul_mat_glu_mc") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.mul_mat_glu : -2;
+    }
+    if (strcmp(name, "gdn_raw_gates") == 0) {
+        return turing ? ctx->fusion_stats.gdn_raw_gates : -2;
+    }
+    if (strcmp(name, "gdn_replay_cache") == 0) {
+        return ctx->fusion_stats.gdn_replay_cache;
+    }
+    if (strcmp(name, "norm_swiglu_fwht_q8") == 0) {
+        return turing ? ctx->fusion_stats.norm_swiglu_fwht_q8 : -2;
+    }
+    if (strcmp(name, "sigmoid_mul_fwht_q8") == 0) {
+        return turing ? ctx->fusion_stats.sigmoid_mul_fwht_q8 : -2;
+    }
+    // the _ga10x names count the same fusions, for shapes that only sm_86 is sure to take
+    if (strcmp(name, "norm_swiglu_fwht_q8_ga10x") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.norm_swiglu_fwht_q8 : -2;
+    }
+    if (strcmp(name, "sigmoid_mul_fwht_q8_ga10x") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.sigmoid_mul_fwht_q8 : -2;
     }
     return -1;
 }
