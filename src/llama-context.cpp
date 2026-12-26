@@ -2580,15 +2580,19 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
 }
 
 llama_context::graph_cache_entry * llama_context::graph_cache_find(const llama_ubatch & ubatch) {
-    const uint64_t key = ((uint64_t) cparams.mtp_chain_n << 48) | ((uint64_t) ubatch.seq_id_unq[0] << 40) |
-                         ((uint64_t) ubatch.n_seqs_unq << 32) | ubatch.n_tokens;
+    // graph reuse compares sequence ids only for equal_seqs() ubatches (llm_graph_params::allow_reuse)
+    const uint64_t seq_key = ubatch.equal_seqs() ? (uint64_t) ubatch.seq_id_unq[0] + 1 : 0;
+    const uint64_t key     = ((uint64_t) cparams.mtp_chain_n << 49) | (seq_key << 40) |
+                             ((uint64_t) ubatch.n_seqs_unq << 32) | ubatch.n_tokens;
     auto it = graph_cache.find(key);
     if (it != graph_cache.end()) {
+        it->second.last_use = ++graph_cache_uses;
         return &it->second;
     }
-    if (graph_cache.size() >= 16) {  // shapes are catch-up rows (1..n_max+1) + steps: a handful in practice
+    if (graph_cache.size() >= 16) {  // each entry holds compute buffers: drop only the least recently used shape
         synchronize();
-        graph_cache.clear();
+        graph_cache.erase(std::min_element(graph_cache.begin(), graph_cache.end(),
+                [](const auto & a, const auto & b) { return a.second.last_use < b.second.last_use; }));
     }
     const size_t max_nodes = graph_max_nodes();
     graph_cache_entry e;
@@ -2597,6 +2601,7 @@ llama_context::graph_cache_entry * llama_context::graph_cache_find(const llama_u
     ggml_backend_sched_set_growable(e.sched.get()); // no reserve: the KV length or output count of a shape can grow
     ggml_backend_sched_set_copy_callback(e.sched.get(), sched_copy_experts, this);
     for (auto & res : e.res) { res.reset(new llm_graph_result(max_nodes)); }
+    e.last_use = ++graph_cache_uses;
     return &(graph_cache[key] = std::move(e));
 }
 

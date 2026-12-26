@@ -125,11 +125,6 @@ void common_suffix_tree::extend(const llama_token * tokens, int n_tokens) {
         return;
     }
 
-    const size_t est_nodes = _nodes.size() + (size_t) n_tokens * (size_t) std::min(_max_depth, 32);
-    if (est_nodes > _nodes.capacity() && est_nodes <= (1u << 22)) {
-        _nodes.reserve(est_nodes);
-    }
-
     // Advance the active suffix frontier in O(max_depth) per token instead of re-walking from root.
     for (int t = 0; t < n_tokens; ++t) {
         const llama_token tok = tokens[t];

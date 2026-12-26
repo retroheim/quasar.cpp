@@ -277,6 +277,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-n-max N` | number of tokens to draft for speculative decoding (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MAX) |
 | `--spec-draft-n-min N` | minimum number of draft tokens to use for speculative decoding (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN) |
 | `--spec-draft-n-ubatch N` | physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH) |
+| `--spec-draft-max-batch N` | shorten the drafts so that all generating slots together verify at most N tokens per step, 0 = no limit (default: 0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MAX_BATCH) |
+| `--spec-ngram-max-batch N` | --spec-draft-max-batch for the drafts of the n-gram and suffix types, 0 = same limit (default: 0)<br/>(env: LLAMA_ARG_SPEC_NGRAM_MAX_BATCH) |
 | `--spec-synth-len L` | target mean synthetic acceptance length, including the target token (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_LEN) |
 | `--spec-synth-rates P0,P1,...` | comma-separated unconditional per-position synthetic acceptance probabilities (benchmarking only)<br/>(env: LLAMA_ARG_SPEC_SYNTH_RATES) |
 | `--spec-draft-n-min-adaptive N` | minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: 3)<br/>(env: LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE) |

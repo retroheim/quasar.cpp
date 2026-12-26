@@ -1178,9 +1178,8 @@ static __global__ void __launch_bounds__(B / 4, 4) add_rms_norm_fwht_multicta_f3
         normed += row * N;
     }
 
-    if constexpr (N == 5120) {
-        ggml_cuda_pdl_sync();
-    }
+    // launched with PDL at every width, so always wait for the previous kernel
+    ggml_cuda_pdl_sync();
 
     float scale = 0.0f;
     if constexpr (!has_add && vec_norm) {

@@ -3347,9 +3347,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (drafting[seq_id]) {
                     sampled[seq_id] = common_sampler_sample(smpls[seq_id].get(), ctx_dft, i_last[seq_id], true);
-                    // the drafted token: a probabilistic sampler does not always take the top one
+                    // probability of the drafted token: the sampled one with rejection, else the top one
                     const auto * cand = common_sampler_get_candidates(smpls[seq_id].get(), true);
-                    p_draft[seq_id] *= cand->data[cand->selected].p;
+                    p_draft[seq_id] *= cand->data[dparams[seq_id].result_q ? cand->selected : 0].p;
                     p_sum += p_draft[seq_id];
                 }
             }

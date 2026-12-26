@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(32 * NW, 1) gated_delta_net_l8p_cuda(
             float g0 = buf[lane * SM::TOK + 2 * S_v + NCOL];
             if constexpr (RAW) {
                 const float x = g0 + raw_dt_bias[h_idx];
-                g0            = raw_a[h_idx] * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
+                g0            = raw_a[h_idx] * ggml_cuda_softplus_fused(x);
             }
             g_lane = expf(g0);
         }

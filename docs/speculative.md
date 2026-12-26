@@ -159,6 +159,12 @@ The controller is `common_spec_controller` in `common/speculative-adaptive.h`. I
 `ngram-mod`'s adaptive draft length and the suffix tree's adaptive `p_min`; each drafter picks a
 policy (hysteresis, geometric, p_min) instead of carrying its own copy.
 
+### Limit the tokens per pass (`--spec-draft-max-batch`, `--spec-ngram-max-batch`)
+
+`--spec-draft-max-batch N` shortens the drafts so that all generating slots together verify at most `N` tokens in one pass, 0 = no limit (default). A pass costs about the same up to the width of the mat-vec kernel: 8 columns on an RTX A4000.
+
+`--spec-ngram-max-batch N` is the same limit for the drafts of the n-gram and suffix types, 0 = use `--spec-draft-max-batch` (default). A copied draft costs nothing to make and is mostly accepted, so a wider pass pays.
+
 
 ### DSpark (`draft-dspark`)
 

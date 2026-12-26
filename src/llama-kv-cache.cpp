@@ -176,6 +176,17 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
     return type_v;
 }
 
+// GPU attention pads the cell count to 1024 to keep the graph shape stable, on the CPU every padded cell costs time
+static uint32_t llama_kv_padding(const llama_model & model, bool offload, uint32_t n_layer) {
+    for (uint32_t il = 0; offload && il < n_layer; ++il) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return 1024;
+        }
+    }
+    return 256;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -200,7 +211,7 @@ llama_kv_cache::llama_kv_cache(
                      size_t   kv_stream_maximum_pool_bytes,
                    uint32_t   n_kv_vram_cells) :
     model(model), hparams(hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), n_kv_pad(offload ? 1024 : 256), is_indexer(is_indexer),
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), n_kv_pad(llama_kv_padding(model, offload, hparams.n_layer_all)), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -1283,22 +1294,25 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
-    auto & cells = v_cells[seq_to_stream[seq_id]];
-    auto & head  = v_heads[seq_to_stream[seq_id]];
+    // the other sequences can live in their own streams
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        auto & cells = v_cells[s];
+        auto & head  = v_heads[s];
 
-    uint32_t new_head = cells.size();
+        uint32_t new_head = cells.size();
 
-    for (uint32_t i = 0; i < cells.size(); ++i) {
-        if (cells.seq_keep(i, seq_id)) {
-            if (new_head == cells.size()) {
-                new_head = i;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.seq_keep(i, seq_id)) {
+                if (new_head == cells.size()) {
+                    new_head = i;
+                }
             }
         }
-    }
 
-    // If we freed up a slot, set head to it so searching can start there.
-    if (new_head != cells.size() && new_head < head) {
-        head = new_head;
+        // If we freed up a slot, set head to it so searching can start there.
+        if (new_head != cells.size() && new_head < head) {
+            head = new_head;
+        }
     }
 }
 

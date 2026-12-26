@@ -393,6 +393,14 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
         }
     }
 
+    // the dropped sequences take their pending rollback and replay records with them, as with a whole seq_rm
+    for (llama_seq_id s = 0; s < (llama_seq_id) rpl_n.size(); ++s) {
+        if (s != seq_id) {
+            set_rs_idx(s, 0);
+            rpl_reset(s);
+        }
+    }
+
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != size && new_head < head) {
         head = new_head;
@@ -697,6 +705,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 auto & orig_cell = cells[seq_meta.tail];
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
+                empty_cell.rs_max = orig_cell.rs_max;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -727,6 +736,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
 
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
+            std::swap(dst_cell.rs_max, src_cell.rs_max); // the rollback window moves with the sequence
             std::swap(dst_cell.seq_id, src_cell.seq_id);
 
             // swap tails
@@ -1523,11 +1533,14 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
     }
 
     uint32_t idx = 0;
-    if (!mem->cells[cell_idx].seq_id.empty()) {
-        const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
+    const auto & seqs = mem->cells[cell_idx].seq_id;
+    for (auto it = seqs.begin(); it != seqs.end(); ++it) {
+        const llama_seq_id seq = *it;
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
-            idx = mem->rs_idx[seq];
-            // reset rollback idx
+            if (it == seqs.begin()) {
+                idx = mem->rs_idx[seq];
+            }
+            // reset rollback idx, also of the other sequences that share the cell
             mem->rs_idx[seq] = 0;
         }
     }
@@ -1569,7 +1582,12 @@ void llama_memory_recurrent_context::rpl_take(int i, uint32_t n_seq_tokens, int3
     n_rec = (int32_t) mem->rpl_n[seq];
     bank  = (int32_t) mem->rpl_bank[seq];
 
-    // this ubatch leaves a base state after token n-1-m and records for its last m tokens, in the other bank
-    mem->rpl_n[seq]    = std::min(n_seq_tokens - 1, mem->n_rs_seq);
-    mem->rpl_bank[seq] = (uint8_t) (bank ^ 1);
+    // this ubatch leaves a base state after token n-1-m and records for its last m tokens, in the other bank.
+    // Every sequence of a shared cell reads that state, so each one gets the records
+    for (const llama_seq_id s : mem->cells[cell_idx].seq_id) {
+        if (s >= 0 && (size_t) s < mem->rpl_n.size()) {
+            mem->rpl_n[s]    = std::min(n_seq_tokens - 1, mem->n_rs_seq);
+            mem->rpl_bank[s] = (uint8_t) (bank ^ 1);
+        }
+    }
 }

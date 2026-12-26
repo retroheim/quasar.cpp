@@ -1017,6 +1017,16 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * GGML_CUDA_RESTR
     }
 }
 
+// softplus of the fused GDN and chain kernels, the same as the unfused op_softplus so fusing does not change results.
+// HIP keeps log(1 + e): log1pf lowers the occupancy of those kernels
+static __device__ __forceinline__ float ggml_cuda_softplus_fused(const float x) {
+#if defined(GGML_USE_HIP)
+    return (x > 20.0f) ? x : logf(1.0f + expf(x));
+#else
+    return (x > 20.0f) ? x : log1pf(expf(x));
+#endif
+}
+
 static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 #if CUDART_VERSION >= 12080
     const nv_bfloat16 e = __nv_cvt_e8m0_to_bf16raw(x);
@@ -1944,6 +1954,11 @@ struct ggml_backend_cuda_context {
         int64_t mul_mat_bias  = 0;   // ADD epilogues folded into a mat-vec (bias or a full
                                      // same-shape residual: both arrive as fusion x_bias)
         int64_t mul_mat_glu   = 0;   // GLU epilogues folded into a mat-vec or MMQ launch
+        int64_t gdn_conv      = 0;   // GDN conv chains launched as one kernel
+        int64_t gdn_raw_gates = 0;   // GDN replay ops fed with the raw gate mat-vecs
+        int64_t gdn_replay_cache = 0; // GDN replay ops that wrote their own cache rows
+        int64_t norm_swiglu_fwht_q8  = 0; // RMS_NORM .. SwiGLU .. FWHT .. Q8 chains launched
+        int64_t sigmoid_mul_fwht_q8  = 0; // SIGMOID MUL FWHT Q8 chains launched
     } fusion_stats;
 #ifdef USE_CUDA_GRAPH
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;

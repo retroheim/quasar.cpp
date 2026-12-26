@@ -5920,6 +5920,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
                 if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active &&
+                        !ggml_cuda_fusion_disabled() &&
                         ggml_cuda_try_gdn_conv_gather_skip(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
@@ -7661,6 +7662,27 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "mul_mat_glu") == 0) {
         return ctx->fusion_stats.mul_mat_glu;
+    }
+    // -2: this device does not use the fused kernel, so there is nothing to count
+    const int  cc     = ggml_cuda_info().devices[ctx->device].cc;
+    const bool turing = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
+    if (strcmp(name, "gdn_conv") == 0) {
+        return GGML_CUDA_CC_IS_NVIDIA(cc) ? ctx->fusion_stats.gdn_conv : -2;
+    }
+    if (strcmp(name, "mul_mat_glu_mc") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.mul_mat_glu : -2;
+    }
+    if (strcmp(name, "gdn_raw_gates") == 0) {
+        return turing ? ctx->fusion_stats.gdn_raw_gates : -2;
+    }
+    if (strcmp(name, "gdn_replay_cache") == 0) {
+        return ctx->fusion_stats.gdn_replay_cache;
+    }
+    if (strcmp(name, "norm_swiglu_fwht_q8") == 0) {
+        return turing ? ctx->fusion_stats.norm_swiglu_fwht_q8 : -2;
+    }
+    if (strcmp(name, "sigmoid_mul_fwht_q8") == 0) {
+        return turing ? ctx->fusion_stats.sigmoid_mul_fwht_q8 : -2;
     }
     return -1;
 }

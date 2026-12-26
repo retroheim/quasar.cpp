@@ -392,6 +392,9 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // I32 [n_rs]: cache row of each state without the rollback offset, set when cells move and there are snapshot planes
+    ggml_tensor * s_src = nullptr;
+
     // GDN rows mode only (see build_rs_write_rows): I64 [n_write*n_seqs]
     // cache-row indices for the snapshot SET_ROWS scatter; created lazily,
     // shared across recurrent layers

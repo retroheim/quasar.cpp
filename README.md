@@ -150,7 +150,7 @@ tested batch size and with each route forced. The one deliberate exception is th
 ### ⚙️ Kernels
 - **CUDA**: expert tables in MMVQ / MMQ / MMVF with fused gate/up + GLU, ik types in MMQ,
   capture-always CUDA-graph prefill (opt-in)
-- **CUDA, ternary**: tensor core kernels for `PTQ1_0` on Ampere, see
+- **CUDA, ternary**: tensor core kernels for `PTQ1_0` on sm_86 Ampere cards, see
   [`CUDA-TERNARY-SPEED.md`](docs/quasar/CUDA-TERNARY-SPEED.md)
 - **Vulkan**: 2× faster `PTQ1_0` prefill on RDNA4, fused gated-delta-net gates, RDNA4 coopmat
   subgroup pinning, opt-in command-buffer replay

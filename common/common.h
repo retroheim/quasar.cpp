@@ -372,8 +372,7 @@ struct common_params_speculative_draft {
     // in one batch the GPU is already busy and the multi-column verify costs more than the accepted
     // tokens save: on a 9070 XT with Bonsai 2 9B, MTP+ngram drafting is +23% at 1 slot, -26% at 8.
     int32_t n_max_slots = 0;
-    // shorten the drafts so that one verification pass over all generating slots has at most this many tokens
-    // (0 = no limit). A pass costs about the same up to the width of the mat-vec kernel, 8 columns on an RTX A4000.
+    // shorten the drafts so that one verification pass over all generating slots has at most this many tokens (0 = no limit). A pass costs about the same up to the width of the mat-vec kernel, 8 columns on an RTX A4000.
     int32_t n_max_batch = 0;
     // draft (MTP) context window (0 = full history): it keeps only the last n_window rows and is sized for
     // them, so its cells are reused, its cache stays small and on the device, and a draft pass costs the same
@@ -435,8 +434,7 @@ struct common_params_speculative_suffix {
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
-    // like draft.n_max_batch, for the n-gram and suffix drafters (0 = use draft.n_max_batch): a copied draft costs nothing and is
-    // mostly accepted, so a wider pass pays. The next kernel width is 16 columns on an RTX A4000.
+    // like draft.n_max_batch, for the n-gram and suffix drafters (0 = use draft.n_max_batch): a copied draft costs nothing and is mostly accepted, so a wider pass pays. The next kernel width is 16 columns on an RTX A4000.
     int32_t n_max_batch_ngram = 0;
 
     double synth_len = -1.0;

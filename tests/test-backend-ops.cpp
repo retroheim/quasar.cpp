@@ -1789,7 +1789,7 @@ struct test_case {
 
         bool        fusion_ok = true;
         std::string fusion_err;
-        if (fusion_count != nullptr) {
+        if (fusion_count != nullptr && fusion_before != -2) { // -2: not used on this device
             if (fusion_before < 0) {
                 // the backend has the counters but does not know this name: a typo would otherwise
                 // disable the check silently, which defeats the point of having it
@@ -6477,6 +6477,7 @@ struct test_gdn_conv_chain : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
+    const char * required_fusion() override { return "gdn_conv"; }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
 
@@ -7079,12 +7080,15 @@ struct test_gdn_replay_chain : public test_case {
     const std::vector<std::pair<int64_t, int64_t>> steps; // (n_tokens, rollback after the step)
     const bool    exact;
     const int64_t n_seqs;     // sequences per launch (consecutive cache rows); odd sequences roll back one token less
+    const bool    raw;        // gates as the model builds them (mat-vec pair, softplus, sigmoid): the replay takes them raw
+
+    static constexpr int64_t E = 64; // input width of the raw gate mat-vecs
 
     static constexpr int64_t S = 128;
 
     test_gdn_replay_chain(int64_t head_count, int64_t v_repeat, int64_t K,
-                          std::vector<std::pair<int64_t, int64_t>> steps, bool exact, int64_t n_seqs = 1)
-        : head_count(head_count), v_repeat(v_repeat), K(K), steps(std::move(steps)), exact(exact), n_seqs(n_seqs) {}
+                          std::vector<std::pair<int64_t, int64_t>> steps, bool exact, int64_t n_seqs = 1, bool raw = false)
+        : head_count(head_count), v_repeat(v_repeat), K(K), steps(std::move(steps)), exact(exact), n_seqs(n_seqs), raw(raw) {}
 
     // rollback of sequence i when the step's rollback is r: odd sequences keep one more record (so the sequences
     // carry different {n_rec} controls and the per-sequence indexing of the kernels is exercised)
@@ -7100,11 +7104,12 @@ struct test_gdn_replay_chain : public test_case {
         for (const auto & p : steps) {
             st += (st.empty() ? "" : " ") + std::to_string(p.first) + "-" + std::to_string(p.second);
         }
-        return VARS_TO_STR5(head_count, v_repeat, K, exact, n_seqs) + ",steps=[" + st + "]";
+        return VARS_TO_STR6(head_count, v_repeat, K, exact, n_seqs, raw) + ",steps=[" + st + "]";
     }
 
     bool   run_whole_graph() override { return true; }
-    size_t ctx_tensors() override { return 64 * steps.size() + 128; }
+    size_t ctx_tensors() override { return 96 * steps.size() + 128; }
+    const char * required_fusion() override { return raw ? "gdn_raw_gates" : "gdn_replay_cache"; }
 
     double max_nmse_err() override { return exact ? 0.0 : 1e-7; }
 
@@ -7146,6 +7151,18 @@ struct test_gdn_replay_chain : public test_case {
         ggml_tensor * zero_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
         ggml_set_name(zero_idx, "idx_0");
 
+        ggml_tensor * wa = nullptr;
+        ggml_tensor * wb = nullptr;
+        ggml_tensor * dt = nullptr;
+        ggml_tensor * sa = nullptr;
+        if (raw) {
+            wa = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, H);
+            wb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, H);
+            dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            sa = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_set_name(sa, "ssm_a");
+        }
+
         ggml_tensor * out_snap = nullptr;
         ggml_tensor * out_rpl  = nullptr;
         auto append = [&](ggml_tensor * acc, ggml_tensor * t) {
@@ -7164,11 +7181,24 @@ struct test_gdn_replay_chain : public test_case {
             ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n, n_seqs);
             ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n, n_seqs);
             ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n, n_seqs);
-            ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, n_seqs);
-            ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, n_seqs);
+            ggml_tensor * x = raw ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, n * n_seqs) : nullptr;
+            // the snapshot and the replay path each get their own copy of the raw gate nodes
+            auto gates = [&]() -> std::pair<ggml_tensor *, ggml_tensor *> {
+                if (!raw) {
+                    ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, n_seqs);
+                    ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n, n_seqs);
+                    ggml_set_name(g, "g");
+                    ggml_set_name(b, "beta");
+                    return { g, b };
+                }
+                ggml_tensor * g = ggml_add(ctx, ggml_mul_mat(ctx, wa, x), dt);
+                g = ggml_reshape_4d(ctx, ggml_mul(ctx, ggml_softplus(ctx, g), sa), 1, H, n, n_seqs);
+                ggml_tensor * b = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, wb, x), 1, H, n, n_seqs);
+                return { g, ggml_sigmoid(ctx, b) };
+            };
+            const auto gb     = gates();
+            const auto gb_rpl = raw ? gates() : gb;
             ggml_set_name(v, "v");
-            ggml_set_name(g, "g");
-            ggml_set_name(b, "beta");
             q = ggml_l2_norm(ctx, q, 1e-6f);
             k = ggml_l2_norm(ctx, k, 1e-6f);
 
@@ -7176,7 +7206,7 @@ struct test_gdn_replay_chain : public test_case {
             ggml_tensor * sidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
             ggml_set_name(sidx, ("idx_" + std::to_string(snap_plane)).c_str());
             ggml_tensor * st = ggml_reshape_4d(ctx, ggml_get_rows(ctx, snap_src, sidx), S, S, H, n_seqs);
-            ggml_tensor * o  = ggml_gated_delta_net(ctx, q, k, v, g, b, st, K);
+            ggml_tensor * o  = ggml_gated_delta_net(ctx, q, k, v, gb.first, gb.second, st, K);
             const int64_t n_written = std::min(n, K);
             ggml_tensor * cs = ggml_cpy(ctx,
                 ggml_view_3d(ctx, o, D, n_seqs, n_written, D * sizeof(float), D * n_seqs * sizeof(float),
@@ -7195,7 +7225,7 @@ struct test_gdn_replay_chain : public test_case {
             ggml_tensor * wrow = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_seqs);
             ggml_set_name(wrow, ("wrow_" + std::to_string(bank ^ 1)).c_str());
             ggml_tensor * bs = ggml_reshape_4d(ctx, ggml_get_rows(ctx, base_src, zero_idx), S, S, H, n_seqs);
-            ggml_tensor * o2 = ggml_gated_delta_net_replay(ctx, q, k, v, g, b, bs, rec_src, ctrl, (int) K);
+            ggml_tensor * o2 = ggml_gated_delta_net_replay(ctx, q, k, v, gb_rpl.first, gb_rpl.second, bs, rec_src, ctrl, (int) K);
             const size_t base_off = S * H * n * n_seqs * sizeof(float);
             ggml_tensor * cb = ggml_cpy(ctx, ggml_view_2d(ctx, o2, D, n_seqs, D * sizeof(float), base_off),
                                              ggml_view_2d(ctx, rpl_cache, D, n_seqs, rpl_cache->nb[1], 0));
@@ -7278,6 +7308,8 @@ struct test_gdn_replay_chain : public test_case {
                 init_tensor_uniform(t, -3.0f, -1e-4f); // keep some of the state alive across the chain
             } else if (name == "beta") {
                 init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (name == "ssm_a") {
+                init_tensor_uniform(t, -0.5f, -1e-3f); // negative, so that the gates stay below 0
             } else if (name == "v") {
                 init_tensor_uniform(t, -0.3f, 5.0f);
             } else if (t->type == GGML_TYPE_F32) {
@@ -8570,6 +8602,67 @@ static void arclab_init(ggml_context * ctx) {
         }
     }
 }
+// The gate chains of the hybrid blocks that rotate and quantize for a ternary consumer in one launch:
+// RMS_NORM -> MUL(w) -> SWIGLU_SPLIT(z, .) [-> head permute] or SIGMOID -> MUL(x, .), then MUL(signs) -> Hadamard MUL_MAT.
+struct test_norm_gate_fwht_q8 : public test_case {
+    const bool      swiglu;
+    const int64_t   n_head; // groups of 128
+    const int64_t   n_t;
+    const int64_t   n_rep;  // swiglu only: > 1 adds the head-group permutation
+    const ggml_type wtype;
+
+    static constexpr int64_t S = 128;
+
+    test_norm_gate_fwht_q8(bool swiglu, int64_t n_head, int64_t n_t, int64_t n_rep, ggml_type wtype)
+        : swiglu(swiglu), n_head(n_head), n_t(n_t), n_rep(n_rep), wtype(wtype) {}
+
+    std::string op_desc(ggml_tensor *) override { return "NORM_GATE_FWHT_Q8"; }
+    std::string vars() override { return VARS_TO_STR5(swiglu, n_head, n_t, n_rep, wtype); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    const char * required_fusion() override { return swiglu ? "norm_swiglu_fwht_q8" : "sigmoid_mul_fwht_q8"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t K = S * n_head;
+
+        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 512);
+        ggml_set_name(h, "hadamard");
+        ggml_tensor * signs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+        ggml_set_name(signs, "signs");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, wtype, K, 64);
+
+        ggml_tensor * cur;
+        if (swiglu) {
+            ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, n_head, n_t);
+            ggml_tensor * z  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, n_head, n_t);
+            ggml_tensor * nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
+            ggml_set_name(x, "x_in");
+            ggml_set_name(z, "z_in");
+            ggml_set_name(nw, "norm_w");
+            cur = ggml_swiglu_split(ctx, z, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), nw));
+            if (n_rep > 1) {
+                cur = ggml_reshape_4d(ctx, cur, S, n_head / n_rep, n_rep, n_t);
+                cur = ggml_cont(ctx, ggml_permute(ctx, cur, 0, 2, 1, 3));
+            }
+            cur = ggml_reshape_2d(ctx, cur, K, n_t);
+        } else {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_t);
+            ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_t);
+            ggml_set_name(x, "x_in");
+            ggml_set_name(g, "gate_in");
+            cur = ggml_mul(ctx, x, ggml_sigmoid(ctx, g));
+        }
+        cur = ggml_mul(ctx, cur, signs);
+        cur = ggml_mul_mat(ctx, h, ggml_reshape_2d(ctx, cur, 512, K * n_t / 512));
+        ggml_mul_mat_set_hint(cur, GGML_HINT_SRC0_IS_HADAMARD);
+        cur = ggml_mul_mat(ctx, w, ggml_reshape_2d(ctx, cur, K, n_t));
+        ggml_set_name(cur, "out");
+        return cur;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override { arclab_init(ctx); }
+};
+
 // rotated input -> T2 mat-vec, as llama_mul_mat_hadamard + build_lora_mm build it
 static ggml_tensor * arclab_rot_matmul(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * signs, ggml_tensor * had,
                                        ggml_tensor * w, ggml_tensor ** mm_out) {
@@ -12380,7 +12473,9 @@ struct test_mul_mat_fusion : public test_case {
     // mat-vecs have no epilogue at all, so those cases check the numbers only.
     const char * required_fusion() override {
         if (m > 1 && !(use_id && ggml_is_quantized(type) && m <= 4)) {
-            return nullptr;
+            // dense multi-column GLU epilogue: ternary weights on sm_86 (the counter reports -2 elsewhere)
+            const bool mc = !use_id && with_gate && (type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PTQ1_0) && (m == 4 || m == 8);
+            return mc ? "mul_mat_glu_mc" : nullptr;
         }
         return with_gate ? "mul_mat_glu" : (with_bias ? "mul_mat_bias" : nullptr);
     }
@@ -17133,6 +17228,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_rms_norm_fwht_lookahead(n, n_tokens, GGML_TYPE_PQ2_0));
         }
     }
+    for (ggml_type wtype : { GGML_TYPE_PQ2_0, GGML_TYPE_PTQ1_0 }) {
+        for (int64_t n_t : { 1, 3, 8 }) {
+            test_cases.emplace_back(new test_norm_gate_fwht_q8(true,  16, n_t, 1, wtype));
+            test_cases.emplace_back(new test_norm_gate_fwht_q8(true,  16, n_t, 2, wtype));
+            test_cases.emplace_back(new test_norm_gate_fwht_q8(false, 16, n_t, 1, wtype));
+        }
+    }
     test_cases.emplace_back(new test_fwht_signed(1024, 5120, 32));
     test_cases.emplace_back(new test_fwht_signed(128, 256, 24, GGML_TYPE_F32, false, false, true));
     test_cases.emplace_back(new test_fwht_signed(1024, 6144, 7, GGML_TYPE_F16));
@@ -20282,6 +20384,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_replay_chain(4, 1, 5, chain_b, exact, 4));
         test_cases.emplace_back(new test_gdn_replay_chain(16, 3, 5, chain_a, exact, 2)); // Bonsai head counts
     }
+    // raw gates: kernel softplus / sigmoid against the CPU (no exact replay == snapshot comparison)
+    test_cases.emplace_back(new test_gdn_replay_chain(2, 3, 5, { {5, 2}, {3, 1}, {2, 0}, {1, 0} }, false, 1, true));
+    test_cases.emplace_back(new test_gdn_replay_chain(16, 3, 5, { {5, 2}, {3, 1}, {2, 0}, {1, 0} }, false, 2, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));

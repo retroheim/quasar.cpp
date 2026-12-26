@@ -599,8 +599,10 @@ private:
         ggml_backend_sched_ptr sched;
         std::array<llm_graph_result_ptr, 2> res;
         llm_graph_result * active = nullptr;
+        uint64_t last_use = 0; // graph_cache_uses at the last lookup, the smallest one is evicted
     };
     std::map<uint64_t, graph_cache_entry> graph_cache;
+    uint64_t            graph_cache_uses = 0;
     graph_cache_entry * graph_cache_cur = nullptr; // the entry whose scheduler + graphs are swapped in
     bool                graph_cache_tgt = true;    // false after a failed allocation
     graph_cache_entry * graph_cache_find(const llama_ubatch & ubatch);

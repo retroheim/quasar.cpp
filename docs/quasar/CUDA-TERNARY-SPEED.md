@@ -3,6 +3,8 @@
 What the CUDA kernels and server options for PTQ1_0 models do, and how to turn them on. All numbers: Bonsai 2 27B
 PTQ1_0 with its MTP head on an RTX A4000 (sm_86, 16 GB), `--turbo-kv`, flash attention. Other cards were not measured.
 
+The tensor core mat-vec kernels run on sm_86 only. The norm, rotation and gate fusions run on NVIDIA Turing and newer, and the replay cache write on any CUDA or HIP card: they give the same results, but their speed was measured on sm_86 only.
+
 ## Reading prompts
 
 `GGML_CUDA_PREFILL_OPT=1` turns on the prefill kernels that give the same bits as the default ones. On sm_86 this now
@@ -50,3 +52,24 @@ llama-server -m model-PTQ1_0-MTP.gguf -ngl 99 -fa on --turbo-kv -np 2 --kv-unifi
 With `-c 262144` this uses up to 15.8 of 16.4 GB. Keep `-ngl 99`: with `-ngl -1` the fit step may move layers to the CPU.
 
 See [speculative.md](../speculative.md) for the draft options.
+
+## Defaults that changed on every GPU
+
+- A GGUF of the qwen35 family with an embedded MTP head and no `draft_head` gets one at load time: the 65536 most useful rows of the output weight, at the cost of that much extra memory. It changes which tokens get drafted. `LLAMA_MTP_AUTO_DRAFT_HEAD=0` turns it off.
+- The MTP pass that only adds tokens to the draft cache skips everything but K and V. `LLAMA_MTP_KV_ONLY=0` turns it off.
+- The KV cache size is rounded up to 1024 cells instead of 256 when layers are offloaded.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `LLAMA_MTP_AUTO_DRAFT_HEAD=N` | rows of the draft head made at load time (default 65536, below 1024 = none) |
+| `LLAMA_MTP_DRAFT_HEAD_IDS=file` | token ids (raw int32) the made draft head keeps, instead of the default choice |
+| `LLAMA_MTP_DRAFT_HEAD_OFF=1` | draft on the full vocabulary |
+| `GGML_CUDA_GDN_FUSION=0` | no fused gated-delta-net conv chain |
+| `GGML_CUDA_GDN_REPLAY_FUSION=0` | the replay op neither writes its cache rows nor takes raw gates |
+| `GGML_CUDA_NORM_SWIGLU_FWHT_FUSION=0` | no fused norm, SwiGLU and rotation chain |
+| `GGML_CUDA_ATTN_GATE_FWHT_FUSION=0` | no fused attention gate and rotation chain |
+| `GGML_CUDA_NORM_FWHT_Q8=0` | the fused chains do not quantize for the next mat-vec |
+| `GGML_CUDA_NORM_FWHT_MULTICTA=0` | one thread block per row in the fused norm and rotation kernel |
+| `GGML_CUDA_PTQ1_MULTI_MM=0` | pair two `PTQ1_0` mat-vecs of one input only when both feed one GLU |

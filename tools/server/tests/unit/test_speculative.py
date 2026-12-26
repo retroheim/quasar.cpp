@@ -403,6 +403,9 @@ def test_mtp_two_slots_match_single_slot(monkeypatch, n_max: int, p_stop: str, m
 
     prompts = [f"<|im_start|>user\nList three {t}.<|im_end|>\n<|im_start|>assistant\n" for t in ("colors", "animals that can swim")]
     alone = [complete(p)[0] for p in prompts]
+    # greedy drafting is deterministic, also where p_stop ends the draft (a fresh server's first request may differ)
+    warm = [complete(p)[0] for p in prompts]
+    assert [complete(p)[0] for p in prompts] == warm
     # one request with both prompts: both slots start in the same server step, so they really generate together
     together = complete(prompts)
     print("drafted, accepted:", [r[1:] for r in alone], [r[1:] for r in together])

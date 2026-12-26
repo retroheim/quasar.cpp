@@ -132,7 +132,7 @@ gdn_replay_f32(const float * q, const float * k, const float * v, const float * 
         if constexpr (RAW) {
             beta_val = 1.0f / (1.0f + expf(-beta_val));
             const float x = g0 + raw_dt_bias[h_idx];
-            g0 = raw_a[h_idx] * ((x > 20.0f) ? x : logf(1.0f + expf(x)));
+            g0 = raw_a[h_idx] * ggml_cuda_softplus_fused(x);
         }
         const float g_val = expf(g0);
 
@@ -293,9 +293,7 @@ void launch_gdn_replay(
     const int cc        = ggml_cuda_info().devices[dev].cc;
     const int warp_size = phys_warp < S_v ? phys_warp : S_v;
 
-    static const bool cpw1 = getenv("GGML_CUDA_GDN_REPLAY_CPW1") != nullptr &&
-                             atoi(getenv("GGML_CUDA_GDN_REPLAY_CPW1")) != 0;
-    const int cpw = (!cpw1 && GGML_CUDA_CC_IS_NVIDIA(cc))
+    const int cpw = GGML_CUDA_CC_IS_NVIDIA(cc)
                         ? gdn_replay_cols_per_warp(ggml_cuda_highest_compiled_arch(cc), S_v)
                         : 1;
 
@@ -372,6 +370,12 @@ bool ggml_cuda_gated_delta_net_replay_supported(const ggml_tensor * op) {
     const int64_t S_v = op->src[2]->ne[0];
     if (S_v != 32 && S_v != 64 && S_v != 128) {
         return false;
+    }
+    // the kernel addresses k with the strides of q, and g with those of beta
+    for (int d = 1; d < GGML_MAX_DIMS; d++) {
+        if (op->src[1]->nb[d] != op->src[0]->nb[d] || op->src[3]->nb[d] != op->src[4]->nb[d]) {
+            return false;
+        }
     }
     // scalar gate, contiguous state, tightly packed records inside a bank
     return op->src[3]->ne[0] == 1 && ggml_is_contiguous(op->src[5]) && op->src[6]->nb[0] == sizeof(float) &&

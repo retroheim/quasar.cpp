@@ -659,6 +659,14 @@ void llm_graph_input_rs::set_input_rs(const llama_memory_recurrent_context * mct
         }
     }
 
+    if (s_src && s_src->buffer) {
+        std::vector<int32_t> src(s_src->ne[0]);
+        for (uint32_t i = 0; i < n_rs; ++i) {
+            src[i] = mctx_cur->rpl_row(i);
+        }
+        ggml_backend_tensor_set(s_src, src.data(), 0, ggml_nbytes(s_src));
+    }
+
     if (s_rpl_ctrl) {
         // the inputs live in the buffer of the backend that consumes them: write directly when it is host
         // memory (CPU, SYCL), stage and upload otherwise (CUDA, Vulkan)
@@ -1513,17 +1521,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
+    inp_rs->set_input_rs(mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
@@ -4664,6 +4662,13 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
 
+    // unused, and then never allocated, if the model has no snapshot planes
+    if (n_rs > n_seqs) {
+        inp->s_src = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+        ggml_set_input(inp->s_src);
+        ggml_set_name(inp->s_src, "rs_s_src");
+    }
+
     if (mctx_cur->get_rpl()) {
         inp->s_rpl_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
         ggml_set_input(inp->s_rpl_rows);
@@ -4702,9 +4707,27 @@ ggml_tensor * llm_graph_context::build_rs(
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : inp->s_copy;
 
-    return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
+    ggml_tensor * res_states = build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
                     get_state_rows);
+
+    // a reorder moves cells that can still roll back: move their snapshot planes like plane 0
+    const int64_t size     = kv_state->get_size();
+    const int64_t n_extra  = (int64_t) kv_state->get_n_rs() - n_seqs;
+    const int64_t n_planes = s->ne[1] / size;
+    if (inp->s_src && n_planes > 1) {
+        ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+        ggml_tensor * src    = ggml_view_1d(ctx0, inp->s_src, n_extra, n_seqs*inp->s_src->nb[0]);
+
+        for (int64_t p = 1; p < n_planes; ++p) {
+            ggml_tensor * plane = ggml_view_2d(ctx0, states, state_size, size, states->nb[1], p*size*states->nb[1]);
+            ggml_tensor * dst   = ggml_view_2d(ctx0, states, state_size, n_extra, states->nb[1],
+                    (p*size + kv_state->get_head() + n_seqs)*states->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_get_rows(ctx0, plane, src), dst));
+        }
+    }
+
+    return res_states;
 }
 
 ggml_tensor * llm_graph_context::build_rs_cache_view(
