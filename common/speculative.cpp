@@ -2233,11 +2233,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
-        // DFlash2: no block longer than the caller can use. The selector needs the same length for all sequences
+        // DFlash2: no block longer than any caller can use. The selector needs the same length for all sequences,
+        // and each one walks it only to its own limit
         int32_t n_draft = params.n_max;
-        for (const auto & dp : dparams) {
-            if (is_dflash2 && dp.drafting && dp.n_max > 0) {
-                n_draft = std::min(n_draft, dp.n_max);
+        if (is_dflash2) {
+            int32_t n_longest = 0;
+            for (const auto & dp : dparams) {
+                if (dp.drafting) {
+                    n_longest = std::max(n_longest, dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max);
+                }
+            }
+            if (n_longest > 0) {
+                n_draft = n_longest;
             }
         }
 
@@ -2301,6 +2308,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             auto & result = *dp.result;
 
             if (is_dflash2 || is_lilicorr) {
+                const int32_t n_walk = is_dflash2 && dp.n_max > 0 ? std::min(n_block_tokens, dp.n_max + 1) : n_block_tokens;
                 // Both DFlash and LiliCorr greedily walk the candidate lattice.
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
@@ -2313,7 +2321,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     std::vector<beam_path> beams = {
                         { 0.0f, {} }
                     };
-                    for (int32_t i = 1; i < n_block_tokens; ++i) {
+                    for (int32_t i = 1; i < n_walk; ++i) {
                         const float *          row = lattice + (size_t) (beg + i) * n_embd_dec;
                         std::vector<beam_path> expanded;
                         expanded.reserve(beams.size() * selector_top_k);
@@ -2388,7 +2396,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 std::vector<int32_t> sorted_idx;
 
                 int32_t predecessor = 0;
-                for (int32_t i = 1; i < (is_dflash2 ? n_block_tokens : params.n_max + 1); ++i) {
+                for (int32_t i = 1; i < (is_dflash2 ? n_walk : params.n_max + 1); ++i) {
                     const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                     const int32_t top_k = is_dflash2 ? selector_top_k : lilicorr_top_k;
                     const float * scores = row + top_k + (size_t) predecessor * top_k;

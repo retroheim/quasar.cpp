@@ -5558,30 +5558,36 @@ private:
 
             const bool replay_more = !slot.spec_replay_rest.empty();
 
-            size_t n_accepted = slot.n_spec_replayed + ids.size() - (replay_part ? 0 : 1);
-            if (slot.spec_is_replay && n_accepted > 0) {
-                n_accepted--;
+            // accepted draft tokens, counted part by part for a split replay, so that stopping between two parts loses
+            // none. The first token of a replay was not drafted
+            const size_t n_before = slot.n_spec_replayed > 0 ? slot.n_spec_replayed - 1 : 0;
+            size_t n_step = ids.size() - (replay_part ? 0 : 1);
+            if (slot.spec_is_replay && slot.n_spec_replayed == 0 && n_step > 0) {
+                n_step--;
             }
+            const size_t n_accepted = n_before + n_step;
 
             slot.stats.update_gen_last();
+
+            // update how many tokens out of those tested were accepted
+            slot.stats.n_draft_accepted += n_step;
+            if (slot.n_spec_replayed == 0) {
+                slot.stats.n_draft_verif_steps += 1;
+            }
+
+            auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+            if (n_accepted_per_pos.empty()) {
+                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
+            }
+            for (size_t i = n_before; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                n_accepted_per_pos[i]++;
+            }
 
             if (replay_more) {
                 slot.n_spec_replayed += ids.size();
             } else {
                 slot.spec_is_replay  = false;
                 slot.n_spec_replayed = 0;
-
-                // update how many tokens out of those tested were accepted
-                slot.stats.n_draft_accepted += n_accepted;
-                slot.stats.n_draft_verif_steps += 1;
-
-                auto & n_accepted_per_pos = slot.n_accepted_per_pos;
-                if (n_accepted_per_pos.empty()) {
-                    n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
-                }
-                for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
-                    n_accepted_per_pos[i]++;
-                }
             }
 
             // add accepted tokens to the prompt
