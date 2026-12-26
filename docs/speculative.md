@@ -165,7 +165,7 @@ policy (hysteresis, geometric, p_min) instead of carrying its own copy.
 
 `--spec-ngram-max-batch N` is the same limit for the drafts of the n-gram and suffix types, 0 = use `--spec-draft-max-batch` (default). It is a separate limit and can be larger than the one for the model-based types.
 
-Both limits shorten new drafts only. Each generating slot still decodes its sampled token, and a context that cannot roll back partially replays the accepted tokens of its last draft in full, so a pass can be wider than `N`. A copied draft costs nothing to make and is mostly accepted, so a wider pass pays.
+A context that cannot roll back partially replays the accepted tokens of a rejected draft. A replay that does not fit the limit is split over several steps. Each generating slot takes at least one token per step, and a replaying slot two, so a lower limit than that cannot be met. A copied draft costs nothing to make and is mostly accepted, so a wider pass pays.
 
 
 ### DSpark (`draft-dspark`)

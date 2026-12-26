@@ -74,12 +74,13 @@ static common_speculative_output_limits server_output_limits(const common_params
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
+// idxs has one entry more than draft to sample the token after the replay, or as many for a part of a split replay
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
         const llama_tokens & draft) {
-    GGML_ASSERT(idxs.size() == draft.size() + 1);
+    GGML_ASSERT(idxs.size() == draft.size() + 1 || idxs.size() == draft.size());
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
@@ -91,9 +92,11 @@ static std::vector<llama_token> server_accept_replay(
         result.push_back(draft[i]);
     }
 
-    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
-    common_sampler_accept(smpl, id, true);
-    result.push_back(id);
+    if (idxs.size() > draft.size()) {
+        const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+        common_sampler_accept(smpl, id, true);
+        result.push_back(id);
+    }
 
     return result;
 }
@@ -317,6 +320,9 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    // the part of a pending replay that a later step decodes (--spec-draft-max-batch), and the tokens emitted so far
+    llama_tokens spec_replay_rest;
+    size_t n_spec_replayed = 0;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -448,6 +454,8 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_replay_rest.clear();
+        n_spec_replayed = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -638,6 +646,16 @@ struct server_slot {
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
+    }
+
+    // decode at most n_rows rows of a pending replay in this step and the rest later
+    void split_replay(int n_rows) {
+        if (!spec_is_replay || (int) spec_draft.size() + 1 <= n_rows) {
+            return;
+        }
+        SLT_DBG(*this, "split a replay: %d of %zu rows in this step\n", n_rows, spec_draft.size() + 1);
+        spec_replay_rest.assign(spec_draft.begin() + n_rows - 1, spec_draft.end());
+        spec_draft.resize(n_rows - 1);
     }
 
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
@@ -4251,9 +4269,7 @@ private:
 
         // with many sequences per batch, drafting costs more than it saves (--spec-draft-max-slots)
         int n_slots_generating = 0;
-        // a pending replay cannot be shortened: its rows come off the draft batch limit first
         int n_slots_replaying = 0;
-        int n_replay_rows     = 0;
         for (const auto & slot : slots) {
             if (slot.state != SLOT_STATE_GENERATING) {
                 continue;
@@ -4261,7 +4277,19 @@ private:
             n_slots_generating++;
             if (!slot.spec_draft.empty()) {
                 n_slots_replaying++;
-                n_replay_rows += (int) slot.spec_draft.size() + 1;
+            }
+        }
+        // a step verifies at most --spec-draft-max-batch rows (the n-gram limit if that is larger). The pending replays
+        // share what the other generating slots leave, and a longer replay is split over several steps
+        const int n_rows_max = params_base.speculative.draft.n_max_batch > 0 ?
+            std::max(params_base.speculative.draft.n_max_batch, params_base.speculative.n_max_batch_ngram) : 0;
+        const int n_replay_max = n_rows_max > 0 && n_slots_replaying > 0 ?
+            std::max(2, (n_rows_max - (n_slots_generating - n_slots_replaying)) / n_slots_replaying) : INT_MAX;
+        // the rows of the replays come off the draft batch limit first
+        int n_replay_rows = 0;
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_GENERATING && !slot.spec_draft.empty()) {
+                n_replay_rows += std::min(n_replay_max, (int) slot.spec_draft.size() + 1);
             }
         }
         const bool spec_over_slots = params_base.speculative.draft.n_max_slots > 0 &&
@@ -4406,6 +4434,7 @@ private:
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
+            slot.split_replay(n_replay_max);
             slot.handle_last_sampled_token(batch);
         });
 
@@ -5436,6 +5465,9 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // a part of a split replay: every token is known, and the one after it is not sampled
+            const bool replay_part = !slot.spec_replay_rest.empty();
+
             // verify and try to accept the draft
             {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
@@ -5448,7 +5480,12 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (replay_part) {
+                    llama_tokens known = slot.spec_draft;
+                    known.push_back(slot.spec_replay_rest.front());
+                    slot.spec_replay_rest.erase(slot.spec_replay_rest.begin());
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, known);
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
@@ -5499,31 +5536,42 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                // the drafter counts a split replay once, with its last part
+                if (slot.spec_replay_rest.empty()) {
+                    common_speculative_accept(spec.get(), slot.id, slot.n_spec_replayed + accepted.size() - (replay_part ? 0 : 1));
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
 
             const auto ids = std::move(slot.spec_draft);
 
-            size_t n_accepted = ids.size() - 1;
+            const bool replay_more = !slot.spec_replay_rest.empty();
+
+            size_t n_accepted = slot.n_spec_replayed + ids.size() - (replay_part ? 0 : 1);
             if (slot.spec_is_replay && n_accepted > 0) {
                 n_accepted--;
             }
-            slot.spec_is_replay = false;
 
             slot.stats.update_gen_last();
 
-            // update how many tokens out of those tested were accepted
-            slot.stats.n_draft_accepted += n_accepted;
-            slot.stats.n_draft_verif_steps += 1;
+            if (replay_more) {
+                slot.n_spec_replayed += ids.size();
+            } else {
+                slot.spec_is_replay  = false;
+                slot.n_spec_replayed = 0;
 
-            auto & n_accepted_per_pos = slot.n_accepted_per_pos;
-            if (n_accepted_per_pos.empty()) {
-                n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
-            }
-            for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
-                n_accepted_per_pos[i]++;
+                // update how many tokens out of those tested were accepted
+                slot.stats.n_draft_accepted += n_accepted;
+                slot.stats.n_draft_verif_steps += 1;
+
+                auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+                if (n_accepted_per_pos.empty()) {
+                    n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
+                }
+                for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
+                    n_accepted_per_pos[i]++;
+                }
             }
 
             // add accepted tokens to the prompt
@@ -5563,6 +5611,10 @@ private:
             }
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+            // the rest of a split replay is pending for the next steps
+            slot.spec_draft = std::move(slot.spec_replay_rest);
+            slot.spec_replay_rest.clear();
 
             slot.print_timings_tg();
 
