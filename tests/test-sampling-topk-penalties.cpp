@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -154,7 +155,47 @@ static void test_random() {
     assert(n_exact > 5000 && n_refused > 0);
 }
 
+static void test_masked_topk() {
+    std::mt19937 rng(42);
+    for (const int n : { 2, 33, 72, 257, 4096 }) {
+        std::vector<float> logits(n);
+        for (int k : { 1, 2, 40, 105, n - 1 }) {
+            if (k >= n) {
+                continue;
+            }
+            for (int trial = 0; trial < 32; ++trial) {
+                for (float & value : logits) {
+                    value = float(rng() % 8); // ties across the top-k boundary
+                }
+                std::vector<llama_token> mask = { -1, 0, k - 1, k, k, k + 32, n - 1, n };
+                for (int i = 0; i < n; ++i) {
+                    if (trial == 0 || rng() % 13 == 0) {
+                        mask.push_back(i);
+                    }
+                }
+                std::sort(mask.begin(), mask.end());
+
+                auto masked = logits;
+                for (const auto id : mask) {
+                    if (id >= 0 && id < n) {
+                        masked[id] = -INFINITY;
+                    }
+                }
+                std::vector<llama_token_data> expected, actual;
+                common_topk_from_logits(masked.data(), n, k, {}, expected);
+                common_topk_from_logits(logits.data(), n, k, mask, actual);
+                assert(actual.size() == size_t(k));
+                for (int i = 0; i < k; ++i) {
+                    assert(actual[i].id == expected[i].id);
+                    assert(actual[i].logit == expected[i].logit);
+                }
+            }
+        }
+    }
+}
+
 int main() {
+    test_masked_topk();
     test_review_case();
     test_no_tie_is_fast();
     test_random();
