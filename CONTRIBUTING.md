@@ -39,7 +39,7 @@ python3 scripts/test-quasar-calibrate-kv.py && python3 scripts/test-quasar-bench
 Build the CPU quantization and cache tests, then run the CTest subset.
 
 ```sh
-cmake -S . -B build-arene -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF && cmake --build build-arene --config Release --parallel 4 --target test-quant-estimate test-kv-policy test-moe-cache-policy test-quantize-fns
+cmake -S . -B build-arene -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF -DGGML_METAL=OFF && cmake --build build-arene --config Release --parallel 4 --target test-quant-estimate test-kv-policy test-moe-cache-policy test-quantize-fns
 ctest --test-dir build-arene -C Release --no-tests=error --output-on-failure -R "^(test-quant-estimate|test-kv-policy|test-moe-cache-policy|test-quantize-fns|test-quasar-calibrate-kv)$"
 ```
 
