@@ -27,7 +27,8 @@ If AI is used to generate any portion of the code, contributors must adhere to t
 
 ## Quasar offline CPU checks
 
-Run these from the repository root with Python 3, CMake and a C++ compiler. No GPU, model download or network access is needed.
+Run these from the repository root with Python 3 and a C++ compiler.
+These commands require CMake 3.20 or newer for `ctest --test-dir`. They need no GPU, model download or network access.
 
 Run the calibration and benchmark parser tests directly.
 
@@ -38,16 +39,16 @@ python3 scripts/test-quasar-calibrate-kv.py && python3 scripts/test-quasar-bench
 Build the CPU quantization and cache tests, then run the CTest subset.
 
 ```sh
-cmake -S . -B build-arene -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF && cmake --build build-arene --parallel 4 --target test-quant-estimate test-kv-policy test-moe-cache-policy test-quantize-fns
-ctest --test-dir build-arene --no-tests=error --output-on-failure -R '^(test-quant-estimate|test-kv-policy|test-moe-cache-policy|test-quantize-fns|test-quasar-calibrate-kv)$'
+cmake -S . -B build-arene -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF && cmake --build build-arene --config Release --parallel 4 --target test-quant-estimate test-kv-policy test-moe-cache-policy test-quantize-fns
+ctest --test-dir build-arene -C Release --no-tests=error --output-on-failure -R "^(test-quant-estimate|test-kv-policy|test-moe-cache-policy|test-quantize-fns|test-quasar-calibrate-kv)$"
 ```
 
 For KV and MoE policy changes, build just these two targets in a configured test tree.
 With the bundled GGML, this skips compiling device backends.
 
 ```sh
-cmake --build build-arene --parallel 4 --target test-kv-policy test-moe-cache-policy
-ctest --test-dir build-arene --no-tests=error --output-on-failure -R '^(test-kv-policy|test-moe-cache-policy)$'
+cmake --build build-arene --config Release --parallel 4 --target test-kv-policy test-moe-cache-policy
+ctest --test-dir build-arene -C Release --no-tests=error --output-on-failure -R "^(test-kv-policy|test-moe-cache-policy)$"
 ```
 
 Changes to backend kernels still require the device tests in AGENTS.md.

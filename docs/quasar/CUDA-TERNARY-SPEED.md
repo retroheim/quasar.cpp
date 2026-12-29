@@ -39,6 +39,14 @@ Perplexity with SCALE128 against without, chunks of 512 tokens (difference +- st
 Edits of existing code went from 159 and 127 t/s (two tasks, MTP only) to 332 and 308 t/s with copied drafts. Normal
 answers need as many passes as before.
 
+### Mixed CUDA architectures
+
+The PT8 activation layout and tensor core mat-vec for PTQ1_0 and PQ2_0 share the same dispatch check.
+On sm_86 they require a compiled Ampere target compatible with the card.
+For example, with `CMAKE_CUDA_ARCHITECTURES="61-virtual;75-real"` the A4000 uses the older PTX and skips PT8.
+Adding `80-real` or `86-real` makes PT8 available for eligible 4 to 16 column inputs.
+`GGML_CUDA_BATCH_INVARIANT=1` disables this path.
+
 ## Example
 
 ```sh
