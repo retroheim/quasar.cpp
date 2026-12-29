@@ -25,6 +25,33 @@ If AI is used to generate any portion of the code, contributors must adhere to t
 3. Perform a comprehensive manual review prior to submitting the pull request. A proper code review usually takes something like one hour per 200-400 LOC and you should be spending **at least that much time on code review alone**.
 4. Be prepared to explain every line of code you submit when asked about it by a maintainer.
 
+## Quasar offline CPU checks
+
+Run these from the repository root with Python 3, CMake and a C++ compiler. No GPU, model download or network access is needed.
+
+Run the calibration and benchmark parser tests directly.
+
+```sh
+python3 scripts/test-quasar-calibrate-kv.py && python3 scripts/test-quasar-bench-vram.py
+```
+
+Build the CPU quantization and cache tests, then run the CTest subset.
+
+```sh
+cmake -S . -B build-arene -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF && cmake --build build-arene --parallel 4 --target test-quant-estimate test-kv-policy test-moe-cache-policy test-quantize-fns
+ctest --test-dir build-arene --no-tests=error --output-on-failure -R '^(test-quant-estimate|test-kv-policy|test-moe-cache-policy|test-quantize-fns|test-quasar-calibrate-kv)$'
+```
+
+For KV and MoE policy changes, build just these two targets in a configured test tree.
+With the bundled GGML, this skips compiling device backends.
+
+```sh
+cmake --build build-arene --parallel 4 --target test-kv-policy test-moe-cache-policy
+ctest --test-dir build-arene --no-tests=error --output-on-failure -R '^(test-kv-policy|test-moe-cache-policy)$'
+```
+
+Changes to backend kernels still require the device tests in AGENTS.md.
+
 # Pull requests (for contributors & collaborators)
 
 ### Before you start

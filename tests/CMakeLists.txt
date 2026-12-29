@@ -584,7 +584,15 @@ target_include_directories(test-expert-residency PRIVATE ${PROJECT_SOURCE_DIR}/s
 # llama-expert-cost.cpp is not exported from the llama DLL on Windows, so build it into the test
 llama_build_and_test(test-expert-cost.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-cost.cpp LINK ggml)
 target_include_directories(test-expert-cost PRIVATE ${PROJECT_SOURCE_DIR}/src)
-llama_build_and_test(test-moe-cache-policy.cpp LINK ggml)
+
+# Policy tests only need ggml_abort. External GGML packages may expose only ggml.
+set(POLICY_TEST_LIB ggml)
+if (TARGET ggml-base)
+    set(POLICY_TEST_LIB ggml-base)
+endif()
+llama_build_and_test(test-kv-policy.cpp ${PROJECT_SOURCE_DIR}/src/llama-kv-policy.cpp LINK ${POLICY_TEST_LIB} Threads::Threads)
+target_include_directories(test-kv-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_build_and_test(test-moe-cache-policy.cpp LINK ${POLICY_TEST_LIB})
 target_include_directories(test-moe-cache-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-expert-prefetch.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-prefetch.cpp)
 target_include_directories(test-expert-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src)

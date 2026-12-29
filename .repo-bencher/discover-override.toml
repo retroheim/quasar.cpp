@@ -1,0 +1,4 @@
+# Offline CPU smoke checks. Run build before gate.
+build = "cmake -S . -B build-arene -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF && cmake --build build-arene --parallel 4 --target test-quant-estimate test-kv-policy test-moe-cache-policy test-quantize-fns"
+test = "python3 scripts/test-quasar-calibrate-kv.py && python3 scripts/test-quasar-bench-vram.py"
+gate = "ctest --test-dir build-arene --no-tests=error --output-on-failure -R '^(test-quant-estimate|test-kv-policy|test-moe-cache-policy|test-quantize-fns|test-quasar-calibrate-kv)$'"
