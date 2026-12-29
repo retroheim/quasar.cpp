@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select Q8 key layers for --turbo-kv on demand. Write a JSON report to stdout."""
+"""Compare Turbo5 K/V and selective Q8 keys against --turbo-kv. Write a JSON report to stdout."""
 
 import argparse
 import json
@@ -75,19 +75,21 @@ def calibrate(args, work):
         raise ValueError("need distinct calibration and validation samples with matching F16 layouts")
     budget = f16 * 35 // 100
 
-    def measure(ref, selected):
-        options = ["--turbo-kv"]
+    def measure(ref, selected=(), *, balanced=False):
+        options = ["-ctk", "turbo5", "-ctv", "turbo5", "--kv-auto-asym", "off"] if balanced else ["--turbo-kv"]
         if selected:
             options += ["--turbo-kv-q8-layers", ",".join(map(str, sorted(selected)))]
         log = run(*options, "--kl-divergence", "--kl-require-identity", "--kl-divergence-base", ref)
         actual, total = layout(log)
-        if actual != {i: "q8_0/turbo4" if i in selected else "turbo6/turbo4" for i in layers}:
+        default = "turbo5/turbo5" if balanced else "turbo6/turbo4"
+        if actual != {i: "q8_0/turbo4" if i in selected else default for i in layers}:
             raise ValueError("effective KV layout differs from requested profile")
         return dict(scores(log), bytes=total, flags=options)
 
-    baseline = measure(train, [])
-    if baseline["bytes"] >= budget:
-        raise ValueError("Turbo6/Turbo4 leaves no space for Q8 upgrades at 65% savings")
+    baseline = measure(train)
+    if baseline["bytes"] > budget:
+        raise ValueError("Turbo6/Turbo4 exceeds the budget for 65% savings")
+    balanced = measure(train, balanced=True)
 
     trials = {}
     for i in layers:
@@ -98,19 +100,30 @@ def calibrate(args, work):
     # Rank on calibration only. Measure combined allocations because layers share rotation buffers.
     ranked = sorted((i for i in trials if trials[i] < baseline["kld"]), key=trials.__getitem__)
     lo, hi = 0, len(ranked)
+    hybrid = None
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if measure(train, ranked[:mid])["bytes"] <= budget:
+        trial = measure(train, ranked[:mid])
+        if trial["bytes"] <= budget:
             lo = mid
+            hybrid = trial
         else:
             hi = mid - 1
 
-    base = measure(valid, [])
-    candidate = measure(valid, ranked[:lo]) if lo else None
+    # Choose once on calibration data. Never try the runner-up on the held-out sample.
+    winner = min((p for p in (baseline, balanced, hybrid) if p and p["bytes"] <= budget),
+                 key=lambda p: p["kld"])
+    base = measure(valid)
+    candidate = None
+    if winner is balanced:
+        candidate = measure(valid, balanced=True)
+    elif winner is hybrid:
+        candidate = measure(valid, ranked[:lo])
     accepted = bool(candidate and qualifies(base, candidate, budget))
     return {"model": str(Path(args.model).resolve()), "device": args.device,
             "gpu_layers": args.gpu_layers, "ctx": args.ctx, "chunks": args.chunks,
             "f16_bytes": f16, "budget_bytes": budget, "calibration_baseline": baseline, "layer_kld": trials,
+            "calibration_balanced": balanced, "calibration_hybrid": hybrid,
             "validation_baseline": base, "validation_candidate": candidate, "accepted": accepted,
             "recommended_flags": candidate["flags"] if accepted else base["flags"]}
 

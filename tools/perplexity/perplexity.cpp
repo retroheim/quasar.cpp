@@ -1129,8 +1129,8 @@ struct winogrande_entry {
     size_t i_logits;
     size_t common_prefix;
     size_t required_tokens;
-    size_t n_base1; // number of tokens for context + choice 1
-    size_t n_base2; // number of tokens for context + choice 2
+    size_t score_start[2];
+    size_t score_count[2];
     std::vector<llama_token> seq_tokens[2];
 };
 
@@ -1139,9 +1139,7 @@ static std::vector<winogrande_entry> load_winogrande_from_csv(const std::string 
     std::istringstream in(prompt);
     std::string line;
     std::array<int, 4> comma_pos;
-    while (true) {
-        std::getline(in, line);
-        if (in.fail() || in.eof()) break;
+    while (std::getline(in, line)) {
         int ipos = 0;
         bool quote_open = false;
         for (int i = 0; i < int(line.size()); ++i) {
@@ -1197,14 +1195,14 @@ static std::vector<winogrande_entry> load_winogrande_from_csv(const std::string 
 
 /*
  * Evaluates the Winogrande score.
- * Uses a CSV containing task index, dentence, choice 1, choice 2, answer (1 or 2)
+ * Uses a CSV containing task index, sentence, choice 1, choice 2, answer (1 or 2)
  * You can get one such dataset from e.g. https://huggingface.co/datasets/ikawrakow/winogrande-eval-for-llama.cpp
  * As an example, the 1st row in the above dataset is
  *
  *    0,Sarah was a much better surgeon than Maria so _ always got the easier cases.,Sarah,Maria,2
  *
  */
-static void winogrande_score(llama_context * ctx, const common_params & params) {
+static bool winogrande_score(llama_context * ctx, const common_params & params) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -1213,7 +1211,7 @@ static void winogrande_score(llama_context * ctx, const common_params & params) 
     auto data = load_winogrande_from_csv(params.prompt);
     if (data.empty()) {
         LOG_ERR("%s: no tasks\n", __func__);
-        return;
+        return false;
     }
 
     LOG_INF("%s : loaded %zu tasks from prompt.\n", __func__, data.size());
@@ -1244,20 +1242,32 @@ static void winogrande_score(llama_context * ctx, const common_params & params) 
         task.seq_tokens[1] = common_tokenize(ctx, task.first + task.choices[1] + task.second, true);
 
         task.common_prefix = 0;
-        for (size_t k = 0; k < task.seq_tokens[0].size(); k++) {
+        const size_t shorter = std::min(task.seq_tokens[0].size(), task.seq_tokens[1].size());
+        for (size_t k = 0; k < shorter; k++) {
             if (task.seq_tokens[0][k] != task.seq_tokens[1][k]) {
                 break;
             }
             task.common_prefix++;
         }
 
-        // TODO: the last token of each of the sequences don't need to be evaluated
-        task.required_tokens = task.common_prefix +
-            task.seq_tokens[0].size() - task.common_prefix +
-            task.seq_tokens[1].size() - task.common_prefix;
+        if (task.common_prefix == 0 || task.common_prefix == shorter) {
+            LOG_ERR("%s: choices need a common prefix and two distinct continuations\n", __func__);
+            return false;
+        }
 
-        task.n_base1 = common_tokenize(ctx, task.first + task.choices[0], true).size();
-        task.n_base2 = common_tokenize(ctx, task.first + task.choices[1], true).size();
+        const bool skip_choice = shorter - task.common_prefix > k_min_trailing_ctx;
+        task.required_tokens = task.common_prefix;
+        for (int s = 0; s < 2; ++s) {
+            const size_t size = task.seq_tokens[s].size();
+            task.required_tokens += size - task.common_prefix;
+            const size_t start = skip_choice ? common_tokenize(ctx, task.first + task.choices[s], true).size() : task.common_prefix;
+            if (start < task.common_prefix || start >= size) {
+                LOG_ERR("%s: invalid choice boundary\n", __func__);
+                return false;
+            }
+            task.score_start[s] = start;
+            task.score_count[s] = size - start > 1 ? size - start - 1 : 1;
+        }
     }
 
     LOG_INF("%s : calculating winogrande score over selected tasks.\n", __func__);
@@ -1323,7 +1333,7 @@ static void winogrande_score(llama_context * ctx, const common_params & params) 
 
         if (i0 == i1) {
             LOG_ERR("%s : task %zu does not fit in the context window (requires %zu tokens)\n", __func__, i0, data[i0].required_tokens);
-            return;
+            return false;
         }
 
         llama_memory_clear(llama_get_memory(ctx), true);
@@ -1331,58 +1341,38 @@ static void winogrande_score(llama_context * ctx, const common_params & params) 
         // decode all tasks [i0, i1)
         if (!decode_helper(ctx, batch, batch_logits, n_batch, n_vocab)) {
             LOG_ERR("%s: llama_decode() failed\n", __func__);
-            return;
+            return false;
         }
 
         eval_pairs.clear();
         for (size_t i = i0; i < i1; ++i) {
-            auto & task = data[i];
-
-            const bool skip_choice =
-                task.seq_tokens[0].size() - task.common_prefix > k_min_trailing_ctx &&
-                task.seq_tokens[1].size() - task.common_prefix > k_min_trailing_ctx;
-
-            const auto& n_base1 = skip_choice ? task.n_base1 : task.common_prefix;
-            const int last_1st = task.seq_tokens[0].size() - n_base1 > 1 ? 1 : 0;
-            size_t li = n_base1 - task.common_prefix;
-            for (size_t j = n_base1-1; j < task.seq_tokens[0].size()-1-last_1st; ++j) {
-                eval_pairs.emplace_back(task.i_logits + li++, task.seq_tokens[0][j+1]);
-            }
-            const auto& n_base2 = skip_choice ? task.n_base2 : task.common_prefix;
-            const int last_2nd = task.seq_tokens[1].size() - n_base2 > 1 ? 1 : 0;
-            // FIXME: this uses the wrong first logits when not skipping the choice word
-            li = task.seq_tokens[0].size() - task.common_prefix + n_base2 - task.common_prefix;
-            for (size_t j = n_base2-1; j < task.seq_tokens[1].size()-1-last_2nd; ++j) {
-                eval_pairs.emplace_back(task.i_logits + li++, task.seq_tokens[1][j+1]);
+            const auto & task = data[i];
+            size_t branch_offset = 0;
+            for (int s = 0; s < 2; ++s) {
+                for (size_t k = 0; k < task.score_count[s]; ++k) {
+                    const size_t token = task.score_start[s] + k;
+                    // Both first tokens use the shared prefix row. Later rows follow their own branch.
+                    const size_t offset = token - task.common_prefix;
+                    const size_t row = task.i_logits + (offset == 0 ? 0 : branch_offset + offset);
+                    eval_pairs.emplace_back(row, task.seq_tokens[s][token]);
+                }
+                branch_offset += task.seq_tokens[s].size() - task.common_prefix;
             }
         }
         compute_logprobs(batch_logits.data(), n_vocab, workers, eval_pairs, eval_results);
 
         size_t ir = 0;
         for (size_t i = i0; i < i1; ++i) {
-            auto & task = data[i];
-
-            const bool skip_choice =
-                task.seq_tokens[0].size() - task.common_prefix > k_min_trailing_ctx &&
-                task.seq_tokens[1].size() - task.common_prefix > k_min_trailing_ctx;
-
-            float score_1st = 0;
-            const auto& n_base1 = skip_choice ? task.n_base1 : task.common_prefix;
-            const int last_1st = task.seq_tokens[0].size() - n_base1 > 1 ? 1 : 0;
-            for (size_t j = n_base1-1; j < task.seq_tokens[0].size()-1-last_1st; ++j) {
-                score_1st += eval_results[ir++];
+            const auto & task = data[i];
+            float scores[2] = {};
+            for (int s = 0; s < 2; ++s) {
+                for (size_t k = 0; k < task.score_count[s]; ++k) {
+                    scores[s] += eval_results[ir++];
+                }
+                scores[s] /= task.score_count[s];
             }
-            score_1st /= (task.seq_tokens[0].size() - n_base1 - last_1st);
 
-            float score_2nd = 0;
-            const auto& n_base2 = skip_choice ? task.n_base2 : task.common_prefix;
-            const int last_2nd = task.seq_tokens[1].size() - n_base2 > 1 ? 1 : 0;
-            for (size_t j = n_base2-1; j < task.seq_tokens[1].size()-1-last_2nd; ++j) {
-                score_2nd += eval_results[ir++];
-            }
-            score_2nd /= (task.seq_tokens[1].size() - n_base2 - last_2nd);
-
-            int result = score_1st > score_2nd ? 1 : 2;
+            const int result = scores[0] > scores[1] ? 1 : 2;
 
             if (result == task.answer) {
                 ++n_correct;
@@ -1390,7 +1380,7 @@ static void winogrande_score(llama_context * ctx, const common_params & params) 
             ++n_done;
 
             // print the accumulated accuracy mean x 100
-            LOG("%zu\t%.4lf\t%10.6f  %10.6f  %d  %d\n", i+1, 100.0 * n_correct/n_done, score_1st, score_2nd, result, task.answer);
+            LOG("%zu\t%.4lf\t%10.6f  %10.6f  %d  %d\n", i+1, 100.0 * n_correct/n_done, scores[0], scores[1], result, task.answer);
         }
 
         i0 = i1 - 1;
@@ -1398,12 +1388,13 @@ static void winogrande_score(llama_context * ctx, const common_params & params) 
 
     LOG("\n");
 
-    if (n_done < 100) return;
+    if (n_done < 100) return true;
 
     const float p = 1.f*n_correct/n_done;
     const float sigma = 100.f*sqrt(p*(1-p)/(n_done-1));
 
     LOG_INF("Final Winogrande score(%d tasks): %.4lf +/- %.4lf\n", n_done, 100*p, sigma);
+    return true;
 }
 
 static bool deserialize_string(std::istream & in, std::string & str) {
@@ -2260,7 +2251,7 @@ int llama_perplexity(int argc, char ** argv) {
     if (params.hellaswag) {
         hellaswag_score(ctx, params);
     } else if (params.winogrande) {
-        winogrande_score(ctx, params);
+        success = winogrande_score(ctx, params);
     } else if (params.multiple_choice) {
         multiple_choice_score(ctx, params);
     } else if (params.kl_divergence) {

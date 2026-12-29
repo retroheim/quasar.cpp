@@ -49,6 +49,16 @@ In addition to the KL divergence the following statistics are calculated with `-
 * The root mean square of the change in token probabilities. If you were to assume that the quantization simply causes Gaussian noise on the token probabilities then this would be the standard deviation of said noise. The uncertainty on the value is calculated that the change in token probabilities follows a Gaussian distribution. Related discussion: https://github.com/ggml-org/llama.cpp/discussions/2875 .
 * Same top p: Percentage of how often the token was assigned the highest probabilities by both models. The uncertainty is calculated from the Gaussian approximation of the binomial distribution.
 
+## WinoGrande scoring
+
+Use `llama-perplexity -m model.gguf --winogrande -f questions.csv` to compare two completions per question.
+Each CSV row contains the task index, a sentence with an underscore, two choices and the correct choice number (1 or 2).
+
+When both continuations have more than three tokens beyond the common prefix, the scorer skips the choice words.
+For shorter continuations, both first differing tokens use the logits at the end of the shared prefix.
+Older builds used the last row of the first completion for the second choice in this case.
+Rerun both sides of a comparison with the same scorer. A CSV without a final newline now includes its last question.
+
 ## LLaMA 3 8b Scoreboard
 
 | Revision | f364eb6f           |

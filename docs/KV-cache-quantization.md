@@ -95,9 +95,14 @@ with `GGML_CUDA_FA_ALL_QUANTS`, at head dims 128, 256 and, on CUDA, 512.
 
 ## On-demand layer calibration
 
-For a specific GGUF and deployment, test which attention layers benefit most from Q8_0 keys. All other keys stay Turbo6 and all values stay Turbo4. Only the selected layers use the extra Q8 key rotation by default. They share one read-only rotation matrix per cache buffer type.
+For a specific GGUF and deployment, compare the Turbo6/Turbo4 preset with two ways to redistribute precision.
+
+- Balanced K/V uses `-ctk turbo5 -ctv turbo5 --kv-auto-asym off`. The last flag keeps the requested key type on high-GQA models. Some models are very sensitive to key precision, so check the measured result before using these flags.
+- Selective Q8_0 keys keep Turbo6 on the remaining layers and Turbo4 for all values. Only the selected layers use the extra Q8 key rotation by default. They share one read-only rotation matrix per cache buffer type.
 
 Run the local calibrator explicitly or schedule the same command with your own off-hours timer. The server never starts calibration or applies a report automatically.
+
+Treat `recommended_flags` as a cache fidelity recommendation. Agreement with F16 can improve while task accuracy falls. Compare the selected flags with the preset on your own scored tasks before deployment.
 
 ```bash
 python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity -m model.gguf \
@@ -106,8 +111,9 @@ python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity -m mo
 
 - Use disjoint, representative text files with enough tokens for the requested chunks. Keep a third sample for final evaluation. The script rejects identical token chunks across the two inputs.
 - The default is full offload on CUDA0. Use `--gpu-layers 12` for partial offload or `--device none` for CPU. F16 KV must fit. Budget for one model load per trial and two temporary logit files (about 592 MiB total for Qwen3 0.6B with these settings).
-- Each trial changes one layer and measures mean KL divergence against F16. The script ranks improvements and searches for the longest prefix that fits 35% of the F16 KV allocation, counting KV and rotation buffers across devices. This is a heuristic. It excludes weights, compute buffers and recurrent state.
-- The report recommends the combined profile only if held-out KL divergence falls, top-token agreement rises, perplexity does not increase and savings reach 65%. Otherwise `recommended_flags` keeps plain `--turbo-kv`. If that preset already exhausts the budget the script exits with an error.
+- The script measures Turbo5/Turbo5 once on calibration text. It also ranks single-layer Q8_0 key upgrades by mean KL divergence against F16 and searches for the longest prefix that fits 35% of the F16 KV allocation. This budget counts KV and rotation buffers across devices. It excludes weights, compute buffers and recurrent state.
+- The lowest calibration KL divergence within budget wins. The preset wins ties. The report includes `calibration_balanced` and `calibration_hybrid`. The latter is null if no individual upgrade improves KL divergence or no prefix fits.
+- Only the winning alternative is compared with the preset on held-out text. It must lower KL divergence, raise top-token agreement, avoid increasing perplexity and save at least 65% against F16. Otherwise `recommended_flags` keeps plain `--turbo-kv`. If the preset itself exceeds the budget the script exits with an error.
 - Copy `recommended_flags` to the CLI or server for this model. Recalibrate when changing the weights, backend, offload, context length or workload. Layer indices are zero-based model indices. Recurrent and shared-only layers cannot be selected. Positive adaptive modes, streamed KV, tiered KV and MLA are incompatible. C API clients must rebuild with the extended `llama_context_params` and initialize it with `llama_context_default_params()`.
 
 Example measured on Qwen3 0.6B Q8_0, RTX A4000, with `--turbo-kv --turbo-kv-q8-layers 0,1,3,4,5,6,7,8,11,14`. The first four 512-token chunks from WikiText-2 test lines 1 and 1001 were used for calibration and validation respectively. The table uses a separate 16 chunks starting at line 3001 (4,080 predictions) against CUDA F16. Decode speed is the median of three separate 16,384-token prompt runs with 192 generated tokens.
@@ -186,3 +192,27 @@ its generic dequantize path leaves TQ weights in the WHT-rotated domain, so TQ
 models are unsupported on SYCL. For TQ MoE weights, the small-batch
 `MUL_MAT_ID` path routes experts on device and stays CUDA-graph capturable;
 only the large-batch fallback dequantizes to f16 and synchronizes the stream.
+
+### Tracing native TQ4_1S on CUDA
+
+For a model run, set `GGML_TQ_NATIVE=1` to keep the TQ4_1S weights through loading.
+For dense `MUL_MAT`, start at `ggml_cuda_mul_mat` in [ggml-cuda.cu](../ggml/src/ggml-cuda/ggml-cuda.cu).
+`is_tq_weight` bypasses the ordinary MMVQ selector.
+`tq_fast_path_ok` requires a 2D weight, contiguous F32 activations and a contiguous output.
+The batch size here is `ggml_nrows(src1)`, including higher dimensions.
+
+| Input | CUDA path |
+| --- | --- |
+| Eligible, up to `MMVQ_MAX_BATCH_SIZE` (8) columns | `ggml_cuda_mul_mat_tq` in [mmvq-tq.cu](../ggml/src/ggml-cuda/mmvq-tq.cu) |
+| Eligible, larger batch on NVIDIA | `ggml_cuda_mul_mat_tq4_1s_cublas` converts both inputs to FP16 scratch for cuBLAS with FP32 compute |
+| Padded F32 activations | `ggml_cuda_mul_mat_cublas` honors the row strides |
+
+In a CUDA build with tests enabled, compare the same logical matrix with packed rows (`k_v=0`) and padded rows (`k_v=1600`).
+The [backend suite](../tests/test-backend-ops.cpp) creates tensors directly, so no GGUF is needed.
+
+```sh
+cmake --build build --target test-backend-ops
+GGML_TQ_NATIVE=1 build/bin/test-backend-ops -b CUDA0 -o MUL_MAT -p 'type_a=tq4_1s,type_b=f32,m=256,n=(2|256),k=1536,'
+```
+
+Check that both layouts ran at each batch size. This compares results against the CPU reference. Use a profiler to confirm the kernel selected.
