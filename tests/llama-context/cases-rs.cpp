@@ -535,26 +535,6 @@ struct case_clear : ctx_test {
     }
 };
 
-// replay with several sequences is off by default outside CUDA: turn it on for the cases that are about it
-struct replay_multi_scope {
-    const bool was_set = std::getenv("LLAMA_GDN_REPLAY_MULTI") != nullptr;
-
-    static void set(const char * value) {
-#if defined(_WIN32)
-        _putenv_s("LLAMA_GDN_REPLAY_MULTI", value); // an empty value removes the variable
-#else
-        if (*value) {
-            setenv("LLAMA_GDN_REPLAY_MULTI", value, 1);
-        } else {
-            unsetenv("LLAMA_GDN_REPLAY_MULTI");
-        }
-#endif
-    }
-
-    replay_multi_scope()  { if (!was_set) { set("1"); } }
-    ~replay_multi_scope() { if (!was_set) { set("");  } }
-};
-
 // seq_keep drops the other sequences: their pending replay records must not be applied to the states that reuse them
 struct case_seq_keep : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
@@ -575,8 +555,6 @@ struct case_seq_keep : ctx_test {
 
     case_result run(model_run & mr) const override {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
-
-        const replay_multi_scope replay_multi;
 
         ctx_opts opts;
         opts.n_ctx     = 64;
@@ -643,8 +621,6 @@ struct case_shared_batch : ctx_test {
 
     case_result run(model_run & mr) const override {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
-
-        const replay_multi_scope replay_multi;
 
         ctx_opts opts;
         opts.n_ctx      = 64;
@@ -734,8 +710,6 @@ struct case_moved_rollback : ctx_test {
 
     case_result run(model_run & mr) const override {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
-
-        const replay_multi_scope replay_multi;
 
         ctx_opts opts;
         opts.n_ctx      = 128;
