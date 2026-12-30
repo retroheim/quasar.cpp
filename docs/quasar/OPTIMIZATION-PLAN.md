@@ -1,6 +1,29 @@
 # Quasar optimization worklist
 
+Lead graded comparisons with the [Quasar Intelligence Efficiency Score (QIES v1.0)](INTELLIGENCE-EFFICIENCY.md). Report missing inputs explicitly. Timing and token agreement remain useful diagnostics for unscored runs.
+
 Use a fixed build pair, model, prompt, sampler and device for each comparison. Keep token IDs with timings. Report changed completions separately. Recheck defaults on a second model family before rollout.
+
+## Next milestones
+
+1. Close the release blockers. Rerun the Windows calibration and MTP tests. On an idle CUDA board, compare streamed and resident attention after cell removal and rollback. Cover F16 and Q8_0, one and multiple pages, and both full and restricted flash attention builds.
+2. Publish a reproducible baseline. Run upstream llama.cpp, Quasar and Prism where the same weights and task grader work. Start with the two regression models below. Alternate engine order, retain failed answers, and report variation, host price, board energy and process VRAM time. Mark unsupported combinations explicitly.
+3. Measure serving workloads. Use a graded code edit, a long-context retrieval task and a repeated-prefix conversation. Separate cold and warm runs. Measure time to first token and p95 request latency alongside the score.
+4. Optimize the largest measured loss. For long contexts, trace page transfers, reloads and waits. For speculative decoding, measure time per accepted token including rejected work. Test one change at a time and replay the earlier models before changing defaults.
+
+## CPU regression replay, 2026-12-30
+
+Quasar build 15263 (`b3c9685e60`), four CPU threads, flash attention. Both replays matched the archived outputs. Neither has a QIES score. The runs lacked board energy, GPU memory samples and a host price. The live 27B model was excluded.
+
+| Weights | SHA-256 | Replay |
+|---|---|---|
+| Qwen3 0.6B Q8_0 | `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031` | All 256 WinoGrande decisions matched. The preset scored 81/128 on the first split and 80/128 on the last. |
+| Ternary Bonsai 2 9B PQ2_0, MTP Q8_0 | `c79fcdfaf6b7bf47089b50dadcfd11f9ce7d3e96adf3bbefde7912e5ef69e22b` | All 256 generated token IDs and eight draft logs matched across four modes and both prompt orders. |
+
+Use the [WinoGrande splits](#answer-accuracy-vs-f16-agreement) with `--turbo-kv`. For the [MTP replay](#mtp-verification-rows-and-slot-reuse), use one slot, context 2048, batch and microbatch 16, greedy depth 3 and no prompt cache. Warm up with eight tokens on `Name two cities in Canada.` and generate 16 tokens for each prompt below. Interpret `\n` as a newline.
+
+- `Question: Why do high-altitude hikers need to drink more water? Give three concrete reasons and an example.\nAnswer:`
+- `Design a job queue that supports retry, cancellation, and strict per-customer ordering. Discuss failure recovery and walk through a worked example in detail.\nDesign:\n`
 
 ## Seven follow-up experiments
 

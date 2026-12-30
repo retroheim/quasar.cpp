@@ -2,6 +2,7 @@
 """Calibrate KV precision or CUDA prefill against --turbo-kv. Write a JSON report to stdout."""
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -80,7 +81,7 @@ def hellaswag_answers(log, count):
     return answers
 
 
-def check_answers(report, baseline, candidate, task="winogrande", joules=None):
+def check_answers(report, baseline, candidate, task="winogrande", joules=None, measurements=None):
     if not baseline or len(baseline) != len(candidate) or any(a[0] != b[0] for a, b in zip(baseline, candidate)):
         raise ValueError(f"{task} questions do not match")
     gains = sum(not a[1] and b[1] for a, b in zip(baseline, candidate))
@@ -95,6 +96,10 @@ def check_answers(report, baseline, candidate, task="winogrande", joules=None):
             result[name + "_joules"] = energy
             result[name + "_correct_per_joule"] = result[name + "_correct"] / energy
         result["passed"] &= result["candidate_correct_per_joule"] >= result["baseline_correct_per_joule"]
+    if measurements is not None:
+        compare = runpy.run_path(str(Path(__file__).with_name("quasar-efficiency.py")))["compare"]
+        result["efficiency"] = compare(*measurements)
+        result["passed"] &= result["efficiency"]["passed"]
     report[task] = result
     if not result["passed"]:
         report["accepted"] = False
@@ -150,8 +155,9 @@ def speed(args, pair, env):
     times = {}
     identity = None
     for row in rows:
-        if not isinstance(row, dict) or (row.get("devices"), row.get("n_batch"), row.get("n_ubatch"),
-                                        row.get("flash_attn")) != (args.device, args.ctx, args.ctx, 1):
+        if not isinstance(row, dict) or (
+            row.get("devices"), row.get("n_batch"), row.get("n_ubatch"), row.get("flash_attn")
+        ) != (args.device, args.ctx, args.ctx, 1):
             raise ValueError("unexpected device, batch size or flash attention setting")
         if (row.get("type_k"), row.get("type_v")) != (k, v):
             raise ValueError("unexpected effective benchmark cache types")
@@ -165,7 +171,7 @@ def speed(args, pair, env):
             raise ValueError("invalid benchmark samples")
         key = (row.get("n_prompt"), row.get("n_gen"))
         times[key] = statistics.median(samples)
-    if times.keys() != {(args.ctx, 0), (0, 32)}:
+    if identity is None or times.keys() != {(args.ctx, 0), (0, 32)}:
         raise ValueError("unexpected benchmark workload")
     return {"pp": times[args.ctx, 0], "tg": times[0, 32], "gpu": identity[0], "build": identity[1], **energy}
 
@@ -189,7 +195,7 @@ def tune(args, measure, train, valid, budget):
     pairs = [PRESET, BALANCED]
     if args.kv_budget_pct > 35:
         pairs.extend([("turbo6", "turbo5"), ("turbo6", "turbo6"), ("q8_0", "q8_0")])
-    trials = []
+    trials: list[dict] = []
     for mode, env in modes.items():
         for pair in pairs:
             trial = measure(train, pair=pair, env=env)
@@ -272,8 +278,12 @@ def calibrate(args, work):
            "-b", ctx, "-ub", ctx, "--chunks", str(args.chunks), "--kv-layer-adaptive", "0",
            "-dev", args.device, "-ngl", str(args.gpu_layers)]
 
-    def run(*options, env=None, context=ctx):
-        result = subprocess.run([*cmd, "-c", context, *options], env=dict(os.environ, **(env or {})), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    def run(*options, env=None, context=ctx, measure_task=None):
+        command = [*cmd, "-c", context, *options]
+        environment = dict(os.environ, **(env or {}))
+        if measure_task:
+            return measure_task(command, environment, args.energy_gpu)
+        result = subprocess.run(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 encoding="utf-8", errors="replace")
         if result.returncode:
             raise ValueError(f"llama-perplexity failed ({result.returncode})\n{result.stdout[-1500:]}")
@@ -319,15 +329,28 @@ def calibrate(args, work):
 
         if args.energy_gpu:
             helpers = runpy.run_path(str(Path(__file__).with_name("quasar-bench-vram.py")))
+        if args.usd_per_hour is not None:
+            version = subprocess.run([args.binary, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     encoding="utf-8", errors="replace", check=True).stdout
+            build = re.search(r"^version: (.+)$", version, re.MULTILINE)
+            if not build:
+                raise ValueError("missing llama-perplexity build version for QIES")
         for task, dataset, count, parse in tasks:
             answers = []
-            joules = [] if args.energy_gpu else None
-            for profile in (report["validation_baseline"], report["validation_candidate"]):
+            joules = []
+            measurements = [] if args.usd_per_hour is not None else None
+            if measurements is not None:
+                digest = hashlib.sha256(dataset.read_bytes()).hexdigest()
+            for name in ("baseline", "candidate"):
+                profile = report["validation_" + name]
                 # llama-perplexity multiplies context by the number of parallel sequences.
                 flags = profile["flags"]
                 options = [*flags, "--" + task, "--" + task + "-tasks", str(count), "-np", "4", "-f", dataset]
                 kwargs = dict(context=str(args.ctx // 4), env=profile.get("env"))
-                if args.energy_gpu:
+                if measurements is not None:
+                    log, stats = run(*options, **kwargs, measure_task=helpers["measure_task"])
+                    joules.append(stats["joules"])
+                elif args.energy_gpu:
                     with helpers["board_counter"](args.energy_gpu) as counter:
                         start = counter()
                         log = run(*options, **kwargs)
@@ -338,7 +361,15 @@ def calibrate(args, work):
                 if actual != layouts[tuple(flags)] or total > budget:
                     raise ValueError(f"unexpected {task} KV layout or budget")
                 answers.append(parse(log, count))
-            check_answers(report, *answers, task, joules)
+                if measurements is not None:
+                    measurements.append(dict(
+                        name="Quasar " + name, model=report["model"], hardware=args.energy_gpu,
+                        binary=args.binary, binary_version=build[1], flags=flags, env=profile.get("env", {}),
+                        workload=f"{task}:{digest}:ctx={args.ctx}:np=4", tasks=count,
+                        correct=sum(ok for _, ok in answers[-1]), latency_metric="cold_batch",
+                        latency_ms=stats["seconds"] * 1000, usd_per_hour=args.usd_per_hour,
+                        usd=stats["seconds"] * args.usd_per_hour / 3600, **stats))
+            check_answers(report, *answers, task, joules if args.energy_gpu else None, measurements)
         return report
 
     report = {"model": str(Path(args.model).resolve()), "device": args.device,
@@ -410,6 +441,7 @@ def main():
     parser.add_argument("--kv-budget-pct", type=int, default=35, help="max KV bytes as a percentage of F16 (35-100)")
     parser.add_argument("--bench", help="llama-bench path for CUDA prefill and uniform KV tuning instead of layer search")
     parser.add_argument("--energy-gpu", help="with --bench, minimize board joules on this physical GPU UUID")
+    parser.add_argument("--usd-per-hour", type=float, help="calculate QIES using the whole-host hourly price and --energy-gpu")
     parser.add_argument("--test-scale128", action="store_true", help="also evaluate experimental activation rounding")
     parser.add_argument("--tune-decode", action="store_true", help="with --bench, compare decode activation reuse and operation fusion")
     args = parser.parse_args()
@@ -419,6 +451,9 @@ def main():
         parser.error("--test-scale128 requires --bench")
     if args.tune_decode and (not args.bench or args.test_scale128):
         parser.error("--tune-decode requires --bench without --test-scale128")
+    if args.usd_per_hour is not None:
+        if not (0 < args.usd_per_hour < math.inf and args.energy_gpu and (args.winogrande or args.hellaswag)):
+            parser.error("--usd-per-hour requires a positive finite rate, --energy-gpu and a graded dataset")
     if args.energy_gpu is not None:
         if not args.bench or args.device != "CUDA0":
             parser.error("--energy-gpu requires --bench and logical device CUDA0")
@@ -447,7 +482,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory() as tmp:
             print(json.dumps(calibrate(args, Path(tmp)), indent=2, allow_nan=False))
-    except (OSError, ValueError, RuntimeError, struct.error) as error:
+    except (OSError, ValueError, RuntimeError, struct.error, subprocess.SubprocessError, OverflowError) as error:
         parser.error(str(error))
 
 

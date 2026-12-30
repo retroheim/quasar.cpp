@@ -354,7 +354,7 @@ llama_test_cmd(python3
 llama_test_cmd(python3
     NAME test-moe-cache-tune
     LABEL "python behavior"
-    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-moe-cache-tune.py
+    ARGS ${PROJECT_SOURCE_DIR}/scripts/test_moe_cache_tune.py
 )
 llama_test_cmd(python3
     NAME test-quasar-bench-vram
@@ -364,7 +364,7 @@ llama_test_cmd(python3
 llama_test_cmd(python3
     NAME test-quasar-calibrate-kv
     LABEL "python behavior"
-    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-quasar-calibrate-kv.py
+    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-quasar-calibrate-kv.py -v
 )
 llama_test_cmd(python3
     NAME test-kv-cache-scales

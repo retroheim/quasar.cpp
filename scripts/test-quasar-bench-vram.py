@@ -4,6 +4,7 @@
 import argparse
 import io
 import json
+import os
 import runpy
 import tempfile
 import unittest
@@ -90,6 +91,7 @@ sched_reserve: CUDA0 compute buffer size = 132.10 MiB
         with self.assertRaisesRegex(ValueError, "compute buffer"):
             self.summarize(log="\n".join(self.log.splitlines()[:-1]))
 
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot represent Linux PCI addresses")
     def test_pcie_path_keeps_narrow_bridge_and_handles_missing_sysfs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -105,6 +107,14 @@ sched_reserve: CUDA0 compute buffer size = 132.10 MiB
             self.assertEqual([(link["width"], link["max_width"]) for link in links], [(4, 16), (4, 4)])
             self.assertEqual(bench["pcie_path"]("00000000:06:00.0", root), [])
             self.assertEqual(bench["pcie_path"]("N/A", root), [])
+
+    def test_vram_time_integral(self):
+        integrate = bench["vram_gb_seconds"]
+        # Zero at launch and exit, 100 MiB at 1s and 200 MiB at 3s.
+        self.assertAlmostEqual(integrate([(1, 100), (3, 200), (5, 400)], 0, 4), 450 * 2**20 / 1e9)
+        for samples in ([], [(1, 10), (2, 0)], [(1, -1), (2, 3)], [(2, 3), (1, 4)]):
+            with self.assertRaises(ValueError):
+                integrate(samples, 0, 4)
 
     def test_memory_is_scoped_to_the_benchmark_process(self):
         rows = "48, 900\n123, 8500\n47, [Not Supported]\n"

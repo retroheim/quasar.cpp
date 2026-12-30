@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# quasar.cpp correctness + speed gate. Run it after every upstream sync and before
+# quasar.cpp QIES, correctness and speed gate. Run it after every upstream sync and before
 # landing a feature branch on prism.
 #
 # Usage:
@@ -11,6 +11,7 @@
 #   --quick                smaller test-backend-ops subsets (FLASH_ATTN_EXT head size 128 only)
 #   --no-correctness       skip the test suite
 #   --no-speed             skip the benchmark
+#   --efficiency <json>    check Quasar Intelligence Efficiency Score (QIES) against the baseline (100)
 #   --model <gguf>         model for speed and KLD checks (default: $QUASAR_GATE_MODEL, else a generated tiny model)
 #   --kl-base <file>       compare with fingerprinted Quasar logits (512 context, requires --model)
 #   --kl-allow-model-mismatch  compare different weights with a matching tokenizer
@@ -24,8 +25,7 @@
 #   --log-dir <dir>        default: <build>/quasar-gate-logs
 #   --dry-run              print the commands without running them
 #
-# Exit status is non-zero if any correctness check fails or any speed result regresses
-# past the threshold. The markdown report goes to stdout; full logs go to --log-dir.
+# Exit status is non-zero if any required check fails. Markdown goes to stdout and logs to --log-dir.
 #
 # Speed baselines are per host, backend and model: bench/baselines/<host>-<backend>-<model>.json.
 
@@ -39,6 +39,7 @@ backends=""
 quick=0
 do_correct=1
 do_speed=1
+efficiency=""
 model="${QUASAR_GATE_MODEL:-}"
 kl_base=''
 kl_args=()
@@ -58,6 +59,7 @@ while [ $# -gt 0 ]; do
         --quick)            quick=1; shift ;;
         --no-correctness)   do_correct=0; shift ;;
         --no-speed)         do_speed=0; shift ;;
+        --efficiency)       efficiency="${2:?expected a paired benchmark JSON path}"; shift 2 ;;
         --model)            model="$2"; shift 2 ;;
         --kl-base)          kl_base="$2"; shift 2 ;;
         --kl-allow-model-mismatch) kl_args=("$1"); shift ;;
@@ -89,14 +91,18 @@ log_dir="${log_dir:-$build/quasar-gate-logs}"
 host="$(hostname -s 2> /dev/null || echo host)"
 
 if [ "$dry" = "0" ]; then
-    [ -d "$bin" ] || { echo "no $bin; build first or pass --build" >&2; exit 2; }
+    if [ "$do_correct" = 1 ] || [ "$do_speed" = 1 ] || [ -n "$kl_base" ]; then
+        [ -d "$bin" ] || { echo "no $bin; build first or pass --build" >&2; exit 2; }
+    fi
     mkdir -p "$log_dir" || exit 1
 fi
 
 have() { [ -x "$bin/$1" ]; }
 
 if [ -z "$backends" ]; then
-    if [ "$dry" = "0" ] && have test-backend-ops && "$bin/test-backend-ops" -o ADD -b Vulkan0 2>&1 | grep -q "Backend Vulkan0"; then
+    if [ "$do_correct" = 0 ] && [ "$do_speed" = 0 ] && [ -z "$kl_base" ]; then
+        backends="offline"
+    elif [ "$dry" = "0" ] && have test-backend-ops && "$bin/test-backend-ops" -o ADD -b Vulkan0 2>&1 | grep -q "Backend Vulkan0"; then
         backends="Vulkan0"
     else
         backends="CPU"
@@ -167,6 +173,7 @@ check_bin() {
 }
 
 correctness() {
+    local initial_checks=$checks
     local fa_filter='type_K=(f16|q8_0|q4_0|turbo[2-6](_0)?),'
     [ "$quick" = "1" ] && fa_filter="hsk=128,.*$fa_filter"
     local b
@@ -199,7 +206,7 @@ correctness() {
     check_bin "test-quantize-fns" "quantize-fns" test-quantize-fns
     check_bin "test-arg-parser" "arg-parser" test-arg-parser
     check_bin "test-expert-residency" "expert-residency" test-expert-residency
-    if [ "$checks" = 0 ] && [ "$dry" = 0 ]; then
+    if [ "$checks" = "$initial_checks" ] && [ "$dry" = 0 ]; then
         row "correctness" "**FAIL**" "no tests ran"
         failures=$((failures + 1))
     fi
@@ -356,8 +363,10 @@ def read_results(out):
             if key in cur:
                 sys.exit(f"duplicate speed result for {key}")
             if peer:
-                configs[key] = tuple(r[field] for field in ("model_n_params", "n_batch", "n_ubatch", "n_threads",
-                                                           "n_gpu_layers", "flash_attn", "n_depth", "devices", "gpu_info"))
+                fields = ("model_n_params", "n_batch", "n_ubatch", "n_threads", "n_gpu_layers", "flash_attn", "n_depth", "devices")
+                if backend != "CPU":
+                    fields += ("gpu_info",)
+                configs[key] = tuple(r[field] for field in fields)
             cur[key] = round(r["avg_ts"], 2)
     return cur, configs
 
@@ -426,6 +435,16 @@ PY
 # ---- main -------------------------------------------------------------------
 
 start=$(date +%s)
+if [ -n "$efficiency" ]; then
+    status=ok
+    if ! run efficiency python3 scripts/quasar-efficiency.py --summary -- "$efficiency"; then
+        status="**FAIL**"
+        failures=$((failures + 1))
+    fi
+    if [ "$dry" = 0 ]; then
+        row "Graded workload" "$status" "$(tail -1 "$log_dir/efficiency.log")"
+    fi
+fi
 [ "$do_correct" = "1" ] && correctness
 [ -n "$kl_base" ] && quality
 if [ "$do_speed" = "1" ] && { [ "$update" = "0" ] || [ "$failures" = "0" ]; }; then
@@ -438,6 +457,9 @@ echo "## quasar gate: $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --sho
 echo
 echo "host \`$host\` · build \`$build\` · backends \`$backends\` · $(( $(date +%s) - start ))s · logs \`$log_dir\`"
 [ -z "$peer" ] || echo "Compared with $peer"
+if [ -z "$efficiency" ] && [ "$do_speed" = 1 ]; then
+    echo "QIES unscored. Supply paired measurements with --efficiency."
+fi
 echo
 echo "| check | result | detail |"
 echo "|---|---|---|"

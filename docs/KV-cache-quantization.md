@@ -158,6 +158,10 @@ In both run orders the score must drop at least 3% and **each** phase must retai
 
 When `--energy-gpu` accompanies an answer check, each dataset also reports baseline and candidate board joules and correct answers per joule. This interval covers one whole perplexity process per profile, including model load and teardown. The candidate must retain at least the preset's correct answers per joule on each dataset. A stalled counter fails the run. Retest on an idle board before adopting a recommendation.
 
+#### Quasar Intelligence Efficiency Score (QIES v1.0)
+
+Add `--usd-per-hour RATE` to `--energy-gpu` with at least one answer check to measure [QIES](quasar/INTELLIGENCE-EFFICIENCY.md). Use the hourly price of the whole host. Each evaluated dataset gets its own `efficiency` object in the JSON report. The local preset scores 100. A lower score, fewer correct answers or longer cold batch time vetoes the candidate. All existing quality and energy checks still apply.
+
 ### Example of layer calibration
 
 Example measured on Qwen3 0.6B Q8_0, RTX A4000, with `--turbo-kv --turbo-kv-q8-layers 0,1,3,4,5,6,7,8,11,14`. The first four 512-token chunks from WikiText-2 test lines 1 and 1001 were used for calibration and validation respectively. The table uses a separate 16 chunks starting at line 3001 (4,080 predictions) against CUDA F16. Decode speed is the median of three separate 16,384-token prompt runs with 192 generated tokens.

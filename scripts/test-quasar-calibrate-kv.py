@@ -32,13 +32,15 @@ class CalibrationTest(unittest.TestCase):
 
     def calibrate(self, *, balanced_kld=.03, balanced_bytes=320, balanced_type="turbo5/turbo5",
                   agreement=94, validation="validation", q8_gain=True, questions=False, budget=35, joint_kld=.02,
-                  energy=False):
+                  energy=False, duration=None):
         args = SimpleNamespace(binary="tool", model="model", ctx=4, chunks=1, calibration="train", winogrande=None,
                                validation=validation, device="CUDA0", gpu_layers=12, bench=None, kv_budget_pct=budget,
-                               hellaswag=None, energy_gpu=None)
+                               hellaswag=None, energy_gpu=None, usd_per_hour=None)
         validated = []
 
         def run(cmd, **kwargs):
+            if "--version" in cmd:
+                return SimpleNamespace(returncode=0, stdout="version: 1.1.1-dev (build 123, commit abcdef)\n")
             if "--save-all-logits" in cmd:
                 data = struct.pack("=8siii36x4i", b"_qkld02_", 4, 32, 1, 1, 2, 3, int(cmd[-3] == "train"))
                 cmd[-1].write_bytes(data)
@@ -86,12 +88,23 @@ class CalibrationTest(unittest.TestCase):
                 task_runs = []
                 readings = iter([1000, 4000, 5000, 9000])
                 helpers = {"board_counter": lambda gpu: nullcontext(readings.__next__)}
+                if duration is not None:
+                    args.usd_per_hour = 3.6
+
+                    def measure_task(cmd, env, gpu):
+                        trial = bool(task_runs)
+                        return run(cmd, env=env).stdout, dict(seconds=duration if trial else 2,
+                                                              joules=2 if trial else 4, vram_gb_seconds=8)
+
+                    helpers["measure_task"] = measure_task
 
                 def speed(args, pair, env):
                     cost = 90 if "GGML_CUDA_Q8CACHE" in env else 100
                     return dict(pp=100, tg=100, workload_joules=cost, gpu="GPU", build="rev")
 
-                with patch.dict(tool["calibrate"].__globals__, speed=speed), patch("runpy.run_path", return_value=helpers):
+                modules = {"quasar-bench-vram.py": helpers,
+                           "quasar-efficiency.py": runpy.run_path(str(Path(__file__).with_name("quasar-efficiency.py")))}
+                with patch.dict(tool["calibrate"].__globals__, speed=speed), patch("runpy.run_path", side_effect=lambda p: modules[Path(p).name]):
                     return tool["calibrate"](args, Path(tmp))
             result = tool["calibrate"](args, Path(tmp))
             self.assertEqual(len(validated), 1 if result["validation_candidate"] is None else 2)
@@ -110,7 +123,7 @@ class CalibrationTest(unittest.TestCase):
         right = "2\t50.0\t -2.0 -1.0  2  1\n"
         a = parse(left + right, 2)
         b = parse("1\t0.0\t -2 -1 2 1\n2\t50.0\t -1 -2 1 1\n", 2)
-        report = dict(accepted=True, recommended_env={"PREFILL": "1"}, validation_baseline={"flags": ["--turbo-kv"]})
+        report: dict = dict(accepted=True, recommended_env={"PREFILL": "1"}, validation_baseline={"flags": ["--turbo-kv"]})
         tool["check_answers"](report, a, b)
         self.assertTrue(report["accepted"])
         self.assertEqual(report["winogrande"]["gains"], 1)
@@ -133,6 +146,22 @@ class CalibrationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse(log, 4)
 
+    def test_efficiency_veto(self):
+        result = self.calibrate(energy=True, duration=1)
+        self.assertTrue(result["accepted"])
+        efficiency = result["hellaswag"]["efficiency"]
+        self.assertEqual(efficiency["metric"], "QIES")
+        self.assertEqual(efficiency["metric_version"], "1.0")
+        self.assertEqual(efficiency["candidate"]["binary_version"], "1.1.1-dev (build 123, commit abcdef)")
+        self.assertAlmostEqual(efficiency["score"], 100 * 4 ** (1 / 3))
+        self.assertAlmostEqual(efficiency["candidate"]["usd"], .001)
+        self.assertEqual(efficiency["candidate"]["env"], {"GGML_CUDA_Q8CACHE": "0"})
+        result = self.calibrate(energy=True, duration=3)
+        self.assertGreater(result["hellaswag"]["efficiency"]["score"], 100)
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["recommended_flags"], ["--turbo-kv"])
+        self.assertEqual(result["recommended_env"], {})
+
     def test_task_energy(self):
         result = self.calibrate(energy=True)
         self.assertEqual(result["hellaswag"]["candidate_joules"], 4)
@@ -141,7 +170,7 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual(result["recommended_env"], {})
         self.assertFalse(result["accepted"])
         answers = [(1, True), (2, False)]
-        report = dict(accepted=True, recommended_env={"X": "1"}, validation_baseline={"flags": ["base"]})
+        report: dict = dict(accepted=True, recommended_env={"X": "1"}, validation_baseline={"flags": ["base"]})
         tool["check_answers"](report, answers, answers, "hellaswag", [5, 6])
         self.assertEqual(report["hellaswag"]["baseline_correct_per_joule"], .2)
         self.assertFalse(report["accepted"])
@@ -207,11 +236,11 @@ class CalibrationTest(unittest.TestCase):
         progress = "\n".join(lines)
         cmd = [sys.executable, "-c", f"import sys; print({progress!r}, file=sys.stderr); print('[]')"]
         with patch("runpy.run_path", return_value=helpers):
-            rows, result = tool["energy_bench"](cmd, {}, "GPU", 512)
+            rows, result = tool["energy_bench"](cmd, os.environ.copy(), "GPU", 512)
             self.assertEqual(rows, [])
             self.assertEqual(result["workload_joules"], 3)
             with self.assertRaisesRegex(ValueError, "bench failed"):
-                tool["energy_bench"]([sys.executable, "-c", "import sys; sys.exit('bench failed')"], {}, "GPU", 512)
+                tool["energy_bench"]([sys.executable, "-c", "import sys; sys.exit('bench failed')"], os.environ.copy(), "GPU", 512)
 
     def test_energy_tuning(self):
         args = SimpleNamespace(tune_decode=False, test_scale128=False, kv_budget_pct=35, energy_gpu="GPU")

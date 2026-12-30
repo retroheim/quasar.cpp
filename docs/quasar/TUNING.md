@@ -7,6 +7,7 @@ that to a different box. Numbers marked *measured* come from the AMD host and ar
 [LOCAL-SERVING.md](LOCAL-SERVING.md). Planner numbers are estimates from a bandwidth model.
 See [CUDA prefill calibration](../KV-cache-quantization.md#cuda-prefill-and-uniform-cache-tuning) for on-device CUDA comparisons.
 See the [optimization worklist](OPTIMIZATION-PLAN.md) for remaining checks and paired request measurements.
+Use the [Quasar Intelligence Efficiency Score (QIES v1.0)](INTELLIGENCE-EFFICIENCY.md) to compare graded workloads. A local tuning score uses the preset as its reference. Publish the reference with the score.
 
 ## The knobs
 

@@ -52,6 +52,51 @@ def process_memory(text, pid):
     return None
 
 
+def vram_gb_seconds(samples, start, end):
+    # Process memory is zero at launch and exit. Integrate the samples between them.
+    points = [(start, 0)]
+    for timestamp, mib in samples:
+        if timestamp >= end:
+            break
+        if timestamp <= points[-1][0] or mib < 0:
+            raise ValueError("invalid process memory sample")
+        points.append((timestamp, mib))
+    if sum(mib > 0 for _, mib in points) < 2:
+        raise ValueError("need at least two nonzero GPU memory samples, use a longer task set")
+    points.append((end, 0))
+    return sum((t1 - t0) * (a + b) / 2 for (t0, a), (t1, b) in zip(points, points[1:])) * 2**20 / 1e9
+
+
+def measure_task(cmd, env, gpu):
+    def sample(proc):
+        samples = []
+        while proc.poll() is None:
+            rows = gpu_query(gpu, "--query-compute-apps=pid,used_gpu_memory")
+            samples.append((time.monotonic(), process_memory(rows, proc.pid) or 0))
+            time.sleep(0.1)
+        return samples
+
+    with board_counter(gpu) as counter, ThreadPoolExecutor(max_workers=1) as pool:
+        initial = counter()
+        start = time.monotonic()
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              encoding="utf-8", errors="replace") as proc:
+            try:
+                memory = pool.submit(sample, proc)
+                log, _ = proc.communicate()
+            except BaseException:
+                proc.kill()
+                raise
+            end = time.monotonic()
+            joules = (counter() - initial) / 1000
+            if proc.returncode:
+                raise ValueError(f"task failed ({proc.returncode})\n{log[-1500:]}")
+            if joules <= 0:
+                raise ValueError("GPU energy counter did not advance")
+            return log, dict(seconds=end - start, joules=joules,
+                             vram_gb_seconds=vram_gb_seconds(memory.result(), start, end))
+
+
 def summarize(stdout, stderr, workload, profile):
     prompt, generation, depth, batch = workload
     _, key, value, ubatch = profile

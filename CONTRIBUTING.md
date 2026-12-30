@@ -33,7 +33,7 @@ These commands require CMake 3.20 or newer for `ctest --test-dir`. They need no 
 Run the calibration and benchmark parser tests directly.
 
 ```sh
-python3 scripts/test-moe-cache-tune.py && python3 scripts/test-quasar-calibrate-kv.py && python3 scripts/test-quasar-bench-vram.py
+python3 scripts/test_moe_cache_tune.py && python3 scripts/test-quasar-calibrate-kv.py && python3 scripts/test-quasar-bench-vram.py
 ```
 
 Build the CPU quantization and cache tests, then run the CTest subset.

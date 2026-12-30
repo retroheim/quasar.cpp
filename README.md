@@ -192,6 +192,10 @@ tested batch size and with each route forced. The one deliberate exception is th
 
 ## ✦ Numbers
 
+The **[Quasar Intelligence Efficiency Score (QIES v1.0)](docs/quasar/INTELLIGENCE-EFFICIENCY.md)** is our primary metric for graded engine comparisons.
+QIES combines correct answers per joule, per dollar and per VRAM GB-second, with upstream llama.cpp at 100.
+Report the component scores, accuracy and latency alongside QIES. A gain requires a score above 100 with no loss of accuracy or increase in latency.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/quasar/assets/bench-dark.svg">
   <img src="docs/quasar/assets/bench.svg" alt="Benchmarks on an RX 9070 XT with Ternary Bonsai 2: 27B PTQ1_0 prefill 440 to 965 tokens/s, PQ2_0 1,064 to 1,139; 9B codegen decode 91 to 154 tokens/s; time to first token on a reused 8.4k context 2.8 s to 0.31 s" width="100%">
