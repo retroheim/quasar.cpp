@@ -139,7 +139,7 @@ tested batch size and with each route forced. The one deliberate exception is th
 
 ### 🗜️ KV cache
 - **TurboQuant** `turbo2`…`turbo6` KV types (Walsh-Hadamard rotation + PolarQuant)
-- [Recommended compression preset](docs/KV-cache-quantization.md#usage) for compatible CPU and CUDA models: `--turbo-kv` (Turbo6 K, Turbo4 V). F16 remains the default.
+- [Recommended compression preset](docs/KV-cache-quantization.md#usage) for compatible CPU, CUDA, and Vulkan models: `--turbo-kv` (Turbo6 K, Turbo4 V). F16 remains the default.
 - Auto-asymmetric policy for high-GQA models: q8_0 K with turbo V
 - Upstream attention rotation for q8_0/q4_0 KV, skipped for turbo types
 - Fused turbo MMA flash-attention decode on CUDA
@@ -382,7 +382,7 @@ Everything measured here ran on one AMD RDNA4 + Vulkan machine and one x86 CPU.
 | Expert residency (RAM/SSD tiers, CPU miss path) | Tested | Compiles | Tested ¹ | Untested | Untested | Untested |
 | Expert pointer tables (GPU reads resident experts directly) | Tested | Compiles | No ¹ | Untested | No | No |
 | TurboQuant KV (turbo2 to turbo4) | Tested | Compiles | Tested | Untested ² | Untested ³ | Untested |
-| TurboQuant KV (turbo5, turbo6) | Tested | Compiles | No | Untested | No | No |
+| TurboQuant KV (turbo5, turbo6) | Tested | Compiles | Tested | Untested | No | No |
 | ik_llama quants (IQ\*\_K, \*\_KS, IQ2\_KL, Q6\_0) | Tested (AVX2) | Compiles | No | Untested | No ⁴ | No |
 | PrismML ternary (PQ2\_0, PTQ1\_0) | Tested | Compiles | Tested | Untested | Untested | Untested |
 | CUDA-graph prefill (opt-in) | n/a | Compiles | n/a | n/a | n/a | n/a |

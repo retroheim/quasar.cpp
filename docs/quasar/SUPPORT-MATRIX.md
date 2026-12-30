@@ -19,7 +19,7 @@ The original matrix covers the RX 9070 XT (Vulkan/RADV) and x86 CPUs. See [A4000
 | Expert pointer tables (`MUL_MAT_ID` with a per-expert table) | Tested | Compiles | No ¹ | Untested | No | No |
 | Pinned (DMA-able) expert load | n/a | Untested | Tested ² | Untested | n/a | Untested |
 | TurboQuant KV: turbo2, turbo3, turbo4 | Tested | Compiles | Tested | Untested ³ | Untested ⁴ | Untested |
-| TurboQuant KV: turbo5, turbo6 | Tested | Compiles | No | Untested | No | No |
+| TurboQuant KV: turbo5, turbo6 | Tested | Compiles | Tested | Untested | No | No |
 | Fused turbo MMA flash-attention decode | n/a | Compiles | n/a | No ³ | n/a | n/a |
 | TQ3\_1S / TQ4\_1S weights | Tested | Compiles ⁵ | Tested | Untested | Untested | Untested |
 | ik\_llama quants: IQ2\_K to IQ6\_K, IQ\*\_KS, IQ4\_KSS, IQ2\_KL, Q6\_0 | Tested (AVX2 kernels) | Compiles (mat-vec, MMQ, dequant) | No | Untested | No ⁶ | No |

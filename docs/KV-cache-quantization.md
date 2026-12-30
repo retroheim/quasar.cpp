@@ -74,7 +74,8 @@ about 32 against 8.0 for `f16`, while `turbo6` V is within noise of `f16`.
 Kernels exist on the CPU, CUDA (HIP builds the same CUDA kernels), and Vulkan
 backends. Metal and SYCL have no `SET_ROWS` kernel for these types, so on those
 backends context creation fails with an error unless the KV cache is kept in
-host memory (`-nkvo`). `GET_ROWS` is not implemented for any turbo type. The
+host memory (`-nkvo`). On CPU and CUDA, `GET_ROWS` is not implemented for any
+turbo type (Vulkan implements `get_rows` for `turbo2`–`turbo6`). The
 blocks hold 128 values; head dims that are not a multiple of 128 are zero-padded
 up to one, as for the other turbo types.
 
