@@ -177,6 +177,7 @@ struct llama_context {
 
     // ARC-LAB: chained MTP drafts (llama-ext.h llama_mtp_chain_support / llama_set_mtp_chain / llama_get_mtp_chain_ids)
     int32_t         mtp_chain_support() const;
+    void            prepare_mtp_chain();
     void            set_mtp_chain(uint32_t n_steps);
     const int32_t * get_mtp_chain_ids();
     void set_causal_attn(bool value);
@@ -416,6 +417,8 @@ private:
         bool configured = false;
         layout prefill;
         layout token_generation;
+        uint32_t verify_max = 1;
+        uint32_t decode_reserve_tokens = 1;
 
         ~kv_stream_phase_arena_owner() {
             if (arena != nullptr) {
@@ -580,9 +583,7 @@ private:
     // borrows its token embeddings or output head through ctx_other (those tensors keep the target's folding)
     llama_hadamard hdmd;
 
-    // ARC-LAB: chained MTP drafts. mtp_chain_embd: device copy of the token_embd rows the draft head can produce (row k
-    // = token mtp_chain_vocab[k]), built on first use unless LLAMA_MTP_CHAIN_GPU_EMBD=0. mtp_chain_out: the last chain
-    // decode's per-step argmax rows, read back asynchronously.
+    // The optional device table uses draft indices for trimmed heads and token IDs for full heads.
     ggml_tensor *           mtp_chain_embd = nullptr;
     ggml_context_ptr        mtp_chain_ctx;
     ggml_backend_buffer_ptr mtp_chain_buf;

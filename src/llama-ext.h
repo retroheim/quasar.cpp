@@ -141,6 +141,10 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
+// Call before attaching the chain to a context. If the backend selects a token, return only its ID.
+// A partially offloaded chain still returns the candidates needed by the CPU.
+LLAMA_API void llama_sampler_chain_set_token_only(struct llama_sampler * chain, bool enabled);
+
 // Set whether the context outputs nextn embeddings or not
 // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
@@ -153,11 +157,13 @@ LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t 
 
 // ARC-LAB: chained MTP drafts (single NextN head, qwen35). llama_mtp_chain_support: 0 = not available on this context,
 // bit 0 = available, bit 1 = the head has a trimmed draft vocabulary (in-graph token lookups can stay on the device).
+// llama_prepare_mtp_chain prepares the vocabulary and optional embedding copy once without scheduling a draft.
 // llama_set_mtp_chain(ctx, n): the next llama_decode on this MTP context drafts n tokens in one graph. Its batch must be
 // one ubatch: catch-up rows (no output), the anchor row (id_last at n_past, output), then n-1 rows at n_past+1.. whose
 // token and embd are placeholders (the graph writes their K/V). Reset with n = 0 after the decode.
 // llama_get_mtp_chain_ids: after that decode, the n greedy draft tokens (synchronizes), or nullptr.
 LLAMA_API int32_t             llama_mtp_chain_support(const struct llama_context * ctx);
+LLAMA_API void                llama_prepare_mtp_chain(struct llama_context * ctx);
 LLAMA_API void                llama_set_mtp_chain    (struct llama_context * ctx, int32_t n_steps);
 LLAMA_API const llama_token * llama_get_mtp_chain_ids(struct llama_context * ctx);
 

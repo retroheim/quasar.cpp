@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "llama.h"
 #include "llama-cpp.h"
+#include "../src/llama-ext.h"
 #include "common.h"
 #include "sampling.h"
 
@@ -88,7 +89,8 @@ struct test_context {
             int32_t n_seq_max = -1,
             uint32_t n_outputs_max = 0,
             uint32_t n_ubatch = 0,
-            uint32_t n_outputs_max_per_seq = 1) {
+            uint32_t n_outputs_max_per_seq = 1,
+            bool kv_unified = true) {
         auto * model = params.model.get();
 
         GGML_ASSERT(model);
@@ -104,7 +106,7 @@ struct test_context {
         cparams.n_outputs_max_per_seq = n_outputs_max_per_seq;
         cparams.samplers = configs.data();
         cparams.n_samplers = configs.size();
-        cparams.kv_unified = true;
+        cparams.kv_unified = kv_unified;
 
         // If n_seq_max is not specified, calculate it from configs
         if (n_seq_max < 0) {
@@ -440,6 +442,44 @@ static void test_greedy_filtered(const test_params & params) {
     }
 }
 
+static void test_biased_top_k_common(const test_params & params) {
+    std::vector<llama_sampler_seq_config> configs;
+    test_context ctx(params, configs);
+    GGML_ASSERT(ctx.decode_token(0));
+    float * logits = llama_get_logits_ith(ctx.ctx.get(), -1);
+    GGML_ASSERT(logits && ctx.n_vocab > 16);
+    for (int i = 0; i < ctx.n_vocab; ++i) {
+        logits[i] = -float(i);
+    }
+
+    common_params_sampling sp;
+    sp.seed = 42;
+    sp.top_k = 4;
+    sp.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    sp.logit_bias = { { 10, 11.5f }, { 0, -INFINITY }, { 1, -5.25f } };
+    for (bool duplicate : { false, true }) {
+        if (duplicate) {
+            sp.logit_bias.push_back({ 10, -9.0f });
+        }
+        common_sampler_ptr sampler(common_sampler_init(params.model.get(), sp));
+        common_sampler_ptr reference(common_sampler_clone(sampler.get()));
+        std::vector<llama_token_data> data(ctx.n_vocab);
+        for (int i = 0; i < ctx.n_vocab; ++i) {
+            data[i] = { i, logits[i], 0.0f };
+        }
+        llama_token_data_array full = { data.data(), data.size(), -1, false };
+        llama_sampler_apply(common_sampler_get(reference.get()), &full);
+        common_sampler_sample(sampler.get(), ctx.ctx.get(), -1);
+        const auto * actual = common_sampler_get_candidates(sampler.get(), false);
+        GGML_ASSERT(actual->size == full.size && actual->selected == full.selected);
+        for (size_t i = 0; i < full.size; ++i) {
+            GGML_ASSERT(actual->data[i].id == full.data[i].id);
+            GGML_ASSERT(actual->data[i].logit == full.data[i].logit);
+            GGML_ASSERT(actual->data[i].p == full.data[i].p);
+        }
+    }
+}
+
 static void test_top_k(const test_params & params) {
     const int seq_id = 0;
     const int32_t k = 8;
@@ -735,6 +775,49 @@ static void test_top_p(const test_params & params) {
     }
 
     printf("top-p sampling test PASSED\n");
+}
+
+static void test_backend_token_only(const test_params & params) {
+    llama_sampler_ptr full(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(full.get(), llama_sampler_init_top_k(8));
+    llama_sampler_chain_add(full.get(), llama_sampler_init_dist(42));
+    llama_sampler_ptr compact(llama_sampler_clone(full.get()));
+    llama_sampler_chain_set_token_only(compact.get(), true);
+
+    // A top-k prefix still needs its scores and token IDs for CPU sampling.
+    llama_sampler_ptr prefix(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(prefix.get(), llama_sampler_init_top_k(8));
+    llama_sampler_chain_set_token_only(prefix.get(), true);
+
+    std::vector<llama_sampler_seq_config> configs = { { 0, full.get() }, { 1, compact.get() }, { 2, prefix.get() } };
+    // Separate KV streams group rows by sequence. Restore interleaved order across unequal and empty rows.
+    test_context test_ctx(params, configs, 3, 6, 0, 2, false);
+    auto * ctx = test_ctx.ctx.get();
+    common_batch batch(ctx);
+    for (int pos = 0; pos < 2; ++pos) {
+        for (int seq = 0; seq < 3; ++seq) {
+            batch.add(41 + pos, pos, seq, true);
+        }
+    }
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    for (int i : { 0, 3 }) {
+        const llama_token token = llama_get_sampled_token_ith(ctx, i);
+        GGML_ASSERT(token >= 0 && token < test_ctx.n_vocab);
+        GGML_ASSERT(llama_get_sampled_logits_count_ith(ctx, i) == 8);
+        GGML_ASSERT(llama_get_sampled_probs_count_ith(ctx, i) == 8);
+        GGML_ASSERT(llama_get_sampled_candidates_count_ith(ctx, i) == 8);
+        GGML_ASSERT(llama_get_sampled_token_ith(ctx, i + 1) == token);
+        GGML_ASSERT(llama_get_sampled_logits_ith(ctx, i + 1) == nullptr);
+        GGML_ASSERT(llama_get_sampled_probs_ith(ctx, i + 1) == nullptr);
+        GGML_ASSERT(llama_get_sampled_candidates_count_ith(ctx, i + 1) == 0);
+        GGML_ASSERT(llama_get_sampled_token_ith(ctx, i + 2) == LLAMA_TOKEN_NULL);
+        GGML_ASSERT(llama_get_sampled_logits_count_ith(ctx, i + 2) == 8);
+        GGML_ASSERT(llama_get_sampled_candidates_count_ith(ctx, i + 2) == 8);
+        const auto * ids = llama_get_sampled_candidates_ith(ctx, i);
+        GGML_ASSERT(std::equal(ids, ids + 8, llama_get_sampled_candidates_ith(ctx, i + 2)));
+        llama_sampler_accept(full.get(), token);
+        llama_sampler_accept(compact.get(), token);
+    }
 }
 
 static void test_multi_sequence(const test_params & params) {
@@ -2074,12 +2157,14 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_greedy_filtered_common", test_greedy_filtered_common, true },
     { "test_temp",                   test_temp,                   true },
     { "test_temp_ext",               test_temp_ext,               true },
+    { "test_biased_top_k_common",    test_biased_top_k_common,    true },
     { "test_top_k",                  test_top_k,                  true },
     { "test_top_p",                  test_top_p,                  true },
     { "test_min_p",                  test_min_p,                  true },
     { "test_logit_bias",             test_logit_bias,             true },
     { "test_penalties",              test_penalties,              true },
     // multiple sequences
+    { "test_backend_token_only",     test_backend_token_only,     true },
     { "test_multi_sequence",         test_multi_sequence,         true },
     { "test_dist",                   test_dist,                   true },
     { "test_dist_and_cpu",           test_dist_and_cpu,           true },
@@ -2181,6 +2266,7 @@ static std::vector<const backend_test_case *> collect_tests_to_run(const std::st
             if (test.name == "test_penalties"                   ||
                 test.name == "test_set_sampler"                 ||
                 test.name == "test_mixed"                       ||
+                test.name == "test_backend_token_only"          ||
                 test.name == "test_top_p"                       ||
                 test.name == "test_multi_output_sampling_chain" ||
                 test.name == "test_multi_output_cpu_suffix") {

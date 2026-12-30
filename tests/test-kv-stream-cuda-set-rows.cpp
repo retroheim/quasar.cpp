@@ -6,10 +6,12 @@
 #include "ggml.h"
 #include "testing.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -18,22 +20,21 @@ constexpr int64_t CACHE_WIDTH = 256*4;
 constexpr int64_t CACHE_ROWS = 512;
 constexpr int64_t UPDATE_ROWS = 3;
 
-// Same probe as test-kv-stream-cuda-attn.cpp, because GGML_CUDA_FA_ALL_QUANTS is private to the
-// ggml-cuda target. Direct streamed attention only exists in those builds; a default build
-// converts every page to F16 (docs/kv-stream.md).
-bool cuda_has_fa_all_quants() {
+// The backend reports the selected pairs at runtime. Its CUDA definitions are private.
+std::string cuda_fa_quants() {
     ggml_backend_reg_t reg = ggml_backend_cuda_reg();
     auto get_features_fn = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(
         reg, "ggml_backend_get_features");
-    if (get_features_fn == nullptr) {
-        return false;
-    }
-    for (const ggml_backend_feature * f = get_features_fn(reg); f->name != nullptr; ++f) {
-        if (std::strcmp(f->name, "FA_QUANTS") == 0 && std::strcmp(f->value, "all") == 0) {
-            return true;
+    if (get_features_fn != nullptr) {
+        for (const auto * f = get_features_fn(reg); f->name != nullptr; ++f) {
+            if (std::strcmp(f->name, "FA_QUANTS") == 0) {
+                std::string pairs = f->value;
+                pairs.erase(std::remove_if(pairs.begin(), pairs.end(), [](char c) { return c == ' ' || c == '\t'; }), pairs.end());
+                return pairs;
+            }
         }
     }
-    return false;
+    return {};
 }
 
 std::vector<uint8_t> run_set_rows(
@@ -83,7 +84,12 @@ std::vector<uint8_t> run_set_rows(
 
 int main() {
     testing t;
-    const bool direct_built = cuda_has_fa_all_quants();
+    const auto pairs = "," + cuda_fa_quants() + ",";
+    const bool direct_built = pairs == ",all,";
+    const auto native_pair = [&](ggml_type k, ggml_type v) {
+        return direct_built || (k == v && ((k == GGML_TYPE_F16 && pairs.find(",f16-f16,") != std::string::npos) ||
+                                          (k == GGML_TYPE_Q8_0 && pairs.find(",q8_0-q8_0,") != std::string::npos)));
+    };
 
     t.test("KV stream quant types are classified", [](testing & t) {
         // TurboQuant: this loop asserts every quantized/f32/f16/bf16 type is
@@ -102,6 +108,11 @@ int main() {
                 continue;
             }
             switch (ggml_type_value) {
+                case GGML_TYPE_TQ3_4S:
+                case GGML_TYPE_PQ1_0:
+                    t.assert_equal(GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_UNSUPPORTED,
+                        ggml_backend_cuda_kv_stream_get_attention_mode(ggml_type_value, ggml_type_value));
+                    continue;
                 case GGML_TYPE_TQ3_1S:
                 case GGML_TYPE_TQ4_1S:
                 case GGML_TYPE_Q5_CR:
@@ -138,7 +149,7 @@ int main() {
             ggml_backend_cuda_kv_stream_get_attention_mode(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     });
 
-    t.test("all native CUDA flash-attention KV pairs use direct streaming", [direct_built](testing & t) {
+    t.test("compiled native CUDA KV pairs use direct streaming", [native_pair](testing & t) {
         const ggml_type native_types[] = {
             GGML_TYPE_F16,
             GGML_TYPE_Q4_0,
@@ -152,7 +163,7 @@ int main() {
         for (const ggml_type type_k : native_types) {
             for (const ggml_type type_v : native_types) {
                 t.assert_equal(
-                    direct_built ?
+                    native_pair(type_k, type_v) ?
                         GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_DIRECT :
                         GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_F16,
                     ggml_backend_cuda_kv_stream_get_attention_mode(type_k, type_v));
@@ -160,12 +171,12 @@ int main() {
         }
     });
 
-    t.test("all exposed KV-cache pairs select an optimized execution class", [direct_built](testing & t) {
+    t.test("all exposed KV-cache pairs select an optimized execution class", [native_pair](testing & t) {
         const ggml_type kv_types[] = {
             GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
             GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
             GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
+            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_PQ2_0M,
         };
         size_t direct_pairs = 0;
         size_t fallback_pairs = 0;
@@ -173,7 +184,7 @@ int main() {
             const auto k = ggml_backend_cuda_kv_stream_get_type_capabilities(type_k);
             for (const ggml_type type_v : kv_types) {
                 const auto v = ggml_backend_cuda_kv_stream_get_type_capabilities(type_v);
-                const auto expected = direct_built && k.direct_attention && v.direct_attention ?
+                const auto expected = native_pair(type_k, type_v) && k.direct_attention && v.direct_attention ?
                     GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_DIRECT :
                     GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_F16;
                 const auto actual =
@@ -187,8 +198,8 @@ int main() {
                 fallback_pairs += actual == GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_F16;
             }
         }
-        t.assert_equal(size_t(direct_built ? 49 : 0), direct_pairs);
-        t.assert_equal(size_t(direct_built ? 32 : 81), fallback_pairs);
+        const size_t count = sizeof(kv_types)/sizeof(kv_types[0]);
+        t.assert_equal(count*count, direct_pairs + fallback_pairs);
     });
 
     t.test("every exposed KV-cache type has a GPU online writer", [](testing & t) {
@@ -196,7 +207,7 @@ int main() {
             GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
             GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
             GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
+            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_PQ2_0M,
         };
         for (const ggml_type type : kv_types) {
             const auto capabilities =
@@ -302,7 +313,7 @@ int main() {
             GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
             GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
             GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
+            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_PQ2_0M,
         };
 
         for (const ggml_type type_k : kv_types) {
@@ -348,7 +359,7 @@ int main() {
             GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
             GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
             GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
+            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_PQ2_0M,
         };
         for (const ggml_type type : kv_types) {
             const std::vector<uint8_t> expected = run_set_rows(

@@ -106,10 +106,10 @@ llama_kv_stream_phase_plan llama_kv_stream_phase_plan_make(
 }
 
 bool llama_kv_stream_phase_is_generation(
-        llama_kv_stream_phase phase, uint32_t batch_tokens) {
+        llama_kv_stream_phase phase, uint32_t batch_tokens, uint32_t outputs, uint32_t verify_max) {
     switch (phase) {
         case LLAMA_KV_STREAM_PHASE_AUTOMATIC:
-            return batch_tokens == 1;
+            return batch_tokens == 1 || (batch_tokens > 1 && batch_tokens <= verify_max && outputs == batch_tokens);
         case LLAMA_KV_STREAM_PHASE_PROMPT:
             return false;
         case LLAMA_KV_STREAM_PHASE_GENERATION:

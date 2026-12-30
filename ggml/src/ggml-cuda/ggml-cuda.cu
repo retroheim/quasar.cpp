@@ -2468,6 +2468,8 @@ struct ggml_backend_cuda_kv_stream_runtime {
     ggml_cuda_kv_stream_resident_cache * resident_cache = nullptr;
     std::vector<int64_t> dirty_rows;
     uint32_t dirty_rows_remaining = 0;
+    uint32_t verify_tokens = 0;
+    uint32_t used_rows = UINT32_MAX;
     uint64_t staged_set_rows = 0;
     uint64_t staged_set_rows_bytes = 0;
     uint64_t generation = 0;
@@ -2852,6 +2854,8 @@ bool ggml_backend_cuda_kv_stream_resize_pool(
     runtime->stage_slots = stage_slots;
     runtime->dirty_rows.clear();
     runtime->dirty_rows_remaining = 0;
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->staged_set_rows = 0;
     runtime->staged_set_rows_bytes = 0;
     ++runtime->generation;
@@ -2896,6 +2900,8 @@ bool ggml_backend_cuda_kv_stream_reconfigure(
     runtime->stage_slots = stage_slots;
     runtime->dirty_rows.clear();
     runtime->dirty_rows_remaining = 0;
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->staged_set_rows = 0;
     runtime->staged_set_rows_bytes = 0;
     ++runtime->generation;
@@ -2927,6 +2933,8 @@ bool ggml_backend_cuda_kv_stream_repartition(
     runtime->stage_slots = stage_slots;
     runtime->dirty_rows.clear();
     runtime->dirty_rows_remaining = 0;
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->staged_set_rows = 0;
     runtime->staged_set_rows_bytes = 0;
     runtime->generation += changed;
@@ -2954,6 +2962,8 @@ bool ggml_backend_cuda_kv_stream_set_decode_layout(
     ggml_cuda_kv_stream_transfer_ring_reset_span_tuner(runtime->transfer_ring);
     runtime->dirty_rows.clear();
     runtime->dirty_rows_remaining = 0;
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->staged_set_rows = 0;
     runtime->staged_set_rows_bytes = 0;
     ++runtime->generation;
@@ -2968,6 +2978,8 @@ bool ggml_backend_cuda_kv_stream_mark_dirty_rows(
                 runtime->resident_cache, rows, count)) {
         return false;
     }
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->dirty_rows.assign(rows, rows + count);
     // Every attention layer sharing this runtime updates both K and V.
     const uint64_t set_rows_uses = 2ULL*runtime->resident_layer_count;
@@ -3100,7 +3112,10 @@ static std::vector<ggml_backend_cuda_kv_stream_runtime_t> ggml_cuda_kv_stream_pr
         auto * runtime = ggml_cuda_kv_stream_runtime_from_tensor(node->src[1]);
         if (runtime != nullptr && runtime == ggml_cuda_kv_stream_runtime_from_tensor(node->src[2]) &&
                 seen.insert(runtime).second) {
-            ggml_cuda_kv_stream_graph_begin(runtime->transfer_ring);
+            // The verification marker belongs to this submission only.
+            ggml_cuda_kv_stream_graph_begin(runtime->transfer_ring, runtime->verify_tokens, runtime->used_rows);
+            runtime->verify_tokens = 0;
+            runtime->used_rows = UINT32_MAX;
             runtimes.push_back(runtime);
         }
     }
@@ -8051,6 +8066,27 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return ggml_backend_cuda_kv_stream_set_decode_layout(
                 static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime),
                 active_pages_per_layer);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_stream_set_used_rows") == 0) {
+        return (void *) +[](void * runtime, uint32_t limit) {
+            auto * rt = static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime);
+            if (rt && !rt->dirty_rows.empty() && limit && std::all_of(rt->dirty_rows.begin(), rt->dirty_rows.end(),
+                    [limit](int64_t row) { return row >= 0 && row < limit; })) {
+                rt->used_rows = limit;
+            }
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_stream_mark_verify_rows") == 0) {
+        return (void *) +[](void * runtime, const int64_t * rows, size_t count) -> bool {
+            auto * rt = static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime);
+            if (!ggml_backend_cuda_kv_stream_mark_dirty_rows(rt, rows, count)) {
+                return false;
+            }
+            if (count > 1 && count <= 32) {
+                rt->verify_tokens = uint32_t(count);
+            }
+            return true;
         };
     }
     if (strcmp(name, "ggml_backend_cuda_kv_stream_mark_dirty_rows") == 0) {

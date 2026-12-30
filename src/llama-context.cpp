@@ -787,9 +787,9 @@ llama_context::llama_context(
                 size_t layer_page_bytes       = 0;
                 size_t layer_conversion_bytes = 0;
                 if (!page_bytes_fn(stream_type_k, params.type_v, hparams.n_embd_head_k(il), hparams.n_embd_head_v(il),
-                                   hparams.n_head_kv(il), 256, &layer_page_bytes) ||
+                                   hparams.n_head_kv(il), LLAMA_KV_STREAM_PAGE_TOKENS, &layer_page_bytes) ||
                     !workspace_bytes_fn(stream_type_k, params.type_v, hparams.n_embd_head_k(il),
-                                        hparams.n_embd_head_v(il), hparams.n_head_kv(il), 256,
+                                        hparams.n_embd_head_v(il), hparams.n_head_kv(il), LLAMA_KV_STREAM_PAGE_TOKENS,
                                         &layer_conversion_bytes)) {
                     throw std::runtime_error("invalid block KV streaming page geometry");
                 }
@@ -1303,9 +1303,14 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     if (!arena.configured) {
         return true;
     }
-    if (sched && arena.decode == decode) {
+    const auto & target = decode ? arena.token_generation : arena.prefill;
+    const uint32_t pages = llama_kv_stream_page_count(active_tokens);
+    const bool same_phase = sched && arena.decode == decode;
+    if (same_phase && (!decode || arena.current_ring_slots >= target.ring_slots || pages <= target.resident_pages_per_layer ||
+            uint64_t(pages - target.resident_pages_per_layer)*arena.layer_count <= target.ring_slots - arena.current_ring_slots)) {
         return true;
     }
+
     if (arena.backend_index >= backend_ptrs.size()) {
         LLAMA_LOG_ERROR("%s: invalid phase-arena backend index\n", __func__);
         return false;
@@ -1333,9 +1338,23 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
         LLAMA_LOG_ERROR("%s: phase arena requires a memory type with a streamable KV cache\n", __func__);
         return false;
     }
-    const auto & target = decode ? arena.token_generation : arena.prefill;
-
     synchronize();
+    if (same_phase) {
+        // The active cache outgrew the borrowed pages. The compute slice is unchanged.
+        if (!kv->kv_stream_resize_pool(target.kv_bytes, active_tokens, target.ring_slots)) {
+            return false;
+        }
+        arena.current_ring_slots = target.ring_slots;
+        return true;
+    }
+
+    uint32_t ring_slots = target.ring_slots;
+    if (decode && arena.conversion_bytes == 0 && !getenv("GGML_CUDA_KV_STREAM_FIXED_RING_SLOTS")) {
+        ring_slots = llama_kv_stream_decode_slots(ring_slots, target.resident_pages_per_layer, arena.layer_count, pages);
+    }
+    const bool resident = pages <= target.resident_pages_per_layer || ring_slots < target.ring_slots;
+    const uint32_t layout_tokens = resident ? 0 : active_tokens;
+
     if (sched && !arena.graph_reset_fn(backend_ptrs[arena.backend_index])) {
         LLAMA_LOG_ERROR("%s: failed to invalidate CUDA graphs before arena repartition\n", __func__);
         return false;
@@ -1354,8 +1373,8 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     const size_t   old_compute_bytes  = arena.current_compute_bytes;
     const uint32_t old_ring_slots     = arena.current_ring_slots;
 
-    auto resize_kv = [&](size_t bytes, uint32_t ring_slots) {
-        return kv->kv_stream_resize_pool(bytes, active_tokens, ring_slots);
+    auto resize_kv = [&]() {
+        return kv->kv_stream_resize_pool(target.kv_bytes, layout_tokens, ring_slots);
     };
     auto restore_compute = [&] {
         return arena.set_compute_fn(arena.arena, old_compute_offset, old_compute_bytes);
@@ -1367,19 +1386,19 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
             LLAMA_LOG_ERROR("%s: failed to move arena compute slice upward\n", __func__);
             return false;
         }
-        if (!resize_kv(target.kv_bytes, target.ring_slots)) {
+        if (!resize_kv()) {
             (void) restore_compute();
             LLAMA_LOG_ERROR("%s: failed to grow arena KV slice\n", __func__);
             return false;
         }
     } else if (target.kv_bytes < old_kv_bytes) {
         // KV releases the bytes before compute expands downward.
-        if (!resize_kv(target.kv_bytes, target.ring_slots)) {
+        if (!resize_kv()) {
             LLAMA_LOG_ERROR("%s: failed to shrink arena KV slice\n", __func__);
             return false;
         }
         if (!arena.set_compute_fn(arena.arena, target.compute_offset, target.compute_bytes)) {
-            (void) resize_kv(old_kv_bytes, old_ring_slots);
+            (void) kv->kv_stream_resize_pool(old_kv_bytes, active_tokens, old_ring_slots);
             LLAMA_LOG_ERROR("%s: failed to move arena compute slice downward\n", __func__);
             return false;
         }
@@ -1388,7 +1407,7 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
             LLAMA_LOG_ERROR("%s: failed to update arena compute slice\n", __func__);
             return false;
         }
-        if (!resize_kv(target.kv_bytes, target.ring_slots)) {
+        if (!resize_kv()) {
             (void) restore_compute();
             LLAMA_LOG_ERROR("%s: failed to update arena KV layout\n", __func__);
             return false;
@@ -1398,7 +1417,7 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     arena.current_kv_bytes       = target.kv_bytes;
     arena.current_compute_offset = target.compute_offset;
     arena.current_compute_bytes  = target.compute_bytes;
-    arena.current_ring_slots     = target.ring_slots;
+    arena.current_ring_slots     = ring_slots;
 
     sched_new({
         /*.max_nodes  =*/ arena.max_nodes,
@@ -1417,8 +1436,8 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     }
 
     const uint32_t n_seqs    = cparams.n_seq_max;
-    const uint32_t n_tokens  = decode ? n_seqs : std::min(cparams.n_ctx, cparams.n_ubatch);
-    const uint32_t n_outputs = decode ? n_seqs : std::min(n_tokens, cparams.n_outputs_max);
+    const uint32_t n_tokens  = decode ? arena.decode_reserve_tokens : std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_outputs = std::min(n_tokens, cparams.n_outputs_max);
     auto *         gf        = graph_reserve(n_tokens, n_seqs, n_outputs, reserve_mctx.get());
     if (gf == nullptr) {
         LLAMA_LOG_ERROR("%s: failed to reserve %s compute graph in phase arena\n", __func__,
@@ -1576,6 +1595,35 @@ void llama_context::sched_reserve() {
         }
         const int n_splits_tg = ggml_backend_sched_get_n_splits(sched.get());
         const int n_nodes_tg  = ggml_graph_n_nodes(gf_tg);
+
+        // The arena leases one CUDA buffer. Reserve the largest graph, including intermediate draft widths.
+        auto & arena = kv_stream_phase_arena;
+        arena.verify_max = arena.decode_reserve_tokens = n_seqs;
+        const char * verify = getenv("LLAMA_KV_STREAM_VERIFY");
+        const uint32_t width = std::min(n_tokens, cparams.n_outputs_max_per_seq);
+        if (verify && atoi(verify) == 1 && n_seqs == 1 && width > 1 && width <= 32) {
+            auto peak = sizes_tg;
+            uint32_t peak_tokens = 1;
+            for (uint32_t n = 2; n <= width; ++n) {
+                std::vector<size_t> sizes(backend_ptrs.size());
+                if (!graph_reserve(n, 1, n, mctx.get(), true, sizes.data()) || sizes[backend_index] > sizes_pp[backend_index]) {
+                    LLAMA_LOG_WARN("%s: cannot fit verification width %u in prefill budget, keeping TG1\n", __func__, n);
+                    break;
+                }
+                if (sizes[backend_index] > peak[backend_index]) {
+                    peak_tokens = n;
+                }
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    peak[i] = std::max(peak[i], sizes[i]);
+                }
+                if (n == width) {
+                    sizes_tg = std::move(peak);
+                    arena.verify_max = width;
+                    arena.decode_reserve_tokens = peak_tokens;
+                    LLAMA_LOG_INFO("%s: phase arena verification up to %u tokens, CUDA peak at %u\n", __func__, width, peak_tokens);
+                }
+            }
+        }
 
         const uint64_t compute_alignment = ggml_backend_buft_get_alignment(backend_buft[backend_index]);
         const auto     plan_pp           = llama_kv_stream_phase_plan_make({
@@ -2488,7 +2536,7 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
 // so in-graph tokens can be looked up in a small device copy of their token_embd rows.
 int32_t llama_context::mtp_chain_support() const {
     if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.arch != LLM_ARCH_QWEN35 || model.hparams.n_layer_nextn != 1 ||
-        cparams.nextn_layer_offset != 0 || !cparams.flash_attn || !cparams.embeddings_nextn_masked) {
+        model.d2t || cparams.nextn_layer_offset != 0 || !cparams.flash_attn || !cparams.embeddings_nextn_masked) {
         return 0;
     }
     // per-step K/V views and index slices assume one plain KV cache with a non-transposed V
@@ -2509,26 +2557,32 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
         return;  // keeps the last chain's ids readable
     }
     mtp_chain_n_out = 0;
+    prepare_mtp_chain();
+}
 
+void llama_context::prepare_mtp_chain() {
     if (mtp_chain_embd_tried) {
         return;
     }
-    mtp_chain_embd_tried = true;
-
-    if ((mtp_chain_support() & 2) == 0) {
-        LLAMA_LOG_INFO("%s: MTP chain: no draft head, in-graph tokens use the host token_embd lookup\n", __func__);
+    const int32_t support = mtp_chain_support();
+    if (!support) {
         return;
     }
+    mtp_chain_embd_tried = true;
+    const int64_t start_us = ggml_time_us();
 
     const auto &  layer = model.layers[model.hparams.n_layer()];
-    ggml_tensor * ids   = layer.nextn.draft_head_ids;
-    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_n_dims(ids) == 1);
-    mtp_chain_vocab.resize(ids->ne[0]);
-    ggml_backend_tensor_get(ids, mtp_chain_vocab.data(), 0, ggml_nbytes(ids));
+    ggml_tensor * ids   = (support & 2) ? layer.nextn.draft_head_ids : nullptr;
+    if (ids) {
+        GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_n_dims(ids) == 1);
+        mtp_chain_vocab.resize(ids->ne[0]);
+        ggml_backend_tensor_get(ids, mtp_chain_vocab.data(), 0, ggml_nbytes(ids));
+    }
 
+    // A full vocabulary can cost hundreds of MiB. Only copy it on explicit request.
     const char * env_gpu = getenv("LLAMA_MTP_CHAIN_GPU_EMBD");
-    if (env_gpu && atoi(env_gpu) == 0) {
-        LLAMA_LOG_INFO("%s: MTP chain: LLAMA_MTP_CHAIN_GPU_EMBD=0, in-graph tokens use the host token_embd lookup\n", __func__);
+    const bool copy_embeddings = env_gpu ? atoi(env_gpu) != 0 : ids != nullptr;
+    if (!copy_embeddings) {
         return;
     }
 
@@ -2544,17 +2598,29 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
         return;
     }
 
-    const int64_t n_rows = ids->ne[0];
+    if (!ids && (!src->buffer || !ggml_backend_buffer_is_host(src->buffer) || !ggml_is_contiguous(src) || !ggml_is_matrix(src))) {
+        return;
+    }
+
+    const int64_t n_rows = ids ? ids->ne[0] : src->ne[1];
     const size_t  row    = ggml_row_size(src->type, src->ne[0]);
     GGML_ASSERT(src->nb[1] == row);
 
     ggml_init_params ip = {
-        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_size   =*/ 3 * ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
     mtp_chain_ctx.reset(ggml_init(ip));
+    if (!mtp_chain_ctx) {
+        return;
+    }
     ggml_tensor * t = ggml_new_tensor_2d(mtp_chain_ctx.get(), src->type, src->ne[0], n_rows);
+    ggml_tensor * index = ggml_new_tensor_1d(mtp_chain_ctx.get(), GGML_TYPE_I32, 1);
+    if (!ggml_backend_dev_supports_op(dev, ggml_get_rows(mtp_chain_ctx.get(), t, index))) {
+        mtp_chain_ctx.reset();
+        return;
+    }
     ggml_set_name(t, "mtp_chain_embd");
     mtp_chain_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mtp_chain_ctx.get(), ggml_backend_dev_buffer_type(dev)));
     if (!mtp_chain_buf) {
@@ -2565,18 +2631,23 @@ void llama_context::set_mtp_chain(uint32_t n_steps) {
     // a weight to the scheduler: ops reading it run on its device (no copy of the table per graph)
     ggml_backend_buffer_set_usage(mtp_chain_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-    // row k of the copy = token_embd row of draft-head index k, bytes unchanged (same quantization, same latent basis)
-    std::vector<uint8_t> staging((size_t) n_rows * row);
-    for (int64_t k = 0; k < n_rows; ++k) {
-        const int32_t id = mtp_chain_vocab[k];
-        GGML_ASSERT(id >= 0 && id < src->ne[1]);
-        ggml_backend_tensor_get(src, staging.data() + (size_t) k * row, (size_t) id * src->nb[1], row);
+    if (ids) {
+        // A trimmed head indexes the table in draft vocabulary order.
+        std::vector<uint8_t> staging((size_t) n_rows * row);
+        for (int64_t k = 0; k < n_rows; ++k) {
+            const int32_t id = mtp_chain_vocab[k];
+            GGML_ASSERT(id >= 0 && id < src->ne[1]);
+            ggml_backend_tensor_get(src, staging.data() + (size_t) k * row, (size_t) id * src->nb[1], row);
+        }
+        ggml_backend_tensor_set(t, staging.data(), 0, staging.size());
+    } else {
+        ggml_backend_tensor_copy(src, t);
     }
-    ggml_backend_tensor_set(t, staging.data(), 0, staging.size());
     mtp_chain_embd = t;
 
-    LLAMA_LOG_INFO("%s: MTP chain: %lld draft-vocab token_embd rows (%s, %.1f MiB) on %s\n", __func__, (long long) n_rows,
-            ggml_type_name(src->type), staging.size() / 1048576.0, ggml_backend_dev_name(dev));
+    LLAMA_LOG_INFO("%s: MTP chain: %lld %s token_embd rows (%s, %.1f MiB) on %s in %.2f ms\n", __func__, (long long) n_rows,
+            ids ? "draft-vocab" : "full-vocab", ggml_type_name(src->type), ggml_nbytes(t) / 1048576.0,
+            ggml_backend_dev_name(dev), (ggml_time_us() - start_us) / 1000.0);
 }
 
 llama_context::graph_cache_entry * llama_context::graph_cache_find(const llama_ubatch & ubatch) {
@@ -3147,9 +3218,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
             } else if (decode_phase == LLAMA_DECODE_PHASE_GENERATION) {
                 phase = LLAMA_KV_STREAM_PHASE_GENERATION;
             }
-            const bool generation = llama_kv_stream_phase_is_generation(phase, ubatch.n_tokens);
-            if (kv_stream_phase_arena.configured && generation && ubatch.n_tokens != cparams.n_seq_max) {
-                LLAMA_LOG_ERROR("%s: phase arena currently supports TG1 without speculative batches\n", __func__);
+            const auto & arena = kv_stream_phase_arena;
+            const bool generation = llama_kv_stream_phase_is_generation(phase, ubatch.n_tokens, n_outputs, arena.verify_max);
+            if (arena.configured && generation &&
+                    (ubatch.n_tokens > arena.verify_max || (ubatch.n_tokens > 1 && n_outputs != ubatch.n_tokens))) {
+                LLAMA_LOG_ERROR("%s: generation batch outside reserved phase arena shapes (%u tokens, %u outputs, max %u)\n",
+                                __func__, ubatch.n_tokens, n_outputs, arena.verify_max);
                 ret = GGML_STATUS_FAILED;
                 return nullptr;
             }
@@ -3158,7 +3232,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return nullptr;
             }
-            (void) active_target.cache->kv_stream_adapt(active_target.n_kv, ubatch.n_tokens);
+            const bool verifying = arena.configured && cparams.n_seq_max == 1 && generation && ubatch.n_tokens > 1;
+            (void) active_target.cache->kv_stream_adapt(active_target.n_kv, ubatch.n_tokens, verifying);
         }
     }
 
@@ -4484,22 +4559,18 @@ void llama_context::output_reorder() {
             assert(sampling.probs_count.size() > 0);
             assert(sampling.candidates_count.size() > 0);
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.logits.data[i0 * n_vocab + k], sampling.logits.data[i1 * n_vocab + k]);
-            }
-
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.probs.data[i0 * n_vocab + k], sampling.probs.data[i1 * n_vocab + k]);
-            }
-
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.candidates.data[i0 * n_vocab + k], sampling.candidates.data[i1 * n_vocab + k]);
-            }
+            // Only the populated prefix moves, including the longer tail when row lengths differ.
+            const auto swap_rows = [&](auto & rows, auto & counts) {
+                const size_t n = std::max(counts[i0], counts[i1]);
+                auto * first = rows.data + i0 * n_vocab;
+                std::swap_ranges(first, first + n, rows.data + i1 * n_vocab);
+                std::swap(counts[i0], counts[i1]);
+            };
+            swap_rows(sampling.logits,     sampling.logits_count);
+            swap_rows(sampling.probs,      sampling.probs_count);
+            swap_rows(sampling.candidates, sampling.candidates_count);
 
             std::swap(sampling.sampled.data[i0], sampling.sampled.data[i1]);
-            std::swap(sampling.logits_count[i0], sampling.logits_count[i1]);
-            std::swap(sampling.probs_count[i0], sampling.probs_count[i1]);
-            std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
         }
     }
 
@@ -6574,6 +6645,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 
 int32_t llama_mtp_chain_support(const llama_context * ctx) {
     return ctx->mtp_chain_support();
+}
+
+void llama_prepare_mtp_chain(llama_context * ctx) {
+    ctx->prepare_mtp_chain();
 }
 
 void llama_set_mtp_chain(llama_context * ctx, int32_t n_steps) {

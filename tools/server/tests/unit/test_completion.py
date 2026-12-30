@@ -795,6 +795,32 @@ def test_n_probs_post_sampling():
             # if the ones we did get already sum to 1.0.
             assert sum(p["prob"] for p in tok["top_probs"]) == pytest.approx(1.0)
 
+def test_backend_token_only_slot_reuse():
+    server.backend_sampling = True
+    server.n_slots = 1
+    server.start()
+
+    tokens = []
+    for n_probs in (0, 4, 0):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "Once upon a time",
+            "backend_sampling": True,
+            "samplers": ["top_k"],
+            "top_k": 40,
+            "seed": 4242,
+            "n_predict": 8,
+            "return_tokens": True,
+            "cache_prompt": False,
+            "post_sampling_probs": True,
+            "n_probs": n_probs,
+        })
+        assert res.status_code == 200
+        tokens.append(res.body["tokens"])
+        probs = res.body.get("completion_probabilities", [])
+        assert len(probs) == (len(tokens[-1]) if n_probs else 0)
+        assert all(row["top_probs"] for row in probs)
+    assert tokens[0] and tokens[0] == tokens[1] == tokens[2]
+
 def test_n_probs_post_backend_sampling():
     """Verify that the same probabilities are returned with and without backend sampling."""
     global server

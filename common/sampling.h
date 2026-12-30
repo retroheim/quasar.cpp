@@ -52,8 +52,8 @@ void                    common_sampler_copy  (const struct common_sampler * src,
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
 
-// Select 0 < k <= n_vocab candidates. The suppressed token IDs must be sorted in ascending order.
-void common_topk_from_logits(const float * logits, int32_t n_vocab, int32_t k, const std::vector<llama_token> & mask, std::vector<llama_token_data> & out);
+// Select 0 < k <= n_vocab candidates. Biases must be sorted by token ID. Only repeated -INFINITY masks may share an ID.
+void common_topk_from_logits(const float * logits, int32_t n_vocab, int32_t k, const std::vector<llama_logit_bias> & biases, std::vector<llama_token_data> & out);
 
 // true if the top k of `shortlist` (the n largest raw logits, in descending order) after `penalties` (which only lower
 // logits) is the same, in entries and order, as the top k of the full vocabulary: no ties among the k + 1 largest

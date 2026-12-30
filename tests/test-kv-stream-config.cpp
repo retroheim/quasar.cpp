@@ -4,6 +4,26 @@
 int main() {
     testing t;
 
+    t.test("streamed KV counts only pages covering the active slots", [](testing & t) {
+        t.assert_equal(0u, llama_kv_stream_page_count(0));
+        t.assert_equal(1u, llama_kv_stream_page_count(1));
+        t.assert_equal(4u, llama_kv_stream_page_count(1024));
+        t.assert_equal(5u, llama_kv_stream_page_count(1025));
+        t.assert_equal(5u, llama_kv_stream_page_count(1280));
+        t.assert_equal(6u, llama_kv_stream_page_count(1281));
+        t.assert_equal(1u << 24, llama_kv_stream_page_count(UINT32_MAX));
+    });
+
+    t.test("decode borrows ring slots only for a complete resident cache", [](testing & t) {
+        t.assert_equal(15u, llama_kv_stream_decode_slots(15, 3, 8, 3));
+        t.assert_equal(7u,  llama_kv_stream_decode_slots(15, 3, 8, 4));
+        t.assert_equal(15u, llama_kv_stream_decode_slots(15, 3, 8, 5));
+        t.assert_equal(4u,  llama_kv_stream_decode_slots(12, 3, 8, 4));
+        t.assert_equal(11u, llama_kv_stream_decode_slots(11, 3, 8, 4));
+        t.assert_equal(8u,  llama_kv_stream_decode_slots(8, 1, 0, 4));
+        t.assert_equal(8u,  llama_kv_stream_decode_slots(8, 1, UINT32_MAX, UINT32_MAX));
+    });
+
     t.test("streaming is opt-in", [](testing & t) {
         llama_kv_stream_config config;
         const auto result = llama_kv_stream_config_validate(config);
@@ -194,6 +214,16 @@ int main() {
         t.assert_true("explicit generation ignores token count",
             llama_kv_stream_phase_is_generation(
                 LLAMA_KV_STREAM_PHASE_GENERATION, 4));
+    });
+
+    t.test("verification uses only measured all-output widths", [](testing & t) {
+        const auto automatic = LLAMA_KV_STREAM_PHASE_AUTOMATIC;
+        t.assert_true("disabled", !llama_kv_stream_phase_is_generation(automatic, 4, 4));
+        t.assert_true("partial draft", llama_kv_stream_phase_is_generation(automatic, 2, 2, 4));
+        t.assert_true("full draft", llama_kv_stream_phase_is_generation(automatic, 4, 4, 4));
+        t.assert_true("over budget", !llama_kv_stream_phase_is_generation(automatic, 5, 5, 4));
+        t.assert_true("prompt tail", !llama_kv_stream_phase_is_generation(automatic, 4, 1, 4));
+        t.assert_true("explicit prompt", !llama_kv_stream_phase_is_generation(LLAMA_KV_STREAM_PHASE_PROMPT, 4, 4, 4));
     });
 
     return t.summary();

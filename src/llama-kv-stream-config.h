@@ -3,6 +3,21 @@
 #include <cstdint>
 #include <string>
 
+constexpr uint32_t LLAMA_KV_STREAM_PAGE_TOKENS = 256;
+
+constexpr uint32_t llama_kv_stream_page_count(uint32_t tokens) {
+    return tokens / LLAMA_KV_STREAM_PAGE_TOKENS + (tokens % LLAMA_KV_STREAM_PAGE_TOKENS != 0);
+}
+
+// Borrow whole rounds of ring slots only if all active layers fit and a full layer can still be staged.
+constexpr uint32_t llama_kv_stream_decode_slots(uint32_t ring, uint32_t resident, uint32_t layers, uint32_t active) {
+    if (active <= resident || layers == 0) {
+        return ring;
+    }
+    const uint64_t extra = uint64_t(active - resident)*layers;
+    return extra + active <= ring ? ring - uint32_t(extra) : ring;
+}
+
 struct llama_kv_stream_config {
     uint64_t arena_bytes         = 0;
     uint64_t minimum_arena_bytes = 0;
@@ -78,4 +93,4 @@ enum llama_kv_stream_phase {
 };
 
 bool llama_kv_stream_phase_is_generation(
-    llama_kv_stream_phase phase, uint32_t batch_tokens);
+    llama_kv_stream_phase phase, uint32_t batch_tokens, uint32_t outputs = 0, uint32_t verify_max = 1);

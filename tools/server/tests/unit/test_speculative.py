@@ -420,6 +420,48 @@ def test_mtp_two_slots_match_single_slot(monkeypatch, n_max: int, p_stop: str, m
         assert all(n_draft < (96 - n_accepted) * n_max // 2 for _, n_draft, n_accepted in alone)
 
 
+def test_mtp_chain_one_active_slot(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLAMA_ARG_N_GPU_LAYERS", "0")
+    monkeypatch.setenv("LLAMA_ARG_N_GPU_LAYERS_DRAFT", "0")
+    monkeypatch.setenv("LLAMA_MTP_DRAFT_HEAD_OFF", "1")
+    monkeypatch.setenv("LLAMA_MTP_CHAIN_GPU_EMBD", "1")
+    # Three verification rows leave room for the sampled token and two draft steps.
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH", "3")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_MIN", "0")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_STOP", "0")
+    log = tmp_path / "chain.jsonl"
+    request = {"prompt": "List three colors.", "id_slot": 1, "n_predict": 12, "ignore_eos": True,
+               "temperature": 0.0, "top_k": 1, "return_tokens": True, "cache_prompt": False}
+    results = []
+    for chain in ("0", "1"):
+        monkeypatch.setenv("LLAMA_MTP_CHAIN", chain)
+        monkeypatch.setenv("LLAMA_MTP_DRAFT_LOG", str(log))
+        server = ServerPreset.small_test()
+        server.n_gpu_layer = 0
+        server.spec_type = "draft-mtp"
+        server.spec_draft_n_max = 3
+        server.kv_unified = True
+        server.fa = "on"
+        # CPU exercises the host fallback. Its one-time lookup decision must precede the first request.
+        startup = tmp_path / "server.log"
+        server.log_path = str(startup)
+        server.debug = True
+        server.start()
+        marker = "MTP chain: no device copy of token_embd"
+        assert startup.read_text().count(marker) == int(chain)
+        res = server.make_request("POST", "/completion", data=request)
+        server.stop()
+        assert startup.read_text().count(marker) == int(chain)
+        assert res.status_code == 200 and res.body["id_slot"] == 1
+        rows = [json.loads(line) for line in log.read_text().splitlines() if line]
+        log.unlink()
+        drafts = [r for r in rows if "c" in r]
+        assert any(r.get("chain") for r in drafts) == (chain == "1")
+        assert drafts and max(r["d"] for r in drafts) == 1
+        results.append((res.body["tokens"], [(r["pos"], r["c"][0][0]) for r in drafts]))
+    assert results[0] == results[1]
+
+
 def test_mtp_with_ngram_copies_matches_plain(monkeypatch):
     # copies of up to 15 tokens next to MTP drafts of up to 7, one and two active slots: same tokens as without drafts
     text = " ".join(f"item {i} is {c}," for i, c in enumerate(["red", "green", "blue", "black", "white", "brown"]))

@@ -5244,11 +5244,12 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    // DSpark reserve graphs can expose fewer draft rows than the output budget
-    const int64_t pad_rows =
-        res->t_dspark_greedy.empty() ? 1 : std::max<int64_t>(1, int64_t(n_rows) - res->t_logits->ne[1]);
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, pad_rows, 0, 0);
+    // Inactive chains use row zero. Only empty outputs and short reserve graphs need padding.
+    ggml_tensor * logits_t = res->t_logits;
+    const int64_t missing = std::max<int64_t>(1, n_rows) - logits_t->ne[1];
+    if (missing > 0) {
+        logits_t = ggml_pad(ctx0, logits_t, 0, missing, 0, 0);
+    }
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {

@@ -1100,8 +1100,6 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
     ggml_tensor * out_all    = chain_inp->out_idx;
     res->add_input(std::move(chain_inp));
 
-    // token embeddings: the host table for the ubatch's own tokens (catch-up tokens need not be in the draft
-    // vocabulary), the draft-vocab device copy (row k = token draft_head_ids[k]) for the argmax tokens
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
     const llama_hadamard_transform * inv = nullptr;
     if (hdmd) {
@@ -1133,13 +1131,15 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
     if (!logged) {
         logged = true;
         LLAMA_LOG_INFO("%s: MTP chain graph (%lld steps, %s, %s token lookups)\n", __func__, (long long) n_steps,
-                use_draft_head ? "draft head" : "full head", use_draft_head && mtp_chain_embd ? "device" : "host");
+                use_draft_head ? "draft head" : "full head", mtp_chain_embd ? "device" : "model");
     }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    ggml_tensor * tok_rows = ggml_get_rows(ctx0, tok_embd_w, ggml_view_1d(ctx0, tokens_all, n_lead, 0));
+    // Catch-up tokens can be outside a trimmed draft vocabulary.
+    ggml_tensor * lead_table = mtp_chain_embd && !use_draft_head ? mtp_chain_embd : tok_embd_w;
+    ggml_tensor * tok_rows = ggml_get_rows(ctx0, lead_table, ggml_view_1d(ctx0, tokens_all, n_lead, 0));
     ggml_tensor * h_embd   = ggml_view_2d(ctx0, h_all, h_all->ne[0], n_lead, h_all->nb[1], 0);
     ggml_tensor * k_all    = inp_attn->get_k_idxs();
     ggml_tensor * v_all    = (tight & 8) && !kvc->is_v_trans() ? k_all : inp_attn->get_v_idxs();
@@ -1157,7 +1157,7 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         }
     }
     if (tight & 1) {
-        ggml_build_forward_expand(gf, tok_rows);  // the host-table lookup first: one host split, then one device split
+        ggml_build_forward_expand(gf, tok_rows);
     }
     if (dev) {
         // whole-tensor copies (a device memcpy each), pinned to the device so their views need no upload
@@ -1351,7 +1351,7 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
 
         // next step's inputs: this step's draft token and output row
         ggml_tensor * e;
-        if (use_draft_head && mtp_chain_embd) {
+        if (mtp_chain_embd) {
             e = ggml_get_rows(ctx0, mtp_chain_embd, best);
         } else if (use_draft_head) {
             ggml_tensor * ids = layer.nextn.draft_head_ids;

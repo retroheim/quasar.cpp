@@ -423,6 +423,7 @@ struct server_slot {
     json json_schema;
 
     common_sampler_ptr smpl;
+    bool backend_token_only = false;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -486,6 +487,7 @@ struct server_slot {
 
         n_predict_max = -1;
 
+        backend_token_only = false;
         llama_set_sampler(ctx_tgt, id, nullptr);
 
         // clear alora start
@@ -2422,7 +2424,10 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                auto * chain = common_sampler_get(slot.smpl.get());
+                const bool token_only = task.params.sampling.n_probs == 0 && !slot.can_speculate();
+                llama_sampler_chain_set_token_only(chain, token_only);
+                slot.backend_token_only = llama_set_sampler(ctx_tgt, slot.id, chain) && token_only;
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
@@ -5412,7 +5417,14 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                id = slot.backend_token_only ? llama_get_sampled_token_ith(slot.ctx_tgt, tok_idx) : LLAMA_TOKEN_NULL;
+                if (id == LLAMA_TOKEN_NULL) {
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                } else if (id < 0 || id >= llama_vocab_n_tokens(vocab)) {
+                    send_error(slot, "Backend sampled an invalid token ID", ERROR_TYPE_SERVER);
+                    slot.release();
+                    return;
+                }
             }
 
             slot.i_batch = -1;

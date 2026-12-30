@@ -155,7 +155,7 @@ static void test_random() {
     assert(n_exact > 5000 && n_refused > 0);
 }
 
-static void test_masked_topk() {
+static void test_biased_topk() {
     std::mt19937 rng(42);
     for (const int n : { 2, 33, 72, 257, 4096 }) {
         std::vector<float> logits(n);
@@ -175,15 +175,20 @@ static void test_masked_topk() {
                 }
                 std::sort(mask.begin(), mask.end());
 
-                auto masked = logits;
-                for (const auto id : mask) {
+                std::vector<llama_logit_bias> biases;
+                auto biased = logits;
+                for (size_t i = 0; i < mask.size(); ++i) {
+                    const auto id = mask[i];
+                    const bool repeated = (i > 0 && mask[i - 1] == id) || (i + 1 < mask.size() && mask[i + 1] == id);
+                    const float bias = trial % 2 == 0 || repeated ? -INFINITY : float(int(rng() % 17) - 8);
+                    biases.push_back({ id, bias });
                     if (id >= 0 && id < n) {
-                        masked[id] = -INFINITY;
+                        biased[id] += bias;
                     }
                 }
                 std::vector<llama_token_data> expected, actual;
-                common_topk_from_logits(masked.data(), n, k, {}, expected);
-                common_topk_from_logits(logits.data(), n, k, mask, actual);
+                common_topk_from_logits(biased.data(), n, k, {}, expected);
+                common_topk_from_logits(logits.data(), n, k, biases, actual);
                 assert(actual.size() == size_t(k));
                 for (int i = 0; i < k; ++i) {
                     assert(actual[i].id == expected[i].id);
@@ -195,7 +200,7 @@ static void test_masked_topk() {
 }
 
 int main() {
-    test_masked_topk();
+    test_biased_topk();
     test_review_case();
     test_no_tie_is_fast();
     test_random();
