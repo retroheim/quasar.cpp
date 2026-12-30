@@ -459,14 +459,17 @@ def test_mtp_chain_one_active_slot(monkeypatch, tmp_path):
         server.debug = True
         server.start()
         marker = "MTP chain: no device copy of token_embd"
-        assert startup.read_text().count(marker) == int(chain)
-        res = server.make_request("POST", "/completion", data=request)
-        if eager:
-            repeat = server.make_request("POST", "/completion", data=request)
-        server.stop()
+        try:
+            assert startup.read_text().count(marker) == int(chain)
+            res = server.make_request("POST", "/completion", data=request)
+            if eager:
+                repeat = server.make_request("POST", "/completion", data=request)
+            # Windows can terminate the server without flushing its C streams.
+            rows = [json.loads(line) for line in log.read_text().splitlines() if line]
+        finally:
+            server.stop()
         assert startup.read_text().count(marker) == int(chain)
         assert res.status_code == 200 and res.body["id_slot"] == 1
-        rows = [json.loads(line) for line in log.read_text().splitlines() if line]
         log.unlink()
         if eager:
             # A fresh prompt on a reused slot must start with the same draft state.

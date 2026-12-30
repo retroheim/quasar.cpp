@@ -90,6 +90,8 @@ The default direct path keeps partial sums for single-query F16 decode. During v
 
 Streamed Q8_0/Q8_0 rounds the active length to 256-token pages. For example, 1,267 occupied slots need five pages. Resident GPU attention normally rounds to 1,024 tokens, which would use eight pages here.
 
+Streamed contexts use a dense attention mask in physical cache order. After a rollback or cell removal, a compact row list can skip holes that the partial attention kernels still read.
+
 F16/F16 keeps the original padded length to preserve the reduction order. For masked attention on a single stream, the host reports the end of the highest occupied cell after applying the batch. CUDA copies rows below that bound and zeroes the padded tail on the device. It keeps holes below the bound and falls back to a full copy if the bound is unavailable or excludes a modified row. This reduces transfers without shrinking the allocated cache.
 
 On entering generation and when the active cache grows to a new page count, the phase arena can use spare transfer slots to make the whole active cache resident. This applies to direct attention when there is still room to stage a complete layer. If the active cache grows beyond that capacity, the arena restores its planned ring size without moving the compute slice. The arena remembers the largest page count in the current generation phase so a speculative rollback does not repeatedly invalidate resident copies. A fixed ring setting disables this adjustment.

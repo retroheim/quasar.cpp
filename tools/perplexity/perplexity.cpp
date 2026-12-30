@@ -848,7 +848,7 @@ static void compute_logprobs(const float * batch_logits, int n_vocab, std::vecto
     }
 }
 
-static void hellaswag_score(llama_context * ctx, const common_params & params) {
+static bool hellaswag_score(llama_context * ctx, const common_params & params) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
@@ -877,9 +877,9 @@ static void hellaswag_score(llama_context * ctx, const common_params & params) {
         prompt_lines.push_back(line);
     }
 
-    if (prompt_lines.size() % 6 != 0) {
-        LOG_ERR("%s : number of lines in prompt not a multiple of 6.\n", __func__);
-        return;
+    if (prompt_lines.empty() || prompt_lines.size() % 6 != 0) {
+        LOG_ERR("%s : expected six lines per task.\n", __func__);
+        return false;
     }
 
     size_t hs_task_count = prompt_lines.size()/6;
@@ -929,7 +929,12 @@ static void hellaswag_score(llama_context * ctx, const common_params & params) {
         }
 
         hs_cur.context = prompt_lines[idx*6];
-        hs_cur.gold_ending_idx = std::stoi( prompt_lines[idx*6+1] );
+        const auto & label = prompt_lines[idx*6+1];
+        if (label.empty() || label[0] < '0' || label[0] > '3' || label.find_first_not_of(" \t\r", 1) != std::string::npos) {
+            LOG_ERR("%s : invalid label for task %zu\n", __func__, i);
+            return false;
+        }
+        hs_cur.gold_ending_idx = label[0] - '0';
         for (size_t j = 0; j < 4; j++) {
             hs_cur.ending[j] = prompt_lines[idx*6+2+j];
             hs_cur.seq_tokens[j] = common_tokenize(ctx, hs_cur.context + " " + hs_cur.ending[j], true);
@@ -937,13 +942,19 @@ static void hellaswag_score(llama_context * ctx, const common_params & params) {
 
         // determine the common prefix of the endings
         hs_cur.common_prefix = 0;
-        for (size_t k = 0; k < hs_cur.seq_tokens[0].size(); k++) {
+        const size_t shortest = std::min({hs_cur.seq_tokens[0].size(), hs_cur.seq_tokens[1].size(),
+                                          hs_cur.seq_tokens[2].size(), hs_cur.seq_tokens[3].size()});
+        for (size_t k = 0; k < shortest; k++) {
             if (hs_cur.seq_tokens[0][k] != hs_cur.seq_tokens[1][k] ||
                 hs_cur.seq_tokens[0][k] != hs_cur.seq_tokens[2][k] ||
                 hs_cur.seq_tokens[0][k] != hs_cur.seq_tokens[3][k]) {
                 break;
             }
             hs_cur.common_prefix++;
+        }
+        if (hs_cur.common_prefix == 0 || hs_cur.common_prefix == shortest) {
+            LOG_ERR("%s : task %zu needs a shared prefix and at least one token per ending after it\n", __func__, i);
+            return false;
         }
         hs_cur.required_tokens = hs_cur.common_prefix +
             hs_cur.seq_tokens[0].size() - hs_cur.common_prefix +
@@ -1031,7 +1042,7 @@ static void hellaswag_score(llama_context * ctx, const common_params & params) {
 
         if (i0 == i1) {
             LOG_ERR("%s : task %zu does not fit in the context window (requires %zu tokens)\n", __func__, i0, hs_data[i0].required_tokens);
-            return;
+            return false;
         }
 
         llama_memory_clear(llama_get_memory(ctx), true);
@@ -1039,7 +1050,7 @@ static void hellaswag_score(llama_context * ctx, const common_params & params) {
         // decode all tasks [i0, i1)
         if (!decode_helper(ctx, batch, batch_logits, n_batch, n_vocab)) {
             LOG_ERR("%s: llama_decode() failed\n", __func__);
-            return;
+            return false;
         }
 
         // Compute log-probs in parallel
@@ -1076,6 +1087,10 @@ static void hellaswag_score(llama_context * ctx, const common_params & params) {
                     hs_cur.ending_logprob_count[s]++;
                 }
                 hs_cur.ending_logprob[s] /= hs_cur.ending_logprob_count[s];
+                if (!std::isfinite(hs_cur.ending_logprob[s])) {
+                    LOG_ERR("%s : non-finite score for task %zu ending %d\n", __func__, i, s);
+                    return false;
+                }
             }
 
             // Find the ending with maximum logprob
@@ -1118,6 +1133,7 @@ static void hellaswag_score(llama_context * ctx, const common_params & params) {
 
 
     LOG("\n");
+    return true;
 }
 
 struct winogrande_entry {
@@ -2249,7 +2265,7 @@ int llama_perplexity(int argc, char ** argv) {
     bool success = true;
     struct results_perplexity results;
     if (params.hellaswag) {
-        hellaswag_score(ctx, params);
+        success = hellaswag_score(ctx, params);
     } else if (params.winogrande) {
         success = winogrande_score(ctx, params);
     } else if (params.multiple_choice) {

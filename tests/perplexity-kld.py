@@ -25,6 +25,14 @@ class ReferenceTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def test_hellaswag_endings(self):
+        prompt = "The cat\n0\nsat down\nran\nslept\njumped\n"
+        self.assertIn("acc_norm", self.run_tool("--hellaswag", "-p", prompt))
+        for endings in ("sat\nsat\nsat\nsat", "sat down\nsat\nsat still\nsat up"):
+            log = self.run_tool("--hellaswag", "-p", "The cat\n0\n" + endings, success=False)
+            self.assertIn("at least one token per ending", log)
+        self.assertIn("invalid label", self.run_tool("--hellaswag", "-p", prompt.replace("0", "4"), success=False))
+
     def test_winogrande_choice_order(self):
         prompt = ("0,The _ sat.,cat,dog,1\n"
                   "1,The _ sat.,dog,cat,2\n"

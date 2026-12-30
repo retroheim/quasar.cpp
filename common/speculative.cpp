@@ -2860,6 +2860,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // the chain reads back token ids only: no candidate list or probabilities (p logged as -1)
                 fprintf(lf, "{\"pos\": %d, \"d\": %d, \"c\": [[%d, -1.0]], \"stop\": 0, \"chain\": 1}\n",
                         (int) (dp.pos0 + j + 1), j, (int) id);
+                fflush(lf);
             }
             if (id < 0 || id >= n_vocab) {
                 SPC_ERR("chained draft id %d out of vocab (step %d) - dropping the rest\n", (int) id, j);
@@ -3398,6 +3399,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         fprintf(lf, "%s[%d, %.4f]", k ? ", " : "", cur_p->data[k].id, cur_p->data[k].p);
                     }
                     fprintf(lf, "], \"stop\": %d}\n", spec_below_p_min(cur_p, params.p_min) ? 1 : 0);
+                    fflush(lf);
                 }
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;

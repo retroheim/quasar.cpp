@@ -1224,7 +1224,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
     // the fallback attends to the whole unified cache with a dense mask
     if (cparams.auto_fkvr) {
-        cparams.fused_kv_rows = cparams.flash_attn;
+        // Streamed partial attention reads physical rows, so its mask must preserve holes in the cache.
+        cparams.fused_kv_rows = cparams.flash_attn && !(memory && memory->has_kv_stream_targets());
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
     }

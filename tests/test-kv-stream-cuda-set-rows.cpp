@@ -87,8 +87,9 @@ int main() {
     const auto pairs = "," + cuda_fa_quants() + ",";
     const bool direct_built = pairs == ",all,";
     const auto native_pair = [&](ggml_type k, ggml_type v) {
-        return direct_built || (k == v && ((k == GGML_TYPE_F16 && pairs.find(",f16-f16,") != std::string::npos) ||
-                                          (k == GGML_TYPE_Q8_0 && pairs.find(",q8_0-q8_0,") != std::string::npos)));
+        // CMake includes F16/F16 even when FA_QUANTS lists only additional pairs.
+        return direct_built || (k == v && (k == GGML_TYPE_F16 ||
+                (k == GGML_TYPE_Q8_0 && pairs.find(",q8_0-q8_0,") != std::string::npos)));
     };
 
     t.test("KV stream quant types are classified", [](testing & t) {
