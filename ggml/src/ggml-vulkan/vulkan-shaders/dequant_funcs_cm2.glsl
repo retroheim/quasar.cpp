@@ -1556,6 +1556,134 @@ f16vec4 dequantFuncTURBO4_0_v(const in decodeBufTURBO4_0 bl, const in uint block
     return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
 }
 
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO5_0 {
+   block_turbo5_0 block;
+};
+
+float16_t dequantFuncTURBO5_0(const in decodeBufTURBO5_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float centroids[32] = float[32](
+        -0.288236, -0.237892, -0.204892, -0.179348,
+        -0.158003, -0.139353, -0.122569, -0.107141,
+        -0.092730, -0.079097, -0.066064, -0.053491,
+        -0.041269, -0.029304, -0.017515, -0.005827,
+         0.005827,  0.017515,  0.029304,  0.041269,
+         0.053491,  0.066064,  0.079097,  0.092730,
+         0.107141,  0.122569,  0.139353,  0.158003,
+         0.179348,  0.204892,  0.237892,  0.288236
+    );
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    const uint mag = (uint(bl.block.qs[j / 2]) >> ((j % 2) * 4)) & 0xFu;
+    const uint neg = (uint(bl.block.qh[j / 8]) >> (j % 8)) & 0x1u;
+    const uint idx = (mag ^ (neg * 0xFu)) | ((neg ^ 1u) << 4u);
+
+    return float16_t(centroids[idx] * norm);
+}
+
+f16vec4 dequantFuncTURBO5_0_v(const in decodeBufTURBO5_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float centroids[32] = float[32](
+        -0.288236, -0.237892, -0.204892, -0.179348,
+        -0.158003, -0.139353, -0.122569, -0.107141,
+        -0.092730, -0.079097, -0.066064, -0.053491,
+        -0.041269, -0.029304, -0.017515, -0.005827,
+         0.005827,  0.017515,  0.029304,  0.041269,
+         0.053491,  0.066064,  0.079097,  0.092730,
+         0.107141,  0.122569,  0.139353,  0.158003,
+         0.179348,  0.204892,  0.237892,  0.288236
+    );
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    const uint b0 = uint(bl.block.qs[j / 2    ]);
+    const uint b1 = uint(bl.block.qs[j / 2 + 1]);
+    const uint qh = uint(bl.block.qh[j / 8    ]);
+    const uint base = j & 0x7u;
+
+    const uint m0 = (b0     ) & 0xFu; const uint n0 = (qh >> (base     )) & 0x1u;
+    const uint m1 = (b0 >> 4) & 0xFu; const uint n1 = (qh >> (base + 1u)) & 0x1u;
+    const uint m2 = (b1     ) & 0xFu; const uint n2 = (qh >> (base + 2u)) & 0x1u;
+    const uint m3 = (b1 >> 4) & 0xFu; const uint n3 = (qh >> (base + 3u)) & 0x1u;
+
+    const uint i0 = (m0 ^ (n0 * 0xFu)) | ((n0 ^ 1u) << 4u);
+    const uint i1 = (m1 ^ (n1 * 0xFu)) | ((n1 ^ 1u) << 4u);
+    const uint i2 = (m2 ^ (n2 * 0xFu)) | ((n2 ^ 1u) << 4u);
+    const uint i3 = (m3 ^ (n3 * 0xFu)) | ((n3 ^ 1u) << 4u);
+
+    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
+}
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO6_0 {
+   block_turbo6_0 block;
+};
+
+float16_t dequantFuncTURBO6_0(const in decodeBufTURBO6_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float centroids[64] = float[64](
+        -0.330935, -0.286417, -0.257865, -0.236198,
+        -0.218435, -0.203203, -0.189753, -0.177626,
+        -0.166522, -0.156230, -0.146600, -0.137517,
+        -0.128895, -0.120663, -0.112765, -0.105157,
+        -0.097801, -0.090663, -0.083717, -0.076940,
+        -0.070310, -0.063809, -0.057422, -0.051133,
+        -0.044929, -0.038798, -0.032729, -0.026710,
+        -0.020733, -0.014787, -0.008863, -0.002953,
+         0.002953,  0.008863,  0.014787,  0.020733,
+         0.026710,  0.032729,  0.038798,  0.044929,
+         0.051133,  0.057422,  0.063809,  0.070310,
+         0.076940,  0.083717,  0.090663,  0.097801,
+         0.105157,  0.112765,  0.120663,  0.128895,
+         0.137517,  0.146600,  0.156230,  0.166522,
+         0.177626,  0.189753,  0.203203,  0.218435,
+         0.236198,  0.257865,  0.286417,  0.330935
+    );
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    const uint lo = (uint(bl.block.qs[j / 2]) >> ((j % 2) * 4)) & 0xFu;
+    const uint hi = (uint(bl.block.qh[j / 4]) >> ((j % 4) * 2)) & 0x3u;
+    const uint idx = lo | (hi << 4u);
+
+    return float16_t(centroids[idx] * norm);
+}
+
+f16vec4 dequantFuncTURBO6_0_v(const in decodeBufTURBO6_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float centroids[64] = float[64](
+        -0.330935, -0.286417, -0.257865, -0.236198,
+        -0.218435, -0.203203, -0.189753, -0.177626,
+        -0.166522, -0.156230, -0.146600, -0.137517,
+        -0.128895, -0.120663, -0.112765, -0.105157,
+        -0.097801, -0.090663, -0.083717, -0.076940,
+        -0.070310, -0.063809, -0.057422, -0.051133,
+        -0.044929, -0.038798, -0.032729, -0.026710,
+        -0.020733, -0.014787, -0.008863, -0.002953,
+         0.002953,  0.008863,  0.014787,  0.020733,
+         0.026710,  0.032729,  0.038798,  0.044929,
+         0.051133,  0.057422,  0.063809,  0.070310,
+         0.076940,  0.083717,  0.090663,  0.097801,
+         0.105157,  0.112765,  0.120663,  0.128895,
+         0.137517,  0.146600,  0.156230,  0.166522,
+         0.177626,  0.189753,  0.203203,  0.218435,
+         0.236198,  0.257865,  0.286417,  0.330935
+    );
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    const uint b0 = uint(bl.block.qs[j / 2    ]);
+    const uint b1 = uint(bl.block.qs[j / 2 + 1]);
+    const uint qh = uint(bl.block.qh[j / 4    ]);
+
+    const uint i0 = ((b0     ) & 0xFu) | (((qh     ) & 0x3u) << 4u);
+    const uint i1 = ((b0 >> 4) & 0xFu) | (((qh >> 2) & 0x3u) << 4u);
+    const uint i2 = ((b1     ) & 0xFu) | (((qh >> 4) & 0x3u) << 4u);
+    const uint i3 = ((b1 >> 4) & 0xFu) | (((qh >> 6) & 0x3u) << 4u);
+
+    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
+}
+
 #if defined(DATA_A_F8_E4M3)
 layout(buffer_reference, std430, buffer_reference_align = 1) buffer decodeBufF8_E4M3 {
    uint8_t block;

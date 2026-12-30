@@ -960,6 +960,138 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_TURBO5_0)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    // 5-bit centroids, must match CENTROIDS_5BIT in ggml/src/ggml-turbo-quant.c
+    const float centroids[32] = float[32](
+        -0.288236, -0.237892, -0.204892, -0.179348,
+        -0.158003, -0.139353, -0.122569, -0.107141,
+        -0.092730, -0.079097, -0.066064, -0.053491,
+        -0.041269, -0.029304, -0.017515, -0.005827,
+         0.005827,  0.017515,  0.029304,  0.041269,
+         0.053491,  0.066064,  0.079097,  0.092730,
+         0.107141,  0.122569,  0.139353,  0.158003,
+         0.179348,  0.204892,  0.237892,  0.288236
+    );
+
+    const uint j0 = iqs;
+    const uint j1 = iqs + 1;
+
+    const uint m0 = (uint(data_a[a_offset + ib].qs[j0 / 2]) >> ((j0 % 2) * 4)) & 0xFu;
+    const uint n0 = (uint(data_a[a_offset + ib].qh[j0 / 8]) >> (j0 % 8)) & 0x1u;
+    const uint idx0 = (m0 ^ (n0 * 0xFu)) | ((n0 ^ 1u) << 4u);
+
+    const uint m1 = (uint(data_a[a_offset + ib].qs[j1 / 2]) >> ((j1 % 2) * 4)) & 0xFu;
+    const uint n1 = (uint(data_a[a_offset + ib].qh[j1 / 8]) >> (j1 % 8)) & 0x1u;
+    const uint idx1 = (m1 ^ (n1 * 0xFu)) | ((n1 ^ 1u) << 4u);
+
+    return vec2(centroids[idx0], centroids[idx1]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const float centroids[32] = float[32](
+        -0.288236, -0.237892, -0.204892, -0.179348,
+        -0.158003, -0.139353, -0.122569, -0.107141,
+        -0.092730, -0.079097, -0.066064, -0.053491,
+        -0.041269, -0.029304, -0.017515, -0.005827,
+         0.005827,  0.017515,  0.029304,  0.041269,
+         0.053491,  0.066064,  0.079097,  0.092730,
+         0.107141,  0.122569,  0.139353,  0.158003,
+         0.179348,  0.204892,  0.237892,  0.288236
+    );
+
+    const uint b0 = uint(data_a[a_offset + ib].qs[iqs / 2    ]);
+    const uint b1 = uint(data_a[a_offset + ib].qs[iqs / 2 + 1]);
+    const uint qh = uint(data_a[a_offset + ib].qh[iqs / 8    ]);
+    const uint base = iqs & 0x7u;
+
+    const uint m0 = (b0     ) & 0xFu; const uint n0 = (qh >> (base     )) & 0x1u;
+    const uint m1 = (b0 >> 4) & 0xFu; const uint n1 = (qh >> (base + 1u)) & 0x1u;
+    const uint m2 = (b1     ) & 0xFu; const uint n2 = (qh >> (base + 2u)) & 0x1u;
+    const uint m3 = (b1 >> 4) & 0xFu; const uint n3 = (qh >> (base + 3u)) & 0x1u;
+
+    const uint idx0 = (m0 ^ (n0 * 0xFu)) | ((n0 ^ 1u) << 4u);
+    const uint idx1 = (m1 ^ (n1 * 0xFu)) | ((n1 ^ 1u) << 4u);
+    const uint idx2 = (m2 ^ (n2 * 0xFu)) | ((n2 ^ 1u) << 4u);
+    const uint idx3 = (m3 ^ (n3 * 0xFu)) | ((n3 ^ 1u) << 4u);
+
+    return vec4(centroids[idx0], centroids[idx1], centroids[idx2], centroids[idx3]);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].norm), 0);
+}
+#endif
+
+#if defined(DATA_A_TURBO6_0)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    // 6-bit centroids, must match CENTROIDS_6BIT in ggml/src/ggml-turbo-quant.c
+    const float centroids[64] = float[64](
+        -0.330935, -0.286417, -0.257865, -0.236198,
+        -0.218435, -0.203203, -0.189753, -0.177626,
+        -0.166522, -0.156230, -0.146600, -0.137517,
+        -0.128895, -0.120663, -0.112765, -0.105157,
+        -0.097801, -0.090663, -0.083717, -0.076940,
+        -0.070310, -0.063809, -0.057422, -0.051133,
+        -0.044929, -0.038798, -0.032729, -0.026710,
+        -0.020733, -0.014787, -0.008863, -0.002953,
+         0.002953,  0.008863,  0.014787,  0.020733,
+         0.026710,  0.032729,  0.038798,  0.044929,
+         0.051133,  0.057422,  0.063809,  0.070310,
+         0.076940,  0.083717,  0.090663,  0.097801,
+         0.105157,  0.112765,  0.120663,  0.128895,
+         0.137517,  0.146600,  0.156230,  0.166522,
+         0.177626,  0.189753,  0.203203,  0.218435,
+         0.236198,  0.257865,  0.286417,  0.330935
+    );
+
+    const uint j0 = iqs;
+    const uint j1 = iqs + 1;
+
+    const uint lo0 = (uint(data_a[a_offset + ib].qs[j0 / 2]) >> ((j0 % 2) * 4)) & 0xFu;
+    const uint hi0 = (uint(data_a[a_offset + ib].qh[j0 / 4]) >> ((j0 % 4) * 2)) & 0x3u;
+    const uint idx0 = lo0 | (hi0 << 4u);
+
+    const uint lo1 = (uint(data_a[a_offset + ib].qs[j1 / 2]) >> ((j1 % 2) * 4)) & 0xFu;
+    const uint hi1 = (uint(data_a[a_offset + ib].qh[j1 / 4]) >> ((j1 % 4) * 2)) & 0x3u;
+    const uint idx1 = lo1 | (hi1 << 4u);
+
+    return vec2(centroids[idx0], centroids[idx1]);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const float centroids[64] = float[64](
+        -0.330935, -0.286417, -0.257865, -0.236198,
+        -0.218435, -0.203203, -0.189753, -0.177626,
+        -0.166522, -0.156230, -0.146600, -0.137517,
+        -0.128895, -0.120663, -0.112765, -0.105157,
+        -0.097801, -0.090663, -0.083717, -0.076940,
+        -0.070310, -0.063809, -0.057422, -0.051133,
+        -0.044929, -0.038798, -0.032729, -0.026710,
+        -0.020733, -0.014787, -0.008863, -0.002953,
+         0.002953,  0.008863,  0.014787,  0.020733,
+         0.026710,  0.032729,  0.038798,  0.044929,
+         0.051133,  0.057422,  0.063809,  0.070310,
+         0.076940,  0.083717,  0.090663,  0.097801,
+         0.105157,  0.112765,  0.120663,  0.128895,
+         0.137517,  0.146600,  0.156230,  0.166522,
+         0.177626,  0.189753,  0.203203,  0.218435,
+         0.236198,  0.257865,  0.286417,  0.330935
+    );
+
+    const uint b0 = uint(data_a[a_offset + ib].qs[iqs / 2    ]);
+    const uint b1 = uint(data_a[a_offset + ib].qs[iqs / 2 + 1]);
+    const uint qh = uint(data_a[a_offset + ib].qh[iqs / 4    ]);
+
+    const uint idx0 = ((b0     ) & 0xFu) | (((qh     ) & 0x3u) << 4u);
+    const uint idx1 = ((b0 >> 4) & 0xFu) | (((qh >> 2) & 0x3u) << 4u);
+    const uint idx2 = ((b1     ) & 0xFu) | (((qh >> 4) & 0x3u) << 4u);
+    const uint idx3 = ((b1 >> 4) & 0xFu) | (((qh >> 6) & 0x3u) << 4u);
+
+    return vec4(centroids[idx0], centroids[idx1], centroids[idx2], centroids[idx3]);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].norm), 0);
+}
+#endif
+
 #if defined(DATA_A_TQ3_1S)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     // TQ3_1S: 8-level Lloyd-Max centroids for N(0,1). ASYMMETRIC -- must match

@@ -20,7 +20,7 @@ corresponding model-weight quantization types are `TQ3_1S` (45) and `TQ4_1S`
 
 ## Usage
 
-F16 remains the default for both caches. When KV memory limits context length, Quasar recommends `--turbo-kv` for compatible CPU and CUDA models. It selects Turbo6 keys and Turbo4 values.
+F16 remains the default for both caches. When KV memory limits context length, Quasar recommends `--turbo-kv` for compatible CPU, CUDA, and Vulkan models. It selects Turbo6 keys and Turbo4 values.
 
 ```bash
 llama-cli -m model.gguf -c 8192 -ngl 99 --turbo-kv
@@ -71,10 +71,11 @@ K rewritten to `q8_0` by the auto-asymmetric rule on models with GQA ratio 6 or
 more. On Qwen2.5-0.5B (GQA 7:1) `turbo6` K gives about 22 PPL and `turbo5` K
 about 32 against 8.0 for `f16`, while `turbo6` V is within noise of `f16`.
 
-Kernels exist on the CPU and CUDA backends (HIP builds the same CUDA kernels).
-Metal, Vulkan and SYCL have no `SET_ROWS` kernel for these types, so on those
+Kernels exist on the CPU, CUDA (HIP builds the same CUDA kernels), and Vulkan
+backends. Metal and SYCL have no `SET_ROWS` kernel for these types, so on those
 backends context creation fails with an error unless the KV cache is kept in
-host memory (`-nkvo`). `GET_ROWS` is not implemented for any turbo type. The
+host memory (`-nkvo`). On CPU and CUDA, `GET_ROWS` is not implemented for any
+turbo type (Vulkan implements `get_rows` for `turbo2`–`turbo6`). The
 blocks hold 128 values; head dims that are not a multiple of 128 are zero-padded
 up to one, as for the other turbo types.
 

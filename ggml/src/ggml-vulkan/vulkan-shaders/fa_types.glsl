@@ -20,6 +20,8 @@ uint fa_block_elems(uint ty) {
         case GGML_TYPE_TURBO2_0: return uint(QUANT_K_TURBO2_0);
         case GGML_TYPE_TURBO3_0: return uint(QUANT_K_TURBO3_0);
         case GGML_TYPE_TURBO4_0: return uint(QUANT_K_TURBO4_0);
+        case GGML_TYPE_TURBO5_0: return uint(QUANT_K_TURBO5_0);
+        case GGML_TYPE_TURBO6_0: return uint(QUANT_K_TURBO6_0);
         case GGML_TYPE_PQ2_0M: return uint(QUANT_K_PQ2_0M);
         default:           return 1u;
     }

@@ -50,6 +50,10 @@ layout (binding = 1, std430) restrict readonly buffer K_PACKED_TURBO3_0 { block_
 layout (binding = 2, std430) restrict readonly buffer V_PACKED_TURBO3_0 { block_turbo3_0 data[]; } v_packed_turbo3_0;
 layout (binding = 1, std430) restrict readonly buffer K_PACKED_TURBO4_0 { block_turbo4_0 data[]; } k_packed_turbo4_0;
 layout (binding = 2, std430) restrict readonly buffer V_PACKED_TURBO4_0 { block_turbo4_0 data[]; } v_packed_turbo4_0;
+layout (binding = 1, std430) restrict readonly buffer K_PACKED_TURBO5_0 { block_turbo5_0 data[]; } k_packed_turbo5_0;
+layout (binding = 2, std430) restrict readonly buffer V_PACKED_TURBO5_0 { block_turbo5_0 data[]; } v_packed_turbo5_0;
+layout (binding = 1, std430) restrict readonly buffer K_PACKED_TURBO6_0 { block_turbo6_0 data[]; } k_packed_turbo6_0;
+layout (binding = 2, std430) restrict readonly buffer V_PACKED_TURBO6_0 { block_turbo6_0 data[]; } v_packed_turbo6_0;
 
 // Q4_1 and Q5_1 packed32 views: aliased to the same memory as the packed16
 // views, used by the MMQ K-side hot path for fast 4-uint loads.
@@ -185,6 +189,63 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
     return FLOAT_TYPE(norm) * FLOAT_TYPEV4(c[i0], c[i1], c[i2], c[i3]);                           \
 }
 
+// TurboQuant5 dequant: 5-bit sign-magnitude (4-bit magnitude nibble in qs, sign bit in qh).
+#define FA_DEQUANT4_TURBO5_0(BUF) {                                                               \
+    const float c[32] = float[32](                                                                \
+        -0.288236, -0.237892, -0.204892, -0.179348,                                               \
+        -0.158003, -0.139353, -0.122569, -0.107141,                                               \
+        -0.092730, -0.079097, -0.066064, -0.053491,                                               \
+        -0.041269, -0.029304, -0.017515, -0.005827,                                               \
+         0.005827,  0.017515,  0.029304,  0.041269,                                               \
+         0.053491,  0.066064,  0.079097,  0.092730,                                               \
+         0.107141,  0.122569,  0.139353,  0.158003,                                               \
+         0.179348,  0.204892,  0.237892,  0.288236);                                              \
+    const float norm = float(BUF.data[a_offset + ib].norm);                                       \
+    const uint b0 = uint(BUF.data[a_offset + ib].qs[iqs / 2    ]);                                \
+    const uint b1 = uint(BUF.data[a_offset + ib].qs[iqs / 2 + 1]);                                \
+    const uint qh = uint(BUF.data[a_offset + ib].qh[iqs / 8    ]);                                \
+    const uint base = iqs & 0x7u;                                                                 \
+    const uint m0 = (b0     ) & 0xFu; const uint n0 = (qh >> (base     )) & 0x1u;                 \
+    const uint m1 = (b0 >> 4) & 0xFu; const uint n1 = (qh >> (base + 1u)) & 0x1u;                 \
+    const uint m2 = (b1     ) & 0xFu; const uint n2 = (qh >> (base + 2u)) & 0x1u;                 \
+    const uint m3 = (b1 >> 4) & 0xFu; const uint n3 = (qh >> (base + 3u)) & 0x1u;                 \
+    const uint i0 = (m0 ^ (n0 * 0xFu)) | ((n0 ^ 1u) << 4u);                                       \
+    const uint i1 = (m1 ^ (n1 * 0xFu)) | ((n1 ^ 1u) << 4u);                                       \
+    const uint i2 = (m2 ^ (n2 * 0xFu)) | ((n2 ^ 1u) << 4u);                                       \
+    const uint i3 = (m3 ^ (n3 * 0xFu)) | ((n3 ^ 1u) << 4u);                                       \
+    return FLOAT_TYPE(norm) * FLOAT_TYPEV4(c[i0], c[i1], c[i2], c[i3]);                           \
+}
+
+// TurboQuant6 dequant: 6-bit indices (low 4 bits nibble-packed in qs, high 2 bits 4/byte in qh).
+#define FA_DEQUANT4_TURBO6_0(BUF) {                                                               \
+    const float c[64] = float[64](                                                                \
+        -0.330935, -0.286417, -0.257865, -0.236198,                                               \
+        -0.218435, -0.203203, -0.189753, -0.177626,                                               \
+        -0.166522, -0.156230, -0.146600, -0.137517,                                               \
+        -0.128895, -0.120663, -0.112765, -0.105157,                                               \
+        -0.097801, -0.090663, -0.083717, -0.076940,                                               \
+        -0.070310, -0.063809, -0.057422, -0.051133,                                               \
+        -0.044929, -0.038798, -0.032729, -0.026710,                                               \
+        -0.020733, -0.014787, -0.008863, -0.002953,                                               \
+         0.002953,  0.008863,  0.014787,  0.020733,                                               \
+         0.026710,  0.032729,  0.038798,  0.044929,                                               \
+         0.051133,  0.057422,  0.063809,  0.070310,                                               \
+         0.076940,  0.083717,  0.090663,  0.097801,                                               \
+         0.105157,  0.112765,  0.120663,  0.128895,                                               \
+         0.137517,  0.146600,  0.156230,  0.166522,                                               \
+         0.177626,  0.189753,  0.203203,  0.218435,                                               \
+         0.236198,  0.257865,  0.286417,  0.330935);                                              \
+    const float norm = float(BUF.data[a_offset + ib].norm);                                       \
+    const uint b0 = uint(BUF.data[a_offset + ib].qs[iqs / 2    ]);                                \
+    const uint b1 = uint(BUF.data[a_offset + ib].qs[iqs / 2 + 1]);                                \
+    const uint qh = uint(BUF.data[a_offset + ib].qh[iqs / 4    ]);                                \
+    const uint i0 = ((b0     ) & 0xFu) | (((qh     ) & 0x3u) << 4u);                              \
+    const uint i1 = ((b0 >> 4) & 0xFu) | (((qh >> 2) & 0x3u) << 4u);                              \
+    const uint i2 = ((b1     ) & 0xFu) | (((qh >> 4) & 0x3u) << 4u);                              \
+    const uint i3 = ((b1 >> 4) & 0xFu) | (((qh >> 6) & 0x3u) << 4u);                              \
+    return FLOAT_TYPE(norm) * FLOAT_TYPEV4(c[i0], c[i1], c[i2], c[i3]);                           \
+}
+
 // PQ2_0M (min/max): K = m + q * d.
 #define FA_DEQUANT4_PQ2_0M(BUF) { \
     const uint ibb = (a_offset) + (ib); \
@@ -209,6 +270,8 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_TURBO2_0: FA_DEQUANT4_TURBO2_0(k_packed_turbo2_0)
             case GGML_TYPE_TURBO3_0: FA_DEQUANT4_TURBO3_0(k_packed_turbo3_0)
             case GGML_TYPE_TURBO4_0: FA_DEQUANT4_TURBO4_0(k_packed_turbo4_0)
+            case GGML_TYPE_TURBO5_0: FA_DEQUANT4_TURBO5_0(k_packed_turbo5_0)
+            case GGML_TYPE_TURBO6_0: FA_DEQUANT4_TURBO6_0(k_packed_turbo6_0)
             case GGML_TYPE_PQ2_0M: FA_DEQUANT4_PQ2_0M(k_packed_pq2_0m)
         }
     } else {
@@ -224,6 +287,8 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             case GGML_TYPE_TURBO2_0: FA_DEQUANT4_TURBO2_0(v_packed_turbo2_0)
             case GGML_TYPE_TURBO3_0: FA_DEQUANT4_TURBO3_0(v_packed_turbo3_0)
             case GGML_TYPE_TURBO4_0: FA_DEQUANT4_TURBO4_0(v_packed_turbo4_0)
+            case GGML_TYPE_TURBO5_0: FA_DEQUANT4_TURBO5_0(v_packed_turbo5_0)
+            case GGML_TYPE_TURBO6_0: FA_DEQUANT4_TURBO6_0(v_packed_turbo6_0)
             case GGML_TYPE_PQ2_0M: FA_DEQUANT4_PQ2_0M(v_packed_pq2_0m)
         }
     }
