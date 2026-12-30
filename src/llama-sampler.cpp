@@ -1,4 +1,5 @@
 #include "llama-sampler.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -713,6 +714,7 @@ static struct llama_sampler * llama_sampler_chain_clone(const struct llama_sampl
     const auto * chain_src = (const llama_sampler_chain *) smpl->ctx;
 
     auto * result = llama_sampler_chain_init(chain_src->params);
+    llama_sampler_chain_set_token_only(result, chain_src->token_only);
 
     for (const auto & smpl : chain_src->samplers) {
         llama_sampler_chain_add(result, llama_sampler_clone(smpl.ptr));
@@ -807,6 +809,12 @@ static void llama_sampler_chain_backend_apply(
             smpl.ptr->iface->backend_apply(smpl.ptr, ctx, gf, data);
         }
     }
+
+    if (chain->token_only && data->sampled && !chain->samplers.empty() && chain->samplers.back().is_backend) {
+        data->logits     = nullptr;
+        data->probs      = nullptr;
+        data->candidates = nullptr;
+    }
 }
 
 static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
@@ -874,6 +882,7 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
         /* .ctx   = */ new llama_sampler_chain {
             /* .params               = */ params,
             /* .is_init              = */ false,
+            /* .token_only           = */ false,
             /* .n_nodes              = */ 0,
             /* .samplers             = */ {},
             /* .cur                  = */ {},
@@ -963,6 +972,13 @@ llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_conte
     return token;
 }
 
+
+void llama_sampler_chain_set_token_only(struct llama_sampler * chain, bool enabled) {
+    GGML_ASSERT(chain && chain->iface == &llama_sampler_chain_i);
+    auto * ctx = (llama_sampler_chain *) chain->ctx;
+    GGML_ASSERT(!ctx->is_init);
+    ctx->token_only = enabled;
+}
 
 void llama_sampler_chain_add(struct llama_sampler * chain, struct llama_sampler * smpl) {
     auto * p = (llama_sampler_chain *) chain->ctx;

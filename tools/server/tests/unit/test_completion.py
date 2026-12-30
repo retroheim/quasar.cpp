@@ -795,6 +795,32 @@ def test_n_probs_post_sampling():
             # if the ones we did get already sum to 1.0.
             assert sum(p["prob"] for p in tok["top_probs"]) == pytest.approx(1.0)
 
+def test_backend_token_only_slot_reuse():
+    server.backend_sampling = True
+    server.n_slots = 1
+    server.start()
+
+    tokens = []
+    for n_probs in (0, 4, 0):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "Once upon a time",
+            "backend_sampling": True,
+            "samplers": ["top_k"],
+            "top_k": 40,
+            "seed": 4242,
+            "n_predict": 8,
+            "return_tokens": True,
+            "cache_prompt": False,
+            "post_sampling_probs": True,
+            "n_probs": n_probs,
+        })
+        assert res.status_code == 200
+        tokens.append(res.body["tokens"])
+        probs = res.body.get("completion_probabilities", [])
+        assert len(probs) == (len(tokens[-1]) if n_probs else 0)
+        assert all(row["top_probs"] for row in probs)
+    assert tokens[0] and tokens[0] == tokens[1] == tokens[2]
+
 def test_n_probs_post_backend_sampling():
     """Verify that the same probabilities are returned with and without backend sampling."""
     global server
@@ -1067,6 +1093,45 @@ def test_completion_checkpoint_hybrid_swa():
     assert actual["timings"]["cache_n"] == len(prefix) + len(first["tokens"]) - 1
     assert actual["timings"]["prompt_n"] == len(suffix) + 1
     assert_same_output(actual, expected)
+
+
+# --cache-reuse shifts the KV cells, but a recurrent state cannot be shifted: the checkpoints past the common prefix
+# still hold the state of the removed tokens and must not be restored
+def test_completion_checkpoint_after_cache_reuse():
+    global server
+    server = ServerPreset.tinylfm3omni()
+    server.no_mmproj = True
+    server.swa_full = True
+    server.n_slots = 1
+    server.n_batch = 16
+    server.n_ubatch = 1
+    server.cache_ram = 0
+    server.temperature = 0.0
+    server.start()
+
+    def complete(prompt, **kwargs):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 4,
+            "n_probs": 5,
+            "return_tokens": True,
+            **kwargs,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    prefix  = [1000 + i for i in range(40)]
+    removed = [3000, 3001]
+    chunk   = [2000 + i for i in range(60)]
+    suffix  = [5000 + i for i in range(20)]
+
+    expected = complete(prefix + chunk + suffix, cache_prompt=False)
+    complete(prefix + removed + chunk, cache_prompt=True)
+    actual = complete(prefix + chunk + suffix, cache_prompt=True, n_cache_reuse=16)
+
+    assert actual["tokens"] == expected["tokens"]
+    lps = [[p["logprob"] for p in body["completion_probabilities"][0]["top_logprobs"]] for body in (actual, expected)]
+    assert lps[0] == pytest.approx(lps[1], abs=1e-3)
 
 
 # the prompt cache has to be consulted even when the selected slot already holds a usable prefix, and even when the slot was picked by id

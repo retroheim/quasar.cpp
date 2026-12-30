@@ -83,10 +83,52 @@ static void test_corpus_vocab(void) {
     std::filesystem::remove(good);
 }
 
+// high-degree internal hub promotes from edge list to map and preserves argmax across clear/reuse
+static void test_hub_promotion_and_clear(void) {
+    common_suffix_tree tree(8);
+    std::vector<llama_token> hist;
+    for (int branch = 10; branch < 26; ++branch) {
+        hist.push_back(1);
+        hist.push_back(2);
+        hist.push_back(branch);
+        hist.push_back(100 + branch);
+    }
+    // make branch 21 the unique argmax continuation after (1, 2)
+    for (int rep = 0; rep < 3; ++rep) {
+        hist.push_back(1);
+        hist.push_back(2);
+        hist.push_back(21);
+        hist.push_back(121);
+    }
+    tree.extend(hist.data(), (int) hist.size());
+
+    const std::vector<llama_token> ctx = { 1, 2 };
+    const auto draft = tree.speculate(ctx.data(), 2, 2, 0.05f, 1, 2);
+    assert(draft.size() == 2 && draft[0] == 21 && draft[1] == 121);
+
+    // verify every promoted branch is still searchable
+    for (int branch = 10; branch < 26; ++branch) {
+        const std::vector<llama_token> bctx = { 1, 2, branch };
+        const auto bdraft = tree.speculate(bctx.data(), 3, 1, 0.05f, 1, 3);
+        assert(bdraft.size() == 1 && bdraft[0] == 100 + branch);
+    }
+
+    tree.clear();
+    assert(tree.token_count() == 0);
+    assert(tree.speculate(ctx.data(), 2, 2, 0.05f, 1, 2).empty());
+
+    const std::vector<llama_token> hist2 = { 4, 5, 6, 7, 4, 5, 6, 7 };
+    tree.extend(hist2.data(), (int) hist2.size());
+    const std::vector<llama_token> ctx2 = { 4, 5 };
+    const auto draft2 = tree.speculate(ctx2.data(), 2, 2, 0.1f, 1, 2);
+    assert(draft2.size() == 2 && draft2[0] == 6 && draft2[1] == 7);
+}
+
 int main(void) {
     test_speculate();
     test_extend_pieces();
     test_corpus_vocab();
+    test_hub_promotion_and_clear();
 
     printf("test-suffix-tree: all tests OK\n");
 

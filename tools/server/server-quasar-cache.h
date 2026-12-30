@@ -61,8 +61,8 @@ private:
 // prompt checkpoints as kept by the server prompt cache (upstream: shared, immutable)
 using server_ckpt_list = std::list<std::shared_ptr<const common_prompt_checkpoint>>;
 
-// mark checkpoints to drop until at least n_over bytes are freed, oldest first
-// the prompt-end checkpoint (largest n_tokens) goes last, and never when keep_end is set
+// mark checkpoints to drop until at least n_over bytes are freed, oldest first except the first one
+// the first checkpoint goes after the others, the prompt-end one (largest n_tokens) goes last, and never when keep_end is set
 // returns the bytes freed; drop is resized to ckpts.size()
 size_t server_prompt_checkpoints_pick_drop(const server_ckpt_list & ckpts, size_t n_over, bool keep_end, std::vector<bool> & drop);
 
@@ -71,7 +71,7 @@ size_t server_prompt_checkpoints_pick_drop(const server_ckpt_list & ckpts, size_
 server_ckpt_list server_prompt_checkpoints_copy_kept(const server_ckpt_list & ckpts, const std::vector<bool> & drop,
         const server_tokens * tokens = nullptr, server_ckpt_spill * spill = nullptr);
 
-// drop context checkpoints until size() + size_reserve fits in limit_size: oldest state first, oldest checkpoint first
+// drop context checkpoints until size() + size_reserve fits in limit_size: oldest state first, checkpoints in the order above
 // the prompt-end checkpoint (largest n_tokens) of each state is kept, it is the restore point of the next turn
 // dropped checkpoints go to cache.spill when it is set. Returns the remaining cached bytes.
 size_t server_prompt_cache_trim_checkpoints(server_prompt_cache & cache, size_t size_reserve);

@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-kv-policy.h"
+#include "llama-kv-stream-config.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -177,6 +178,7 @@ struct llama_context {
 
     // ARC-LAB: chained MTP drafts (llama-ext.h llama_mtp_chain_support / llama_set_mtp_chain / llama_get_mtp_chain_ids)
     int32_t         mtp_chain_support() const;
+    void            prepare_mtp_chain();
     void            set_mtp_chain(uint32_t n_steps);
     const int32_t * get_mtp_chain_ids();
     void set_causal_attn(bool value);
@@ -412,10 +414,13 @@ private:
         size_t current_compute_offset = 0;
         size_t current_compute_bytes = 0;
         uint32_t current_ring_slots = 0;
+        llama_kv_stream_decode_ring decode_ring;
         bool decode = false;
         bool configured = false;
         layout prefill;
         layout token_generation;
+        uint32_t verify_max = 1;
+        uint32_t decode_reserve_tokens = 1;
 
         ~kv_stream_phase_arena_owner() {
             if (arena != nullptr) {
@@ -424,7 +429,7 @@ private:
         }
     };
 
-    bool kv_stream_switch_phase(bool decode, uint32_t active_tokens);
+    bool kv_stream_switch_phase(bool decode, uint32_t active_tokens, uint32_t query_tokens);
 
     // Declared before memory and scheduler so their arena leases are released first.
     kv_stream_phase_arena_owner kv_stream_phase_arena;
@@ -580,9 +585,7 @@ private:
     // borrows its token embeddings or output head through ctx_other (those tensors keep the target's folding)
     llama_hadamard hdmd;
 
-    // ARC-LAB: chained MTP drafts. mtp_chain_embd: device copy of the token_embd rows the draft head can produce (row k
-    // = token mtp_chain_vocab[k]), built on first use unless LLAMA_MTP_CHAIN_GPU_EMBD=0. mtp_chain_out: the last chain
-    // decode's per-step argmax rows, read back asynchronously.
+    // The optional device table uses draft indices for trimmed heads and token IDs for full heads.
     ggml_tensor *           mtp_chain_embd = nullptr;
     ggml_context_ptr        mtp_chain_ctx;
     ggml_backend_buffer_ptr mtp_chain_buf;
@@ -591,16 +594,22 @@ private:
     std::vector<int32_t>    mtp_chain_out;
     std::vector<int32_t>    mtp_chain_tok;     // mtp_chain_out mapped to token ids
 
-    // ARC-LAB: chain graphs are kept per batch shape, each with its own scheduler, so a draft whose shape (rows, steps)
-    // and per-step KV lengths match an earlier one reuses its built and allocated graph: no build, split or allocation
-    // per draft, and the regular decodes keep their own reusable graph in gf_res_prev
-    struct mtp_chain_entry {
+    // ARC-LAB: graphs kept per batch shape, each with its own scheduler, so a batch whose shape (rows, sequences, chain
+    // steps) and KV lengths match an earlier one reuses its built and allocated graph: no build, split or allocation, and
+    // the other decodes keep their own reusable graph in gf_res_prev. Used by chained MTP drafts and by the small batches
+    // of a speculative target
+    struct graph_cache_entry {
         ggml_backend_sched_ptr sched;
         std::array<llm_graph_result_ptr, 2> res;
         llm_graph_result * active = nullptr;
+        uint64_t last_use = 0; // graph_cache_uses at the last lookup, the smallest one is evicted
     };
-    std::map<uint32_t, mtp_chain_entry> mtp_chain_cache;
-    mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens);
+    std::map<uint64_t, graph_cache_entry> graph_cache;
+    uint64_t            graph_cache_uses = 0;
+    graph_cache_entry * graph_cache_cur = nullptr; // the entry whose scheduler + graphs are swapped in
+    bool                graph_cache_tgt = true;    // false after a failed allocation
+    graph_cache_entry * graph_cache_find(const llama_ubatch & ubatch);
+    void                graph_cache_swap(graph_cache_entry * entry); // nullptr: back to the context's own
     uint32_t                mtp_chain_n_out = 0;
 
     // ARC-LAB: LLAMA_MTP_DRAFT_TIMING=1: per chain decode, whether its cached graph was reused (else why not) and the

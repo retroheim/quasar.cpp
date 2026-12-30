@@ -4,6 +4,9 @@
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
+// as above for a MUL_MAT, with the limits that depend on the shapes
+bool ggml_cuda_should_use_mmvq(const ggml_tensor * src0, const ggml_tensor * src1, int cc);
+
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);

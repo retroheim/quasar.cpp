@@ -359,6 +359,42 @@ static __global__ void flash_attn_ext_vec(
     }
 #endif // V_DOT2_F32_F16_AVAILABLE
 
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
+    // The dense K loop reduces four keys together. V still saves loads with up to 20 active rows.
+    constexpr int dense_limit_k = 16;
+    constexpr int dense_limit_v = 20;
+    const auto for_active_rows = [](unsigned bits, int dense_limit, const auto & visit) {
+        int left = ggml_cuda_popc(bits);
+        if (left > dense_limit) {
+#pragma unroll
+            for (int lane = 0; lane < WARP_SIZE; ++lane) {
+                visit(lane);
+            }
+            return;
+        }
+
+        constexpr int group_size = 4;
+        // Complete a group of three with the lowest inactive lane. Both visitors ignore its contribution.
+        if (left % group_size == group_size - 1) {
+            bits |= bits + 1u;
+            ++left;
+        }
+        for (; left >= group_size; left -= group_size) {
+#pragma unroll
+            for (int j = 0; j < group_size; ++j) {
+                visit(__ffs(bits) - 1);
+                bits &= bits - 1;
+            }
+        }
+        for (; bits; bits &= bits - 1) {
+            visit(__ffs(bits) - 1);
+        }
+    };
+
+    constexpr bool q8_decode = D == 256 && ncols == 1 && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0 &&
+                               !use_kv_rows && !bias_indexed && !use_logit_softcap;
+#endif
+
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     if constexpr (!use_kv_rows) {
@@ -379,6 +415,57 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
+        if constexpr (q8_decode) {
+            const float bias = mask ? __half2float(maskh[tid]) : 0.0f;
+            const unsigned visible = ggml_cuda_ballot(bias != -INFINITY);
+            if (!visible) {
+                continue;
+            }
+            const auto dot = [&](int lane) {
+                const int k = threadIdx.y*WARP_SIZE + lane;
+                return vec_dot_KQ(K + k*s11, Q_reg[0], Q_i32[0], Q_ds[0]);
+            };
+            KQ_reg[0] = -INFINITY;
+            if (ggml_cuda_popc(visible) > dense_limit_k) {
+                // Split the warp between keys, preserving the XOR reduction order for each key.
+                constexpr int keys = 4;
+                constexpr int width = WARP_SIZE / keys;
+#pragma unroll
+                for (int lane = 0; lane < width; ++lane) {
+                    float sums[keys];
+#pragma unroll
+                    for (int j = 0; j < keys; ++j) {
+                        sums[j] = dot(lane + j*width);
+                    }
+#pragma unroll
+                    for (int step = keys/2; step > 0; step >>= 1) {
+                        const int offset = step*width;
+                        const bool hi = (threadIdx.x & offset) != 0;
+#pragma unroll
+                        for (int j = 0; j < step; ++j) {
+                            const float lo = sums[j];
+                            const float up = sums[j + step];
+                            sums[j] = (hi ? up : lo) + ggml_cuda_shfl_xor(hi ? lo : up, offset);
+                        }
+                    }
+                    const float sum = warp_reduce_sum<width>(sums[0]);
+                    if (threadIdx.x % width == uint32_t(lane) && bias != -INFINITY) {
+                        KQ_reg[0] = sum;
+                    }
+                }
+            } else {
+                for_active_rows(visible, dense_limit_k, [&](int lane) {
+                    const float sum = warp_reduce_sum<nthreads_KQ>(dot(lane));
+                    if (threadIdx.x == uint32_t(lane) && bias != -INFINITY) {
+                        KQ_reg[0] = sum;
+                    }
+                });
+            }
+            KQ_reg[0] += slope*bias;
+            KQ_max_new[0] = fmaxf(KQ_max[0], warp_reduce_max(KQ_reg[0]) + FATTN_KQ_MAX_OFFSET);
+        } else
+#endif
 #if defined(CDNA1)
         // Full unrolling spills VGPRs for softcapped turbo3 K with q8_0 V on gfx908.
         constexpr int kq_unroll = D == 128 && ncols == 2 && type_K == GGML_TYPE_TURBO3_0 && type_V == GGML_TYPE_Q8_0 && use_logit_softcap ? 4 : nthreads_KQ;
@@ -491,6 +578,28 @@ static __global__ void flash_attn_ext_vec(
 
         if constexpr (!V_is_turbo) { ggml_cuda_syncwarp(); } // Needed for KQ synchronization.
 
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HIP)
+        if constexpr (q8_decode) {
+            const auto active = ggml_cuda_ballot(KQ_reg[0] >= sparse_v_threshold_f);
+            const auto add_row = [&](int lane) {
+                // In the dense loop, give skipped lanes zero weight and a valid V row to avoid masked NaNs.
+                const bool keep = (active & (1u << lane)) != 0;
+                const int k = threadIdx.y*WARP_SIZE + (keep ? lane : __ffs(active) - 1);
+                const float weight = keep ? KQ[k] : 0.0f;
+#pragma unroll
+                for (int i = 0; i < D; i += WARP_SIZE*V_rows_per_thread) {
+                    float2 tmp[V_rows_per_thread/2];
+                    dequantize_V(V + k*s21, tmp, i + threadIdx.x*V_rows_per_thread);
+#pragma unroll
+                    for (int j = 0; j < V_rows_per_thread/2; ++j) {
+                        VKQ[0][i/(2*WARP_SIZE) + j].x += tmp[j].x*weight;
+                        VKQ[0][i/(2*WARP_SIZE) + j].y += tmp[j].y*weight;
+                    }
+                }
+            };
+            for_active_rows(active, dense_limit_v, add_row);
+        } else
+#endif
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);

@@ -4,11 +4,11 @@
 // https://github.com/Layr-Labs/cudafast-bonsai2-9b-engine/tree/2c62b6cdd3ddabb4a418672e259c6be2baff20eb
 // (llama.cpp/ggml/src/ggml-cuda/mmq-pq2-j128.cuh), MIT licensed, see licenses/yukon-cudafast.
 // Port changes: ordinary launches (no programmatic stream serialization), no D1 activations, no fused GLU or
-// plane-copy launches (no persistent weight copies); device code is compiled for sm_90+ only (the stream-k path
-// uses TMA bulk copies and mbarriers). The GLU/ADD/D1 template paths are kept to stay diffable with the source,
-// but only <PURE, ADD=false, GLU=false, COMPACT> is instantiated. Numerics are unchanged from the source.
+// plane-copy launches (no persistent weight copies); device code is compiled for sm_8x too, where the stream-k path
+// uses cp.async instead of TMA bulk copies and mbarriers. The GLU/ADD/D1 template paths are kept to stay diffable with the source,
+// but only <PURE, ADD=false, GLU=false, COMPACT> is instantiated. PQ2_0 numerics are unchanged from the source.
 
-// Originally written for GB10 (sm_121); runs on any NVIDIA sm_90+. J=128 PQ2_0 x q8_1 matmul (prefill) at 16 warps per SM.
+// Originally written for GB10 (sm_121); runs on NVIDIA sm_86 and sm_90+. J=128 PQ2_0 x q8_1 matmul (prefill) at 16 warps per SM.
 //
 // Bit-exact replacement for mul_mat_q<GGML_TYPE_PQ2_0, 128, false> (+ its stream-k fixup):
 //  * same work partition: CTA (b, q) runs every K segment that block b of the old kernel runs (the
@@ -51,6 +51,18 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_mma(int (&d)[4], const
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(m));
+#else
+    GGML_UNUSED_VARS(d, a, b0, b1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// as above, added to d (which starts at the magic value)
+static __device__ __forceinline__ void ggml_cuda_pq2_j128_mma_acc(int (&d)[4], const int (&a)[4], const int b0, const int b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && !defined(GGML_USE_HIP)
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
     GGML_UNUSED_VARS(d, a, b0, b1);
     NO_DEVICE_CODE;
@@ -411,9 +423,138 @@ static __device__ __forceinline__ void ggml_cuda_pq2_ws_compute_compact(float (&
     }
 }
 
+// PTQ1_0: one weight scale per K block, applied once after the four steps in the order of
+// ggml_cuda_mmq_vec_dot_ptq1_0_q8_1_mma, so both kernels give the same bits.
+template <bool DT = false>
+static __device__ __forceinline__ void ggml_cuda_ptq1_j128_compute(float (&acc)[2][4][4], const uint32_t xs, const uint32_t ys,
+        const uint32_t dbt = 0) {
+    const int lane = threadIdx.x;
+    const int g    = lane / 4;
+    const int c    = lane % 4;
+    constexpr int XS = 4*ggml_cuda_pq2_j128_xs; // bytes
+    constexpr int YS = 4*ggml_cuda_pq2_j128_ys;
+    // same ldmatrix row addresses as ggml_cuda_pq2_j128_compute
+    const uint32_t xa = xs + (lane % 16)*XS + (lane / 16)*16;
+    const uint32_t ya = ys + (lane % 8)*YS + 16 + ((lane / 8) % 2)*16;
+    const uint32_t xd = xs + g*XS + 4*32;   // dA of row g
+    const uint32_t yd = ys + 2*c*YS;        // D4 scales of column 2c
+
+    int   A[4][2][4];
+    float dA[2][2];
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            ggml_cuda_pq2_j128_ldsm_x4(A[s][rt], xa + rt*16*XS + s*32);
+        }
+        dA[rt][0] = ggml_cuda_pq2_j128_lds_f32(xd + rt*16*XS);
+        dA[rt][1] = ggml_cuda_pq2_j128_lds_f32(xd + (rt*16 + 8)*XS);
+    }
+
+#pragma unroll
+    for (int ct = 0; ct < 4; ++ct) {
+        float sum[2][4] = {{0.0f}};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float dB[2];
+            if constexpr (DT) {
+                const float2 v = ggml_cuda_pq2_j128_lds_v2f32(dbt + s*512 + (ct*8 + 2*c)*4);
+                dB[0] = v.x; dB[1] = v.y;
+            } else {
+                dB[0] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS + 4*s);
+                dB[1] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS + YS + 4*s);
+            }
+            int B[2];
+            ggml_cuda_pq2_j128_ldsm_x2(B, ya + ct*8*YS + s*32);
+#pragma unroll
+            for (int rt = 0; rt < 2; ++rt) {
+                int C[4];
+                ggml_cuda_pq2_j128_mma(C, A[s][rt], B[0], B[1]);
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    sum[rt][l] = __fmaf_rn(__fsub_rn(__int_as_float(C[l]), 12582912.0f), dB[l%2], sum[rt][l]);
+                }
+            }
+        }
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                acc[rt][ct][l] = __fmaf_rn(sum[rt][l], dA[rt][l/2], acc[rt][ct][l]);
+            }
+        }
+    }
+}
+
+// PTQ1_0 with one activation scale per 128 values (ggml_cuda_mmq_scale128): the tensor cores sum the four steps in
+// integers and both scales are applied once. |sum| <= 128*127 stays far below the 2^22 limit of the magic start value.
+template <bool DT = false>
+static __device__ __forceinline__ void ggml_cuda_ptq1_j128_compute_scale128(float (&acc)[2][4][4], const uint32_t xs, const uint32_t ys,
+        const uint32_t dbt = 0) {
+    const int lane = threadIdx.x;
+    const int g    = lane / 4;
+    const int c    = lane % 4;
+    constexpr int XS = 4*ggml_cuda_pq2_j128_xs; // bytes
+    constexpr int YS = 4*ggml_cuda_pq2_j128_ys;
+    // same ldmatrix row addresses as ggml_cuda_pq2_j128_compute
+    const uint32_t xa = xs + (lane % 16)*XS + (lane / 16)*16;
+    const uint32_t ya = ys + (lane % 8)*YS + 16 + ((lane / 8) % 2)*16;
+    const uint32_t xd = xs + g*XS + 4*32;   // dA of row g
+    const uint32_t yd = ys + 2*c*YS;        // scales of column 2c
+
+    int C[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        C[i/16][(i/4)%4][i%4] = GGML_CUDA_PQ2_J128_MAGIC;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        int A[2][4];
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) {
+            ggml_cuda_pq2_j128_ldsm_x4(A[rt], xa + rt*16*XS + s*32);
+        }
+#pragma unroll
+        for (int ct = 0; ct < 4; ++ct) {
+            int B[2];
+            ggml_cuda_pq2_j128_ldsm_x2(B, ya + ct*8*YS + s*32);
+#pragma unroll
+            for (int rt = 0; rt < 2; ++rt) {
+                ggml_cuda_pq2_j128_mma_acc(C[rt][ct], A[rt], B[0], B[1]);
+            }
+        }
+    }
+
+    float dA[2][2];
+#pragma unroll
+    for (int rt = 0; rt < 2; ++rt) {
+        dA[rt][0] = ggml_cuda_pq2_j128_lds_f32(xd + rt*16*XS);
+        dA[rt][1] = ggml_cuda_pq2_j128_lds_f32(xd + (rt*16 + 8)*XS);
+    }
+#pragma unroll
+    for (int ct = 0; ct < 4; ++ct) {
+        float dB[2];
+        if constexpr (DT) {
+            const float2 v = ggml_cuda_pq2_j128_lds_v2f32(dbt + (ct*8 + 2*c)*4);
+            dB[0] = v.x; dB[1] = v.y;
+        } else {
+            dB[0] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS);
+            dB[1] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS + YS);
+        }
+#pragma unroll
+        for (int rt = 0; rt < 2; ++rt) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float t = __fmaf_rn(__int_as_float(C[rt][ct][l]), dA[rt][l/2], -12582912.0f*dA[rt][l/2]);
+                acc[rt][ct][l] = __fmaf_rn(t, dB[l%2], acc[rt][ct][l]);
+            }
+        }
+    }
+}
+
 // (D1 compute not ported: prism has no D1 activation producer.)
 
-template <bool PURE, bool COMPACT = false, bool D1 = false, ggml_type XT = GGML_TYPE_PQ2_0>
+template <bool PURE, bool COMPACT = false, bool D1 = false, ggml_type XT = GGML_TYPE_PQ2_0, bool S128 = false>
 static __device__ __forceinline__ void ggml_cuda_pq2_j128_segment(
         float (&acc)[2][4][4], const uint32_t smem, const char * __restrict__ x, const int * y,
         const int row0, const int stride_row_x, const int ncols_y, const int col0,
@@ -473,6 +614,8 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_segment(
                 ggml_cuda_pq2_j128_hint(xblk + (HINT_D - 1)*BS + hint_off);
             }
             if constexpr (D1) static_assert(!D1, "D1 not ported");
+            else if constexpr (XT == GGML_TYPE_PTQ1_0 && S128) ggml_cuda_ptq1_j128_compute_scale128<false>(acc, xw, yw + cur*YBYTES);
+            else if constexpr (XT == GGML_TYPE_PTQ1_0) ggml_cuda_ptq1_j128_compute<false>(acc, xw, yw + cur*YBYTES);
             else if constexpr (COMPACT) ggml_cuda_pq2_ws_compute_compact<false>(acc, xw, yw + cur*YBYTES);
             else ggml_cuda_pq2_j128_compute<false>(acc, xw, yw + cur*YBYTES);
             if (kb + 1 >= kb_stop) {
@@ -541,6 +684,8 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_segment(
                 ggml_cuda_pq2_j128_hint(xblk + (HINT_D - 1)*BS + hint_off);
             }
             if constexpr (D1) static_assert(!D1, "D1 not ported");
+            else if constexpr (XT == GGML_TYPE_PTQ1_0 && S128) ggml_cuda_ptq1_j128_compute_scale128<true>(acc, xw, yw + cur*YBYTES, dbw + cur*2048);
+            else if constexpr (XT == GGML_TYPE_PTQ1_0) ggml_cuda_ptq1_j128_compute<true>(acc, xw, yw + cur*YBYTES, dbw + cur*2048);
             else if constexpr (COMPACT) ggml_cuda_pq2_ws_compute_compact<true>(acc, xw, yw + cur*YBYTES, dbw + cur*2048);
             else ggml_cuda_pq2_j128_compute<true>(acc, xw, yw + cur*YBYTES, dbw + cur*2048);
             if (kb + 1 >= kb_stop) {
@@ -661,13 +806,15 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_store_glu(
 // res and dst_add have dst's layout (stride_col_dst). dst_add may be dst or res; it overlaps nothing else.
 // GLU (pure tiling only): x is a gate/up row-interleaved weight of 2*F rows, dst the F-row gate output (see
 // ggml_cuda_pq2_j128_store_glu); every accumulator is the one the separate gate and up launches compute.
-template <bool PURE, bool ADD, bool GLU = false, bool COMPACT = false, bool D1 = false, ggml_type XT = GGML_TYPE_PQ2_0>
+template <bool PURE, bool ADD, bool GLU = false, bool COMPACT = false, bool D1 = false, ggml_type XT = GGML_TYPE_PQ2_0, bool S128 = false>
 __launch_bounds__(256, 2)
 static __global__ void mul_mat_q_pq2_j128(
         const char * __restrict__ x, const int * y, float * dst, float * tmp_fixup,
         const int nrows_x, const int nkb, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int ncols_dst, const int ntx, const float * res, float * dst_add) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER && !defined(GGML_USE_HIP)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && !defined(GGML_USE_HIP)
+    // sm_8x has no bulk copies: the stream-k segments load the activation tiles with cp.async as pure tiling does
+    constexpr bool CPA = PURE || __CUDA_ARCH__ < GGML_CUDA_CC_HOPPER;
     constexpr int I    = 128; // tile of the old kernel
     constexpr int J    = 128;
     constexpr int ROWS = 64;
@@ -702,7 +849,7 @@ static __global__ void mul_mat_q_pq2_j128(
         GGML_UNUSED(res); GGML_UNUSED(dst_add);
     }
     uint32_t ph = 0; // stream-k: wait parity per Y buffer (bit b = buffer b)
-    if constexpr (!PURE) {
+    if constexpr (!CPA) {
         const uint32_t bar = smem + (uint32_t) (2*128*4*ggml_cuda_pq2_j128_ys) + 136u;
         if (threadIdx.x == 0 && threadIdx.y == 0) {
             ggml_cuda_pq2_j128_mbar_init(bar);
@@ -718,7 +865,7 @@ static __global__ void mul_mat_q_pq2_j128(
         if constexpr (ADD) {
             ggml_cuda_pq2_j128_res_hint(res, stride_col_dst, it*I + q*ROWS, jt*J, ncols_dst);
         }
-        ggml_cuda_pq2_j128_segment<PURE,COMPACT,D1,XT>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, 0, nkb, ph);
+        ggml_cuda_pq2_j128_segment<CPA,COMPACT,D1,XT,S128>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, 0, nkb, ph);
         if constexpr (ADD) {
             const int64_t off = (int64_t) jt*J*stride_col_dst + it*I;
             ggml_cuda_pq2_j128_store_add(acc, dst_add + off, res + off, stride_col_dst, row_in_tile, col_in_tile,
@@ -730,49 +877,48 @@ static __global__ void mul_mat_q_pq2_j128(
             ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile, col_in_tile,
                                      ncols_dst - jt*J - 1);
         }
-        return;
-    }
-
-    // One code path for every segment (a single inlined segment keeps one register allocation): a
-    // segment that ends its tile writes dst; the trailing one (which ends inside a tile) writes the
-    // partial sums of all 128 columns to the fixup buffer of block b and is necessarily the last.
-    while (kbc < kbc_stop) {
-        const int t  = kbc / nkb;
-        const int jt = t % ntx;
-        const int it = t / ntx;
-        const bool ends_tile = kb0_stop == nkb;
-        const bool whole     = ADD && ends_tile && kb0_start == 0; // completes its tile alone: adds the residual
-        float acc[2][4][4] = {{{0.0f}}};
-        if (whole) {
-            ggml_cuda_pq2_j128_res_hint(res, stride_col_dst, it*I + q*ROWS, jt*J, ncols_dst);
-        }
-        ggml_cuda_pq2_j128_segment<PURE,COMPACT,D1,XT>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, kb0_start, kb0_stop, ph);
-        if (!ends_tile) {
-            ggml_cuda_pq2_j128_store(acc, tmp_fixup + (int64_t) b*(J*I), I, row_in_tile, col_in_tile, J - 1);
-            return;
-        }
-        if constexpr (ADD) {
+    } else {
+        // One code path for every segment (a single inlined segment keeps one register allocation): a
+        // segment that ends its tile writes dst; the trailing one (which ends inside a tile) writes the
+        // partial sums of all 128 columns to the fixup buffer of block b and is necessarily the last.
+        while (kbc < kbc_stop) {
+            const int t  = kbc / nkb;
+            const int jt = t % ntx;
+            const int it = t / ntx;
+            const bool ends_tile = kb0_stop == nkb;
+            const bool whole     = ADD && ends_tile && kb0_start == 0; // completes its tile alone: adds the residual
+            float acc[2][4][4] = {{{0.0f}}};
             if (whole) {
-                const int64_t off = (int64_t) jt*J*stride_col_dst + it*I;
-                ggml_cuda_pq2_j128_store_add(acc, dst_add + off, res + off, stride_col_dst, row_in_tile, col_in_tile,
-                                             ncols_dst - jt*J - 1);
-            } else {
-                ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile,
-                                         col_in_tile, ncols_dst - jt*J - 1);
+                ggml_cuda_pq2_j128_res_hint(res, stride_col_dst, it*I + q*ROWS, jt*J, ncols_dst);
             }
-        } else {
-            ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile, col_in_tile,
-                                     ncols_dst - jt*J - 1);
-        }
+            ggml_cuda_pq2_j128_segment<CPA,COMPACT,D1,XT,S128>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, kb0_start, kb0_stop, ph);
+            if (!ends_tile) {
+                ggml_cuda_pq2_j128_store(acc, tmp_fixup + (int64_t) b*(J*I), I, row_in_tile, col_in_tile, J - 1);
+                return;
+            }
+            if constexpr (ADD) {
+                if (whole) {
+                    const int64_t off = (int64_t) jt*J*stride_col_dst + it*I;
+                    ggml_cuda_pq2_j128_store_add(acc, dst_add + off, res + off, stride_col_dst, row_in_tile, col_in_tile,
+                                                 ncols_dst - jt*J - 1);
+                } else {
+                    ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile,
+                                             col_in_tile, ncols_dst - jt*J - 1);
+                }
+            } else {
+                ggml_cuda_pq2_j128_store(acc, dst + (int64_t) jt*J*stride_col_dst + it*I, stride_col_dst, row_in_tile, col_in_tile,
+                                         ncols_dst - jt*J - 1);
+            }
 
-        kbc += nkb;
-        kbc -= kbc % nkb;
-        kb0_start = 0;
-        kb0_stop  = min(nkb, kbc_stop - kbc);
+            kbc += nkb;
+            kbc -= kbc % nkb;
+            kb0_start = 0;
+            kb0_stop  = min(nkb, kbc_stop - kbc);
+        }
     }
 #else
     NO_DEVICE_CODE;
-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
 
 // C74: mul_mat_q_stream_k_fixup<type, 128, false, GGML_PREC_Q8> (no ids, one channel and one sample) for the ADD variant. The
@@ -874,7 +1020,7 @@ static __global__ void mul_mat_q_pq2_j128_fixup_add(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Host side (included by mmq.cuh after mmq_args). Used on NVIDIA sm_90+ (see launch_mul_mat_q), for
+// Host side (included by mmq.cuh after mmq_args). Used on NVIDIA sm_86 and sm_90+ (see launch_mul_mat_q), for
 // mul_mat_q<GGML_TYPE_PQ2_0, 128, false> without ids/channels/samples.
 
 static constexpr size_t ggml_cuda_pq2_j128_smem() {
@@ -896,7 +1042,7 @@ static bool ggml_cuda_mmq_pq2_j128_supported(const mmq_args & args) {
         ((args.nrows_x + 127)/128)*((args.ncols_max + 127)/128)*(args.ncols_x/QK_PQ2_0) < (int64_t(1) << 30);
 }
 
-// GGML_CUDA_PQ2_J128: 0 = off, any other integer = on (any NVIDIA sm_90+ device). Unset: on for Hopper (cc 9.x), where
+// GGML_CUDA_PQ2_J128: 0 = off, any other integer = on (any NVIDIA sm_86 or sm_90+ device). Unset: on for Hopper (cc 9.x), where
 // it is validated bit-exact and faster; opt-in on Blackwell/GB10.
 static bool ggml_cuda_pq2_j128_enabled(const int cc) {
     static const int env = [] {
@@ -906,7 +1052,7 @@ static bool ggml_cuda_pq2_j128_enabled(const int cc) {
     return env >= 0 ? env == 1 : cc >= GGML_CUDA_CC_HOPPER && cc < 1000;
 }
 
-// GGML_CUDA_PTQ1_J128: 1 = run PTQ1_0 J=128 prefill through the same kernel on NVIDIA sm_90+, 0 = off,
+// GGML_CUDA_PTQ1_J128: 1 = run PTQ1_0 J=128 prefill through the same kernel on NVIDIA sm_86 and sm_90+, 0 = off,
 // unset = follow GGML_CUDA_PREFILL_OPT.
 static bool ggml_cuda_ptq1_j128_enabled(const int cc) {
     static const int env = ggml_cuda_env_tristate("GGML_CUDA_PTQ1_J128");
@@ -941,15 +1087,16 @@ static int ggml_cuda_pq2_prefill_compact_mode() {
     return mode;
 }
 
-template <ggml_type type, bool PURE, bool ADD, bool COMPACT = false>
+template <ggml_type type, bool PURE, bool ADD, bool COMPACT = false, bool S128 = false>
 static void ggml_cuda_mmq_pq2_j128_launch(const mmq_args & args, const int grid, float * tmp_fixup, cudaStream_t stream) {
-    constexpr size_t smem = ggml_cuda_pq2_j128_smem() + (PURE ? 0 : 4096); // stream-k: + 2 x 2 KB transposed D4 scales
     const int nkb = (int) (args.ncols_x / QK_PQ2_0);
     const int ntx = (int) ((args.ncols_max + 127) / 128);
     const auto kernel = (COMPACT || ggml_cuda_pq2_prefill_compact_mode() == 1)
-        ? mul_mat_q_pq2_j128<PURE, ADD, false, true, false, type> : mul_mat_q_pq2_j128<PURE, ADD, false, false, false, type>;
+        ? mul_mat_q_pq2_j128<PURE, ADD, false, true, false, type, S128> : mul_mat_q_pq2_j128<PURE, ADD, false, false, false, type, S128>;
     static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};
     const int device = ggml_cuda_get_device();
+    // stream-k on sm_90+: + 2 x 2 KB transposed D4 scales
+    const size_t smem = ggml_cuda_pq2_j128_smem() + (PURE || ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_HOPPER ? 0 : 4096);
     if (!attr_set[device]) {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared));
@@ -980,7 +1127,14 @@ template <ggml_type type>
 static void ggml_cuda_mmq_pq2_j128_run(const mmq_args & args, const int grid, float * tmp_fixup, cudaStream_t stream) {
     static_assert(type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PTQ1_0, "PQ2_0/PTQ1_0 only");
     const int ntiles = (int) ((args.nrows_x + 127) / 128) * (int) ((args.ncols_max + 127) / 128);
-    if (grid == ntiles) {
+    if (type == GGML_TYPE_PTQ1_0 && ggml_cuda_mmq_scale128()) {
+        constexpr bool S128 = type == GGML_TYPE_PTQ1_0;
+        if (grid == ntiles) {
+            ggml_cuda_mmq_pq2_j128_launch<type, true,  false, false, S128>(args, grid, tmp_fixup, stream);
+        } else {
+            ggml_cuda_mmq_pq2_j128_launch<type, false, false, false, S128>(args, grid, tmp_fixup, stream);
+        }
+    } else if (grid == ntiles) {
         ggml_cuda_mmq_pq2_j128_launch<type, true, false>(args, grid, tmp_fixup, stream);
     } else {
         ggml_cuda_mmq_pq2_j128_launch<type, false, false>(args, grid, tmp_fixup, stream);

@@ -25,6 +25,7 @@ int  ggml_cuda_try_fwht_q8(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
 bool ggml_cuda_try_gdn_conv_gather_skip(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
 bool ggml_cuda_try_gdn_conv_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
 bool ggml_cuda_try_gdn_gather_skip(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
+bool ggml_cuda_try_attn_gate_cont_skip(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx);
 
 // the evaluating context's q8 rows registry, set while a graph is evaluated (defined in fusion.cu)
 extern thread_local const ggml_cuda_fwht_q8_context * g_fwht_q8_ctx;

@@ -561,8 +561,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     ggml_tensor * state;
     if (gdn_rpl) {
-        state = build_rs(ssm_states_all, inp->s_rpl_main, inp->s_rpl_extra, hparams.n_embd_s(), n_seqs,
-                mctx_cur->get_n_rs(), mctx_cur->get_head(), mctx_cur->get_size(), mctx_cur->get_rs_z());
+        state = build_rpl_rows(inp, ssm_states_all, 0, n_seqs);
         state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
         cb(state, "state_predelta", il);
     } else if (gdn_state_rows) {
@@ -808,17 +807,20 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->add_input(std::move(inp));
 
-    // ARC-LAB: KV-only pass (LLAMA_MTP_KV_ONLY, default on with a SYCL device; independent implementation of the technique described by
+    // ARC-LAB: KV-only pass (LLAMA_MTP_KV_ONLY, default on for GPU/SYCL devices; independent implementation of the technique described by
     // GRIMOIRE). A decode with no output rows (the head's prompt catch-up) is only there to fill this layer's K/V, so
     // build up to the cache store and stop: no query, attention, output projection, FFN or head. The K/V ops are the
     // full graph's, in the same order, so the cache rows are bit-identical. Unmasked nextn readers copy h for every
     // token, so they keep the full graph.
-    static const bool kv_only_on = [] {
-        const char * e = getenv("LLAMA_MTP_KV_ONLY");
-        const char * l = getenv("LLAMA_MTP_PREFILL_LEAN");  // the lean prefill implies the K/V-only head pass
-        return e ? atoi(e) != 0 : (llama_sycl_present() || (l && atoi(l) != 0));
-    }();
-    const bool kv_only = kv_only_on && n_outputs == 0 && cparams.embeddings_nextn_masked;
+    const bool has_gpu = std::any_of(model.devices.begin(), model.devices.end(), [](const llama_device & d) {
+        return d.dev != nullptr && (ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                                    ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_IGPU);
+    });
+    const char * kv_env   = getenv("LLAMA_MTP_KV_ONLY");
+    const char * lean_env = getenv("LLAMA_MTP_PREFILL_LEAN");  // the lean prefill implies the K/V-only head pass
+    const bool kv_only_on = kv_env ? atoi(kv_env) != 0 : (has_gpu || llama_sycl_present() || (lean_env && atoi(lean_env) != 0));
+    // fused QKV weights have no separate K/V to multiply
+    const bool kv_only    = kv_only_on && n_outputs == 0 && cparams.embeddings_nextn_masked && layer.wk && layer.wv;
 
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();  // an unread input would have no buffer
@@ -849,17 +851,23 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             LLAMA_LOG_INFO("%s: MTP KV-only pass for decodes without outputs (LLAMA_MTP_KV_ONLY=0 turns it off)\n", __func__);
         }
         // the SYCL backend runs same-input mat-vecs of <= 8 rows as one launch whose tile choice depends on the
-        // largest member; keep the Q projection (result unused) so q + k + v group exactly as in the full graph
-        if (n_tokens <= 8) {
+        // largest member; keep the Q projection (result unused) only on SYCL so q + k + v group as in the full graph
+        if (llama_sycl_present() && n_tokens <= 8) {
             ggml_build_forward_expand(gf, build_lora_mm(layer.wq, cur));
         }
 
         ggml_tensor * Kcur = build_lora_mm(layer.wk, cur);
+        if (layer.wk_b) {
+            Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+        }
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
         cb(Kcur, "mtp_Kcur_normed", il);
 
         ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
+        if (layer.wv_b) {
+            Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+        }
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
         cb(Vcur, "mtp_Vcur", il);
 
@@ -1092,8 +1100,6 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
     ggml_tensor * out_all    = chain_inp->out_idx;
     res->add_input(std::move(chain_inp));
 
-    // token embeddings: the host table for the ubatch's own tokens (catch-up tokens need not be in the draft
-    // vocabulary), the draft-vocab device copy (row k = token draft_head_ids[k]) for the argmax tokens
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
     const llama_hadamard_transform * inv = nullptr;
     if (hdmd) {
@@ -1125,13 +1131,15 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
     if (!logged) {
         logged = true;
         LLAMA_LOG_INFO("%s: MTP chain graph (%lld steps, %s, %s token lookups)\n", __func__, (long long) n_steps,
-                use_draft_head ? "draft head" : "full head", use_draft_head && mtp_chain_embd ? "device" : "host");
+                use_draft_head ? "draft head" : "full head", mtp_chain_embd ? "device" : "model");
     }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    ggml_tensor * tok_rows = ggml_get_rows(ctx0, tok_embd_w, ggml_view_1d(ctx0, tokens_all, n_lead, 0));
+    // Catch-up tokens can be outside a trimmed draft vocabulary.
+    ggml_tensor * lead_table = mtp_chain_embd && !use_draft_head ? mtp_chain_embd : tok_embd_w;
+    ggml_tensor * tok_rows = ggml_get_rows(ctx0, lead_table, ggml_view_1d(ctx0, tokens_all, n_lead, 0));
     ggml_tensor * h_embd   = ggml_view_2d(ctx0, h_all, h_all->ne[0], n_lead, h_all->nb[1], 0);
     ggml_tensor * k_all    = inp_attn->get_k_idxs();
     ggml_tensor * v_all    = (tight & 8) && !kvc->is_v_trans() ? k_all : inp_attn->get_v_idxs();
@@ -1149,7 +1157,7 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
         }
     }
     if (tight & 1) {
-        ggml_build_forward_expand(gf, tok_rows);  // the host-table lookup first: one host split, then one device split
+        ggml_build_forward_expand(gf, tok_rows);
     }
     if (dev) {
         // whole-tensor copies (a device memcpy each), pinned to the device so their views need no upload
@@ -1343,7 +1351,7 @@ void llama_model_qwen35::graph_mtp::build_chain(const llama_model & model) {
 
         // next step's inputs: this step's draft token and output row
         ggml_tensor * e;
-        if (use_draft_head && mtp_chain_embd) {
+        if (mtp_chain_embd) {
             e = ggml_get_rows(ctx0, mtp_chain_embd, best);
         } else if (use_draft_head) {
             ggml_tensor * ids = layer.nextn.draft_head_ids;

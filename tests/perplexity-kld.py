@@ -1,7 +1,8 @@
-"""Exercise the production KL reference format with the CTest stories model."""
+"""Exercise perplexity scoring and KL references with the CTest stories model."""
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,30 @@ class ReferenceTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_hellaswag_endings(self):
+        prompt = "The cat\n0\nsat down\nran\nslept\njumped\n"
+        self.assertIn("acc_norm", self.run_tool("--hellaswag", "-p", prompt))
+        for endings in ("sat\nsat\nsat\nsat", "sat down\nsat\nsat still\nsat up"):
+            log = self.run_tool("--hellaswag", "-p", "The cat\n0\n" + endings, success=False)
+            self.assertIn("at least one token per ending", log)
+        self.assertIn("invalid label", self.run_tool("--hellaswag", "-p", prompt.replace("0", "4"), success=False))
+
+    def test_winogrande_choice_order(self):
+        prompt = ("0,The _ sat.,cat,dog,1\n"
+                  "1,The _ sat.,dog,cat,2\n"
+                  "2,The _ sat on the mat in the house.,cat,dog,1\n"
+                  "3,The _ sat on the mat in the house.,dog,cat,2")
+        log = self.run_tool("--winogrande", "-p", prompt)
+        rows = re.findall(r"^\d+\s+[\d.]+\s+([-\d.]+)\s+([-\d.]+)\s+[12]\s+[12]$", log, re.MULTILINE)
+        self.assertEqual(len(rows), 4)
+        for first, swapped in ((rows[0], rows[1]), (rows[2], rows[3])):
+            for a, b in zip(first, reversed(swapped)):
+                self.assertAlmostEqual(float(a), float(b), delta=1e-4)
+
+    def test_winogrande_identical_choices(self):
+        log = self.run_tool("--winogrande", "-p", "0,The _ sat.,cat,cat,1\n", success=False)
+        self.assertIn("two distinct continuations", log)
 
     def test_failed_write(self):
         self.base.write_bytes(b"existing")

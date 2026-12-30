@@ -391,6 +391,9 @@ extern "C" {
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
+    // for a scheduler without a worst-case reservation: its buffers may grow, so GGML_SCHED_DEBUG_REALLOC skips it
+    GGML_API void ggml_backend_sched_set_growable(ggml_backend_sched_t sched);
+
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 

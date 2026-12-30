@@ -129,13 +129,11 @@ Multi Token Prediction (MTP) with an adaptive draft depth. Same machinery as `dr
 tuned per sequence at runtime by a hysteresis controller instead of being fixed at
 `--spec-draft-n-max`.
 
-The depth starts at the floor `max(1, --spec-draft-n-min-adaptive)` (default 3) and stays in
-`[floor, n_max]`. It climbs one step after a run of consecutive verifies that accepted every
-drafted token (the run length required is low at the floor and at depth, high in the middle), and
-drops one step when accumulated misses reach a depth-scaled budget. Content that verifies well
-quickly reaches high depth; content that keeps missing sheds depth until it stops wasting
-drafting compute. Use `--spec-draft-n-min-adaptive` to keep the depth above 1 on difficult
-content:
+Adaptive MTP starts each prompt at one token and can climb to three by default. Set `--spec-draft-n-min-adaptive` and `--spec-draft-n-max` to change the range. Equal limits keep the depth fixed. Reused slots start at the configured minimum.
+
+For single-slot experiments, set `LLAMA_MTP_ADAPTIVE_COST=1` with `--spec-type draft-mtp-adaptive -np 1`. This also times each round from draft start through verification. It divides elapsed time by accepted drafts plus the target token. After a depth increase, if the first four full rounds cost over 10% more per emitted token than the preceding depth, it steps back and waits eight rounds before allowing another increase. Shortened rounds are excluded. The timer includes host scheduling delays. This experiment is off by default and inactive with multiple slots.
+
+The controller increases depth after consecutive rounds of full acceptance and decreases it when misses reach a depth-dependent threshold. For example, to start at two tokens and allow up to eight, run
 
 ```bash
 llama-server -m Qwen3-4B.gguf --spec-type draft-mtp-adaptive \
@@ -144,9 +142,28 @@ llama-server -m Qwen3-4B.gguf --spec-type draft-mtp-adaptive \
 
 `--spec-draft-n-min-adaptive` must be in `[1, --spec-draft-n-max]`.
 
+### MTP draft length by probability (`--spec-draft-p-stop`)
+
+`--spec-draft-p-stop P` ends a `draft-mtp` draft after the token that brings the product of the draft
+probabilities below `P`, so likely text gets drafts up to `--spec-draft-n-max` and unlikely text gets short ones.
+Recurrent and hybrid targets need equal draft lengths of all slots in one pass, so there the mean of the products
+ends the drafts of all slots together. Drafts with `P` > 0 are not chained (`LLAMA_MTP_CHAIN`).
+
+Bonsai 2 27B PTQ1_0 on an RTX A4000, temperature 1.0, `--spec-draft-sampling probabilistic`, mean of 4 runs with
+one chat: 55.6 t/s with a fixed draft of 3, 62.0 t/s with `--spec-draft-n-max 7 --spec-draft-p-stop 0.45`.
+With two chats the difference was within the noise.
+
 The controller is `common_spec_controller` in `common/speculative-adaptive.h`. It is shared with
 `ngram-mod`'s adaptive draft length and the suffix tree's adaptive `p_min`; each drafter picks a
 policy (hysteresis, geometric, p_min) instead of carrying its own copy.
+
+### Limit the tokens per pass (`--spec-draft-max-batch`, `--spec-ngram-max-batch`)
+
+`--spec-draft-max-batch N` shortens the drafts of the model-based types so that all generating slots together verify at most `N` tokens in one pass, 0 = no limit (default). A pass costs about the same up to the width of the mat-vec kernel: 8 columns on an RTX A4000.
+
+`--spec-ngram-max-batch N` is the same limit for the drafts of the n-gram and suffix types, 0 = use `--spec-draft-max-batch` (default). It is a separate limit and can be larger than the one for the model-based types. Each slot's draft is shortened by the limit of its drafter type, not by a shared one, so a pass that mixes both types can verify more tokens than the smaller of the two limits.
+
+A context that cannot roll back partially replays the accepted tokens of a rejected draft. A replay that does not fit the limit of the drafter that made the draft is split over several steps. Each generating slot takes at least one token per step, and a replaying slot two, so a lower limit than that cannot be met. A copied draft costs nothing to make and is mostly accepted, so a wider pass pays.
 
 
 ### DSpark (`draft-dspark`)
@@ -366,7 +383,7 @@ Use exactly one of these options:
                                         physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
 --spec-draft-n-min-adaptive             N
-                                        minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: 3)
+                                        minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: 1)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE)
 --spec-draft-p-split, --draft-p-split   P
                                         speculative decoding split probability (default: 0.10)
@@ -374,6 +391,9 @@ Use exactly one of these options:
 --spec-draft-p-min, --draft-p-min       P
                                         minimum speculative decoding probability (greedy) (default: 0.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_MIN)
+--spec-draft-p-stop                     P
+                                        draft-mtp: end the draft after the token that brings the product of the draft probabilities below P, 0 = off (default: 0.00)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_P_STOP)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
                                         (env: LLAMA_ARG_N_GPU_LAYERS_DRAFT)

@@ -223,6 +223,17 @@ static void test_trim_checkpoints(testing & t) {
         t.assert_equal("shortfall returns actual remaining bytes", remaining, server_prompt_cache_trim_checkpoints(cache, 0));
     });
 
+    t.test("first checkpoint outlives the middle ones", [](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 6;
+        cache.states.push_back(make_state({1}, 0, {{10, 2}, {20, 2}, {30, 2}, {40, 2}}));
+        t.assert_equal("one middle checkpoint dropped", size_t(6), server_prompt_cache_trim_checkpoints(cache, 0));
+        t.assert_true("second oldest goes first", ckpt_tokens(cache.states.front()) == std::vector<int64_t>({10, 30, 40}));
+
+        t.assert_equal("then the other middle one and the first", size_t(2), server_prompt_cache_trim_checkpoints(cache, 4));
+        t.assert_true("prompt end retained", ckpt_tokens(cache.states.front()) == std::vector<int64_t>({40}));
+    });
+
     t.test("equal prompt ends and zero-byte checkpoints", [](testing & t) {
         const auto state = make_state({1}, 0, {{40, 7}, {10, 0}, {40, 3}, {20, 2}});
         std::vector<bool> drop;

@@ -113,7 +113,7 @@ struct ring_buffer {
 // Top k of the logits without building the full token array. It repeats the steps of libstdc++ std::partial_sort
 // (make_heap on the first k, replace the heap top by every larger logit in index order, sort_heap) so that tokens with
 // equal logits end up in the same order as with llama_sampler_top_k.
-static void topk_from_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & out) {
+void common_topk_from_logits(const float * logits, int32_t n_vocab, int32_t k, const std::vector<llama_logit_bias> & biases, std::vector<llama_token_data> & out) {
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
         return a.logit > b.logit;
     };
@@ -121,6 +121,16 @@ static void topk_from_logits(const float * logits, int32_t n_vocab, int32_t k, s
     out.resize(k);
     for (int32_t i = 0; i < k; i++) {
         out[i] = llama_token_data{ i, logits[i], 0.0f };
+    }
+    // fork: mask the initial heap in place, then scan the gaps between suppressed tokens in index order.
+    for (const auto & lb : biases) {
+        const llama_token id = lb.token;
+        if (id >= k) {
+            break;
+        }
+        if (id >= 0) {
+            out[id].logit += lb.bias;
+        }
     }
     std::make_heap(out.begin(), out.end(), comp);
 
@@ -154,28 +164,43 @@ static void topk_from_logits(const float * logits, int32_t n_vocab, int32_t k, s
     };
 
     constexpr int32_t BLOCK = 32; // not 16: a 16-iteration check loop is unrolled completely and then not vectorized
-    float thr = heap[0].logit;
-    int32_t i = k;
-    for (; i + BLOCK <= n_vocab; i += BLOCK) {
-        int any = 0; // int, not bool, so that the check is vectorized
-        for (int32_t j = 0; j < BLOCK; j++) {
-            any |= (int) (logits[i + j] > thr);
+    const auto scan = [&](int32_t i, int32_t end) {
+        float thr = heap[0].logit;
+        for (; i <= end - BLOCK; i += BLOCK) {
+            int above = 0; // count so the compiler can add vector comparison masks
+            for (int32_t j = 0; j < BLOCK; j++) {
+                above += logits[i + j] > thr;
+            }
+            if (above == 0) {
+                continue;
+            }
+            for (int32_t j = 0; j < BLOCK; j++) {
+                if (logits[i + j] > heap[0].logit) {
+                    replace_top(llama_token_data{ i + j, logits[i + j], 0.0f });
+                }
+            }
+            thr = heap[0].logit;
         }
-        if (!any) {
-            continue;
-        }
-        for (int32_t j = 0; j < BLOCK; j++) {
-            if (logits[i + j] > heap[0].logit) {
-                replace_top(llama_token_data{ i + j, logits[i + j], 0.0f });
+        for (; i < end; i++) {
+            if (logits[i] > heap[0].logit) {
+                replace_top(llama_token_data{ i, logits[i], 0.0f });
             }
         }
-        thr = heap[0].logit;
-    }
-    for (; i < n_vocab; i++) {
-        if (logits[i] > heap[0].logit) {
-            replace_top(llama_token_data{ i, logits[i], 0.0f });
+    };
+
+    int32_t start = k;
+    for (const auto & lb : biases) {
+        const llama_token id = lb.token;
+        if (id >= start && id < n_vocab) {
+            scan(start, id);
+            const float logit = logits[id] + lb.bias;
+            if (logit > heap[0].logit) {
+                replace_top(llama_token_data{ id, logit, 0.0f });
+            }
+            start = id + 1;
         }
     }
+    scan(start, n_vocab);
 
     std::sort_heap(out.begin(), out.end(), comp);
 }
@@ -225,16 +250,10 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
-    // > 0: the chain starts with top-k (all earlier samplers are no-ops), so cur_p can be built from the top k logits only
+    // Size of the shortlist before penalties, or zero for full-vocabulary sampling.
     int32_t fast_topk = 0;
+    std::vector<llama_logit_bias> fast_topk_bias;
 
-
-    // with fast_topk: tokens that the logit-bias sampler at the start of the chain sets to -INFINITY (all of its
-    // biases are -INFINITY, e.g. ignore_eos or model suppress tokens); the top k is taken with these masked
-    std::vector<llama_token> fast_topk_mask;
-
-    // scratch: the logits with fast_topk_mask applied
-    std::vector<float> logits_masked;
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
@@ -270,6 +289,9 @@ struct common_sampler {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             cur.resize(n_vocab);
+#if defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 4
+#endif
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
             }
@@ -278,9 +300,9 @@ struct common_sampler {
         cur_p = { cur.data(), cur.size(), -1, false };
     }
 
-    // cur_p = the k largest logits in descending order, same entries and order as top-k on the full array (set_logits + std::partial_sort)
-    // returns false if the logits are not plain CPU logits (backend sampling)
-    bool set_logits_topk(struct llama_context * ctx, int idx, int32_t k) {
+    // Select in the same order as top-k on the full biased array.
+    bool set_logits_topk(struct llama_context * ctx, int idx) {
+        const int32_t k = fast_topk;
         if (llama_get_sampled_probs_ith(ctx, idx) || llama_get_sampled_logits_ith(ctx, idx)) {
             return false;
         }
@@ -293,19 +315,29 @@ struct common_sampler {
             return false;
         }
 
-        if (!fast_topk_mask.empty()) {
-            // same values as llama_sampler_logit_bias gives the full array; it then finds none of these tokens in the
-            // top k (or only ones already at -INFINITY), so it does not change cur_p when the chain applies it again
-            logits_masked.assign(logits, logits + n_vocab);
-            for (const llama_token id : fast_topk_mask) {
-                if (id >= 0 && id < n_vocab) {
-                    logits_masked[id] += -INFINITY;
+        common_topk_from_logits(logits, n_vocab, k, fast_topk_bias, cur);
+
+        // Fall back if penalties can change the result, including tie order.
+        if (k > params.top_k) {
+            llama_sampler * penalties = nullptr;
+            for (int32_t i = 0; i < llama_sampler_chain_n(chain); i++) {
+                llama_sampler * smpl = llama_sampler_chain_get(chain, i);
+                if (strcmp(llama_sampler_name(smpl), "penalties") == 0) {
+                    penalties = smpl;
+                    break;
                 }
             }
-            logits = logits_masked.data();
+            if (!penalties || !common_topk_shortlist_exact(penalties, cur.data(), cur.size(), params.top_k)) {
+                return false;
+            }
         }
 
-        topk_from_logits(logits, n_vocab, k, cur);
+        // Restore raw logits so the chain applies each bias exactly once.
+        if (!fast_topk_bias.empty()) {
+            for (auto & candidate : cur) {
+                candidate.logit = logits[candidate.id];
+            }
+        }
 
         cur_p = { cur.data(), cur.size(), -1, true };
         return true;
@@ -334,12 +366,12 @@ std::string common_params_sampling::print() const {
     return std::string(result);
 }
 
-// k > 0 if the sampler chain starts with top-k (every sampler before it does nothing with these settings)
+// Select directly from logits when the chain can reproduce the full top-k.
 // penalties that only lower logits add penalty_last_n + 1 to k: at most penalty_last_n distinct tokens are lowered, so the
 // top k + 1 after the penalties is inside the top k + penalty_last_n + 1 of the raw logits (unless a tie at the border,
 // see common_topk_shortlist_exact: then the full array is used)
-static int32_t common_sampler_fast_topk(const common_params_sampling & params, bool has_logit_bias) {
-    if (has_logit_bias || params.mirostat != 0 || params.backend_sampling || params.top_k <= 0 || params.top_k > 128) {
+static int32_t common_sampler_fast_topk(const common_params_sampling & params) {
+    if (params.mirostat != 0 || params.backend_sampling || params.top_k <= 0 || params.top_k > 128) {
         return 0;
     }
 
@@ -351,7 +383,7 @@ static int32_t common_sampler_fast_topk(const common_params_sampling & params, b
             case COMMON_SAMPLER_TYPE_PENALTIES:
                 if (params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
                     const bool lowers_only = params.penalty_repeat >= 1.0f && params.penalty_freq >= 0.0f && params.penalty_present >= 0.0f;
-                    if (!lowers_only || params.penalty_last_n < 0 || params.penalty_last_n > 128) {
+                    if (margin != 0 || !lowers_only || params.penalty_last_n < 0 || params.penalty_last_n > 128) {
                         return 0;
                     }
                     margin = params.penalty_last_n + 1;
@@ -521,34 +553,14 @@ struct common_sampler * common_sampler_init(
         }
     }
 
-    bool has_logit_bias = false;
-
-    // the tokens of the logit-bias sampler if all of its biases are -INFINITY
-    std::vector<llama_token> logit_bias_mask;
-
-    // logit bias: user biases + model suppress tokens (-INFINITY)
-    {
-        std::vector<llama_logit_bias> merged = params.logit_bias;
-
-        int32_t n_suppress = 0;
-        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
-        for (int32_t i = 0; i < n_suppress; ++i) {
-            merged.push_back({ suppress[i], -INFINITY });
-        }
-
-        if (!merged.empty()) {
-            has_logit_bias = true;
-
-            for (const auto & lb : merged) {
-                if (lb.bias != -INFINITY) {
-                    logit_bias_mask.clear();
-                    break;
-                }
-                logit_bias_mask.push_back(lb.token);
-            }
-
-            samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
-        }
+    std::vector<llama_logit_bias> biases = params.logit_bias;
+    int32_t n_suppress = 0;
+    const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    for (int32_t i = 0; i < n_suppress; ++i) {
+        biases.push_back({ suppress[i], -INFINITY });
+    }
+    if (!biases.empty()) {
+        samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), biases.size(), biases.data()));
     }
 
     if (params.mirostat == 0) {
@@ -650,18 +662,28 @@ struct common_sampler * common_sampler_init(
         /* .cur     = */ {},
         /* .cur_p   = */ {},
         /* .fast_topk = */ 0,
-        /* .fast_topk_mask = */ {},
-        /* .logits_masked  = */ {},
+        /* .fast_topk_bias = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
-    // a logit bias that only masks tokens (-INFINITY) still allows the fast top-k, with these tokens masked
-    const bool logit_bias_masks_only = has_logit_bias && !logit_bias_mask.empty();
-
-    result->fast_topk = common_sampler_fast_topk(result->params, has_logit_bias && !logit_bias_masks_only);
-    if (result->fast_topk > 0 && logit_bias_masks_only) {
-        result->fast_topk_mask = std::move(logit_bias_mask);
+    result->fast_topk = common_sampler_fast_topk(result->params);
+    if (result->fast_topk > 0 && !biases.empty()) {
+        std::sort(biases.begin(), biases.end(), [](const llama_logit_bias & a, const llama_logit_bias & b) {
+            return a.token < b.token;
+        });
+        // Avoid more shortlist comparisons than there are vocabulary entries for finite biases.
+        const size_t max_biases = llama_vocab_n_tokens(vocab) / result->fast_topk;
+        for (size_t i = 0; i < biases.size(); ++i) {
+            const auto & lb = biases[i];
+            // On shuffled candidates the bias sampler searches for the first match only.
+            const bool repeated = i > 0 && biases[i - 1].token == lb.token && (biases[i - 1].bias != -INFINITY || lb.bias != -INFINITY);
+            if (repeated || (lb.bias != -INFINITY && (!std::isfinite(lb.bias) || biases.size() > max_biases))) {
+                result->fast_topk = 0;
+                return result;
+            }
+        }
+        result->fast_topk_bias = std::move(biases);
     }
 
     return result;
@@ -746,8 +768,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .fast_topk = */ gsmpl->fast_topk,
-        /* .fast_topk_mask = */ gsmpl->fast_topk_mask,
-        /* .logits_masked  = */ {},
+        /* .fast_topk_bias = */ gsmpl->fast_topk_bias,
         /* .rng     = */ gsmpl->rng,
     };
 }
@@ -770,7 +791,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->fast_topk  = src->fast_topk;
-    dst->fast_topk_mask = src->fast_topk_mask;
+    dst->fast_topk_bias = src->fast_topk_bias;
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
 }
@@ -842,26 +863,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    // top-k directly from the logits when nothing before the top-k sampler reads the full array
-    bool fast = gsmpl->fast_topk > 0 &&
+    const bool fast = gsmpl->fast_topk > 0 &&
         !(grammar_first && grammar_should_apply(gsmpl)) &&
         !(rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING) &&
-        gsmpl->set_logits_topk(ctx, idx, gsmpl->fast_topk);
-
-    // a shortlist that was widened for penalties must give the same top k as the full array, including ties
-    if (fast && gsmpl->fast_topk > gsmpl->params.top_k) {
-        llama_sampler * penalties = nullptr;
-        for (int32_t i = 0; i < llama_sampler_chain_n(chain); i++) {
-            llama_sampler * smpl = llama_sampler_chain_get(chain, i);
-            if (strcmp(llama_sampler_name(smpl), "penalties") == 0) {
-                penalties = smpl;
-                break;
-            }
-        }
-        if (!penalties || !common_topk_shortlist_exact(penalties, cur_p.data, cur_p.size, gsmpl->params.top_k)) {
-            fast = false;
-        }
-    }
+        gsmpl->set_logits_topk(ctx, idx);
 
     if (!fast) {
         gsmpl->set_logits(ctx, idx);

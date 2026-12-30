@@ -311,7 +311,7 @@ static __global__ void ssm_conv_gdn_fused_f32(
         const float * x, const int64_t x_stride, const int64_t x_tok_stride,
         const float * __restrict__ w, const int w_stride,
         float * cache_dst, const ggml_cuda_gdn_conv_snaps snaps, const int n_snap,
-        float * y, float * __restrict__ l2, const int n_l2, const int n_channels, const int n_t, const float eps) {
+        float * y, float * l2, const int n_l2, const int n_channels, const int n_t, const float eps) {
     ggml_cuda_pdl_lc();
     // per thread (strided by blockDim.x): the d_conv - 1 + n_t conv inputs of its channel, then its n_t silu outputs;
     // then the n_t row scales of the block
@@ -328,7 +328,7 @@ static __global__ void ssm_conv_gdn_fused_f32(
     ggml_cuda_pdl_sync();
 
     // every read of this channel's state and tokens comes first: a conv-state row written below may be the row read
-    // here, and y may be x itself (element for element); both only at this thread's own channel
+    // here, and y or single-token l2 may alias x element for element at this thread's own channel
     const float * s = cache + ids[0]*row_stride + (int64_t) c*(d_conv - 1);
 #pragma unroll
     for (int j = 0; j < d_conv - 1; ++j) {

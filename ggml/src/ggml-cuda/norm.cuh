@@ -19,6 +19,15 @@ void ggml_cuda_op_add_rms_norm_fwht_fused(
         const ggml_tensor * weight, const ggml_tensor * signs, ggml_tensor * normed, ggml_tensor * dst,
         void * q8 = nullptr, ggml_cuda_q8_1_layout q8_layout = GGML_CUDA_Q8_1_AOS); // q8: write q8_1 rows there instead of dst
 
+void ggml_cuda_op_rms_norm_swiglu_fwht_q8_fused(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * norm_w,
+        const ggml_tensor * gate_z, const ggml_tensor * signs, void * q8_dst,
+        ggml_cuda_q8_1_layout q8_layout, float eps, int blk = 512, int perm_nk = 1, int perm_rep = 1);
+
+void ggml_cuda_op_sigmoid_mul_fwht_q8_fused(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * gate,
+        const ggml_tensor * signs, void * q8_dst, ggml_cuda_q8_1_layout q8_layout, int blk);
+
 void ggml_cuda_op_add_rms_norm_scale_fused(
         ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm, float * row_scale);
 

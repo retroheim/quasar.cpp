@@ -93,6 +93,13 @@ public:
 
     void rpl_reset(llama_seq_id seq_id); // seq_id < 0: all
 
+    // records still to be re-applied onto the base state in row cell, when a state is saved
+    struct rpl_records {
+        uint32_t cell;
+        uint32_t n;
+        uint32_t bank;
+    };
+
     // computed before each graph build
     uint32_t n = 0;
 
@@ -153,7 +160,7 @@ private:
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
-            const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s, uint32_t rpl_pending, uint32_t rpl_bank_cur) const;
+            const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges_s, const std::vector<rpl_records> & rpl_recs) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
@@ -205,6 +212,7 @@ public:
     // ARC-LAB GDN replay (see llama_memory_recurrent::rpl)
     bool    get_rpl() const;
     int32_t rpl_row(int i) const; // plane-0 S row the state of rs i is read from
+    bool    get_rpl_in_place() const; // several cells and each state of the ubatch stays in its cell: no gather needed
     // records to re-apply for seq set i of the ubatch and their bank; also books this ubatch's records (call once
     // per ubatch, when setting the inputs - like s_copy() consumes rs_idx)
     void    rpl_take(int i, uint32_t n_seq_tokens, int32_t & n_rec, int32_t & bank) const;

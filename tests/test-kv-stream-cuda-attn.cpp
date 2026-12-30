@@ -29,7 +29,9 @@ size_t align_up(size_t value, size_t alignment) {
 // target - it isn't propagated to this test executable, so a preprocessor
 // #ifdef here would reflect nothing about how the linked libggml-cuda was
 // actually built. Query it the same way ggml_backend_get_version_string's
-// caller would: through the backend's runtime feature list.
+// caller would: through the backend's runtime feature list. The macro is
+// defined exactly when GGML_CUDA_FA_QUANTS is "all", which the backend
+// reports as the FA_QUANTS feature.
 bool backend_has_fa_all_quants(ggml_backend_t backend) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
     auto get_features_fn = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(
@@ -38,7 +40,7 @@ bool backend_has_fa_all_quants(ggml_backend_t backend) {
         return false;
     }
     for (const ggml_backend_feature * f = get_features_fn(reg); f->name != nullptr; ++f) {
-        if (std::strcmp(f->name, "FA_ALL_QUANTS") == 0) {
+        if (std::strcmp(f->name, "FA_QUANTS") == 0 && std::strcmp(f->value, "all") == 0) {
             return true;
         }
     }
@@ -359,7 +361,10 @@ std::vector<float> run_attention_layers(
         ggml_backend_cuda_kv_stream_runtime_t dirty_runtime = nullptr,
         uint32_t layout_after_first = 0,
         ggml_type type_k = GGML_TYPE_Q8_0,
-        ggml_type type_v = GGML_TYPE_Q4_0) {
+        ggml_type type_v = GGML_TYPE_Q4_0,
+        int64_t first_update = 0,
+        bool verify = false,
+        uint32_t used_rows = 0) {
     constexpr size_t N_TENSORS = 256;
     const size_t context_bytes = ggml_tensor_overhead()*N_TENSORS +
         ggml_graph_overhead_custom(N_TENSORS, false);
@@ -434,7 +439,7 @@ std::vector<float> run_attention_layers(
     GGML_ASSERT(kv_buffer && compute_buffer);
 
     std::vector<int64_t> dirty_rows(update_rows);
-    for (int64_t row = 0; row < update_rows; ++row) { dirty_rows[row] = row; }
+    for (int64_t row = 0; row < update_rows; ++row) { dirty_rows[row] = first_update + row; }
     for (size_t layer = 0; layer < layers.size(); ++layer) {
         const auto & input = layers[layer];
         auto & current = tensors[layer];
@@ -455,7 +460,7 @@ std::vector<float> run_attention_layers(
             v_update_data.size()*sizeof(float));
         if (index_type == GGML_TYPE_I32) {
             std::vector<int32_t> rows_i32(update_rows);
-            for (int64_t row = 0; row < update_rows; ++row) { rows_i32[row] = int32_t(row); }
+            for (int64_t row = 0; row < update_rows; ++row) { rows_i32[row] = int32_t(dirty_rows[row]); }
             ggml_backend_tensor_set(
                 current.update_index, rows_i32.data(), 0, rows_i32.size()*sizeof(int32_t));
         } else {
@@ -473,8 +478,18 @@ std::vector<float> run_attention_layers(
     }
     for (int repeat = 0; repeat < repeats; ++repeat) {
         if (dirty_runtime != nullptr) {
-            GGML_ASSERT(ggml_backend_cuda_kv_stream_mark_dirty_rows(
-                dirty_runtime, dirty_rows.data(), dirty_rows.size()));
+            const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            const char * name = verify ? "ggml_backend_cuda_kv_stream_mark_verify_rows" :
+                                         "ggml_backend_cuda_kv_stream_mark_dirty_rows";
+            using mark_fn = bool (*)(void *, const int64_t *, size_t);
+            auto mark = (mark_fn) ggml_backend_reg_get_proc_address(reg, name);
+            GGML_ASSERT(mark && mark(dirty_runtime, dirty_rows.data(), dirty_rows.size()));
+            if (used_rows) {
+                using limit_fn = void (*)(void *, uint32_t);
+                auto set_limit = (limit_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_stream_set_used_rows");
+                GGML_ASSERT(set_limit);
+                set_limit(dirty_runtime, used_rows);
+            }
         }
         GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
         if (repeat == 0 && layout_after_first != 0) {
@@ -590,23 +605,11 @@ int main() {
             return;
         }
 
-        if (!backend_has_fa_all_quants(backend.get())) {
-            // This cross product (F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 x itself)
-            // is upstream's "original direct_attention type set" - see
-            // fattn.cu's ggml_cuda_get_best_fattn_kernel, whose mixed-K/V-type
-            // allowlist for plain (non-streamed) attention only admits
-            // {turbo2/3/4, q8_0, f16, bf16} without this flag. A mismatched
-            // pair like (f16, q4_0) fails ggml_backend_supports_op for
-            // ordinary CUDA flash attention, before kv-streaming ever enters
-            // the picture, so this test cannot produce a reference result on
-            // a default build. Not something the kv-stream feature itself
-            // can fix or work around.
-            std::fprintf(stderr, "all native CUDA KV pairs: SKIP (requires GGML_CUDA_FA_ALL_QUANTS)\n");
-            return;
-        }
-
         for (const ggml_type type_k : native_types) {
             for (const ggml_type type_v : native_types) {
+                if (ggml_backend_cuda_kv_stream_get_attention_mode(type_k, type_v) != GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_DIRECT) {
+                    continue;
+                }
                 const attention_inputs inputs =
                     make_inputs(n_kv, n_batch, n_kv - n_batch, type_k, type_v);
                 const std::vector<float> expected = run_attention(
@@ -620,7 +623,6 @@ int main() {
                 const size_t page_bytes = align_up(k_page_bytes, 128) + v_page_bytes;
                 ggml_backend_cuda_kv_stream_params params{};
                 params.device      = 0;
-                params.conversion_bytes = kv_stream_conversion_bytes(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
                 params.stage_bytes = page_bytes;
                 params.stage_slots = 1;
                 auto runtime = ggml_backend_cuda_kv_stream_runtime_new(params);
@@ -1042,40 +1044,46 @@ int main() {
         if (!t.assert_true("CUDA backend initializes", backend != nullptr)) {
             return;
         }
-        if (!backend_has_fa_all_quants(backend.get())) {
-            std::fprintf(stderr, "SKIP (requires GGML_CUDA_FA_ALL_QUANTS for bit-exact direct_attention)\n");
-            return;
-        }
+        auto check = [&](ggml_type type_k, ggml_type type_v) {
+            if (ggml_backend_cuda_kv_stream_get_attention_mode(type_k, type_v) != GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_DIRECT) {
+                std::fprintf(stderr, "SKIP (requires direct %s/%s)\n", ggml_type_name(type_k), ggml_type_name(type_v));
+                return;
+            }
+            const attention_inputs inputs = make_inputs(n_kv, n_batch, 340, type_k, type_v);
+            const std::vector<float> expected = run_attention(
+                backend.get(), reference_inputs(backend.get(), inputs, n_kv),
+                ggml_backend_get_default_buffer_type(backend.get()), n_kv, n_batch);
 
-        const attention_inputs inputs = make_inputs(n_kv, n_batch, 340);
-        const std::vector<float> expected = run_attention(
-            backend.get(), reference_inputs(backend.get(), inputs, n_kv),
-            ggml_backend_get_default_buffer_type(backend.get()), n_kv, n_batch);
+            const size_t k_page_bytes = ggml_row_size(type_k, HEAD_DIM)*N_KV_HEAD*256;
+            const size_t v_page_bytes = ggml_row_size(type_v, HEAD_DIM)*N_KV_HEAD*256;
+            const size_t page_bytes = align_up(k_page_bytes, 128) + v_page_bytes;
+            ggml_backend_cuda_kv_stream_params params{};
+            params.device               = 0;
+            params.conversion_bytes = kv_stream_conversion_bytes(type_k, type_v);
+            params.stage_bytes          = page_bytes;
+            params.stage_slots          = 1;
+            params.pool_bytes           = 3*page_bytes + params.conversion_bytes;
+            params.resident_layer_count = 1;
+            params.page_tokens          = 256;
+            auto runtime = ggml_backend_cuda_kv_stream_runtime_new(params);
+            if (!t.assert_true("resident runtime initializes", runtime != nullptr)) {
+                return;
+            }
 
-        const size_t k_page_bytes = ggml_row_size(GGML_TYPE_Q8_0, HEAD_DIM)*N_KV_HEAD*256;
-        const size_t v_page_bytes = ggml_row_size(GGML_TYPE_Q4_0, HEAD_DIM)*N_KV_HEAD*256;
-        const size_t page_bytes = align_up(k_page_bytes, 128) + v_page_bytes;
-        ggml_backend_cuda_kv_stream_params params{};
-        params.device               = 0;
-        params.conversion_bytes = kv_stream_conversion_bytes(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
-        params.stage_bytes          = page_bytes;
-        params.stage_slots          = 1;
-        params.pool_bytes           = 3*page_bytes + params.conversion_bytes;
-        params.resident_layer_count = 1;
-        params.page_tokens          = 256;
-        auto runtime = ggml_backend_cuda_kv_stream_runtime_new(params);
-        if (!t.assert_true("resident runtime initializes", runtime != nullptr)) {
-            return;
-        }
+            const std::vector<float> actual = run_attention(
+                backend.get(), inputs, ggml_backend_cuda_kv_stream_buffer_type(runtime), n_kv, n_batch);
+            const auto stats = ggml_backend_cuda_kv_stream_get_stats(runtime);
+            ggml_backend_cuda_kv_stream_runtime_free(runtime);
 
-        const std::vector<float> actual = run_attention(
-            backend.get(), inputs, ggml_backend_cuda_kv_stream_buffer_type(runtime), n_kv, n_batch);
-        const auto stats = ggml_backend_cuda_kv_stream_get_stats(runtime);
-        ggml_backend_cuda_kv_stream_runtime_free(runtime);
-
-        t.assert_equal(uint64_t(0), stats.streamed_pages);
-        t.assert_equal(expected.size(), actual.size());
-        t.assert_true("fully resident outputs are bit-identical", expected == actual);
+            t.assert_equal(uint64_t(0), stats.streamed_pages);
+            t.assert_equal(uint64_t(2), stats.host_to_device_copy_commands);
+            t.assert_equal(uint64_t(2*page_bytes), stats.host_to_device_bytes);
+            t.assert_equal(expected.size(), actual.size());
+            t.assert_true("fully resident outputs are bit-identical", expected == actual);
+        };
+        check(GGML_TYPE_F16, GGML_TYPE_F16);
+        check(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+        check(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
     });
 
     t.test("fully resident turbo multi-page attention matches ordinary turbo attention", [](testing & t) {
@@ -1784,7 +1792,7 @@ int main() {
             GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
             GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
             GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
+            GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_PQ2_0M,
         };
         ggml_backend_ptr backend(ggml_backend_cuda_init(0));
         if (!t.assert_true("CUDA backend initializes", backend != nullptr)) {
@@ -2071,6 +2079,117 @@ int main() {
             max_abs = std::max(max_abs, std::abs(expected[i] - actual[i]));
         }
         t.assert_true("sixteen-layer prefill remains equivalent", max_abs <= 3e-4f);
+    });
+
+    t.test("verification prefetch waits for updated pages", [](testing & t) {
+        constexpr int64_t n_kv = 5*256;
+        ggml_backend_ptr backend(ggml_backend_cuda_init(0));
+        if (!t.assert_true("CUDA backend initializes", backend != nullptr)) {
+            return;
+        }
+        auto check = [&](int64_t width, int64_t first, int64_t rows, bool verify, bool planned, uint32_t slots = 2, ggml_type type = GGML_TYPE_F16) {
+            ggml_backend_cuda_kv_stream_params params{};
+            params.page_tokens = 256;
+            params.stage_bytes = 2*ggml_row_size(type, HEAD_DIM)*N_KV_HEAD*params.page_tokens;
+            params.stage_slots = slots;
+            params.resident_layer_count = 2;
+            params.conversion_bytes = kv_stream_conversion_bytes(type, type);
+            params.pool_bytes = (params.stage_slots + params.resident_layer_count)*params.stage_bytes + params.conversion_bytes;
+
+            auto input = make_inputs(n_kv, width, first, type, type);
+            // Make a stale copy visible even with a long prefix.
+            for (int64_t i = 0; i < rows; ++i) {
+                input.mask[i*n_kv + first + i] = ggml_fp32_to_fp16(6.0f);
+            }
+            std::vector<attention_inputs> layers(params.resident_layer_count, input);
+            const auto expected = run_attention_layers(backend.get(), layers, ggml_backend_get_default_buffer_type(backend.get()),
+                n_kv, width, 1, rows, GGML_TYPE_I64, nullptr, 0, type, type, first);
+            auto runtime = ggml_backend_cuda_kv_stream_runtime_new(params);
+            if (!t.assert_true("stream runtime initializes", runtime != nullptr)) {
+                return;
+            }
+            const auto actual = run_attention_layers(backend.get(), layers, ggml_backend_cuda_kv_stream_buffer_type(runtime),
+                n_kv, width, 1, rows, GGML_TYPE_I64, runtime, 0, type, type, first, verify);
+            const auto stats = ggml_backend_cuda_kv_stream_get_stats(runtime);
+            ggml_backend_cuda_kv_stream_runtime_free(runtime);
+            t.assert_equal(planned, stats.deadline_samples > 0);
+            t.assert_equal(planned, stats.cross_layer_prefetches > 0);
+            t.assert_equal(expected.size(), actual.size());
+            float max_abs = 0;
+            for (size_t i = 0; i < actual.size(); ++i) {
+                const float diff = std::abs(expected[i] - actual[i]);
+                max_abs = std::isfinite(diff) ? std::max(max_abs, diff) : INFINITY;
+            }
+            t.assert_true("verification matches resident attention", max_abs <= 3e-4f);
+        };
+        check(2, n_kv - 2, 2, true, true);
+        check(4, 3*256 - 2, 4, true, true);
+        check(4, 3*256 - 2, 4, true, true, 2, GGML_TYPE_Q8_0);
+        check(4, n_kv - 4, 4, true, false, 5, GGML_TYPE_Q8_0);
+        check(4, 3*256 - 2, 4, false, false);
+        check(4, 3*256 - 2, 2, true, false);
+        check(16, n_kv - 16, 16, true, true);
+        check(32, n_kv - 32, 32, true, false);
+        check(32, n_kv - 32, 32, true, true, 3);
+        check(33, n_kv - 33, 33, true, false, 4);
+    });
+
+    t.test("F16 verification keeps full layers contiguous across ring wrap", [](testing & t) {
+        constexpr int64_t n_kv = 4*256;
+        constexpr int64_t width = 4;
+        constexpr auto type = GGML_TYPE_F16;
+        ggml_backend_ptr backend(ggml_backend_cuda_init(0));
+        if (!t.assert_true("CUDA backend initializes", backend != nullptr)) {
+            return;
+        }
+        if (ggml_backend_cuda_kv_stream_get_attention_mode(type, type) != GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_DIRECT) {
+            std::fprintf(stderr, "SKIP (requires f16-f16)\n");
+            return;
+        }
+        ggml_backend_cuda_kv_stream_params params{};
+        params.page_tokens = 256;
+        params.stage_bytes = 2*ggml_row_size(type, HEAD_DIM)*N_KV_HEAD*params.page_tokens;
+        params.stage_slots = 7;
+        params.resident_layer_count = 4;
+        params.pool_bytes = (params.stage_slots + 2*params.resident_layer_count)*params.stage_bytes;
+        for (const int64_t first : { n_kv - width, n_kv/2 - width/2 }) {
+            const auto input = make_inputs(n_kv, width, first, type, type);
+            const std::vector<attention_inputs> layers(params.resident_layer_count, input);
+            const auto expected = run_attention_layers(backend.get(), layers, ggml_backend_get_default_buffer_type(backend.get()),
+                n_kv, width, 2, width, GGML_TYPE_I64, nullptr, 0, type, type, first);
+            std::vector<float> prefill;
+            auto check = [&](uint32_t limit, bool verify = true) -> uint64_t {
+                auto runtime = ggml_backend_cuda_kv_stream_runtime_new(params);
+                if (!t.assert_true("stream runtime initializes", runtime != nullptr)) {
+                    return 0;
+                }
+                // Two layers stream four pages each. The ring can hold only one complete layer at a time.
+                t.assert_true("decode layout activates", ggml_backend_cuda_kv_stream_set_decode_layout(runtime, 4));
+                const auto actual = run_attention_layers(backend.get(), layers, ggml_backend_cuda_kv_stream_buffer_type(runtime),
+                    n_kv, width, 2, width, GGML_TYPE_I64, runtime, 0, type, type, first, verify, limit);
+                const auto stats = ggml_backend_cuda_kv_stream_get_stats(runtime);
+                ggml_backend_cuda_kv_stream_runtime_free(runtime);
+                t.assert_equal(uint64_t(16), stats.streamed_pages_attended);
+                t.assert_equal(uint64_t(4), stats.streamed_attention_spans);
+                if (verify) {
+                    t.assert_true("verification matches resident attention exactly", actual == expected);
+                } else if (!limit) {
+                    prefill = actual;
+                    t.assert_true("prefill agrees with resident attention", prefill.size() == expected.size() &&
+                        std::equal(prefill.begin(), prefill.end(), expected.begin(), [](float x, float y) { return std::abs(x - y) <= 5e-4f; }));
+                } else {
+                    t.assert_true("trimming preserves prefill exactly", actual == prefill);
+                }
+                return stats.host_to_device_bytes;
+            };
+            const uint64_t full = check(0);
+            t.assert_equal(full, check(first + width - 1)); // would omit a dirty row
+            // Two streamed layers per pass and two resident layers on the first refresh.
+            const uint64_t saved = (2*2 + 2)*(n_kv - first - width)*params.stage_bytes/params.page_tokens;
+            t.assert_equal(full - saved, check(first + width));
+            const uint64_t full_prefill = check(0, false);
+            t.assert_equal(full_prefill - saved, check(first + width, false));
+        }
     });
 
     t.test("one shared ring prefetches across attention layers", [](testing & t) {

@@ -201,7 +201,7 @@ public:
     ggml_tensor * get_v_storage(int32_t il) const;
     bool get_v_transposed() const;
 
-    bool kv_stream_adapt(uint32_t active_tokens, uint32_t query_tokens);
+    bool kv_stream_adapt(uint32_t active_tokens, uint32_t query_tokens, bool verifying);
     bool kv_stream_resize_pool(
         size_t pool_bytes, uint32_t active_tokens, uint32_t ring_slots);
 
@@ -374,6 +374,13 @@ private:
     // SWA
     const uint32_t n_swa = 0;
 
+    // the KV lengths of the graphs are padded to this, a graph can be reused until the padded length changes
+    // with resident GPU keys a new graph costs more than attention over up to 1023 empty cells
+    // some backends are also faster with padded lengths (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+    const uint32_t n_kv_pad = 256;
+
+    uint32_t pad_n_kv(uint32_t n_kv) const;
+
     const bool is_indexer = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
@@ -424,6 +431,9 @@ private:
         repartition_fn_t repartition_fn = nullptr;
         decode_layout_fn_t decode_layout_fn = nullptr;
         mark_dirty_rows_fn_t mark_dirty_rows_fn = nullptr;
+        mark_dirty_rows_fn_t mark_verify_rows_fn = nullptr;
+        void (*set_used_rows_fn)(void *, uint32_t) = nullptr;
+        bool verifying = false;
         resize_pool_fn_t resize_pool_fn = nullptr;
         uint32_t layer_count = 0;
         uint32_t minimum_ring_slots = 0;

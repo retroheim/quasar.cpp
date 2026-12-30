@@ -45,7 +45,7 @@ struct kv_stream_graph_request {
     size_t v_head_bytes = 0;
     size_t v_bytes = 0;
     uint32_t layer = 0;
-    uint32_t slot = 0;
+    uint32_t slot = UINT32_MAX;
     uint32_t ready_slot = 0;
     bool mutable_tail = false;
     bool eligible = false;
@@ -82,6 +82,8 @@ struct ggml_cuda_kv_stream_transfer_ring {
 
     bool graph_active = false;
     bool graph_decode = true;
+    uint32_t verify_tokens = 0;
+    uint32_t used_rows = UINT32_MAX;
     ggml_cuda_kv_stream_span_tuner span_tuner;
     uint32_t graph_layer_count = 0;
     uint32_t current_layer = KV_STREAM_NO_LAYER;
@@ -803,10 +805,10 @@ static __global__ void kv_stream_normalize_chunk_results(
     dst[row*D + tid] = denom > 0.0f ? accumulator[row*D + tid]/denom : 0.0f;
 }
 
-#ifdef GGML_CUDA_FA_ALL_QUANTS
 using kv_stream_native_partial_fn = void (*)(
     ggml_backend_cuda_context &, ggml_tensor *, float *, float2 *, int);
 
+#ifdef GGML_CUDA_FA_ALL_QUANTS
 template<ggml_type type_K>
 static kv_stream_native_partial_fn kv_stream_resolve_native_partial_for_v(ggml_type type_v) {
     // TurboQuant cross-type native kernels are only instantiated for a
@@ -911,6 +913,21 @@ static kv_stream_native_partial_fn kv_stream_resolve_native_partial(
     }
 #undef KV_STREAM_NATIVE_K_CASE
 }
+#else
+static kv_stream_native_partial_fn kv_stream_resolve_native_partial(
+        ggml_type type_k, ggml_type type_v) {
+#if GGML_CUDA_FA_F16_F16
+    if (type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16) {
+        return &ggml_cuda_flash_attn_ext_vec_partial_case<KV_STREAM_HEAD_DIM, GGML_TYPE_F16, GGML_TYPE_F16>;
+    }
+#endif
+#if GGML_CUDA_FA_Q8_0_Q8_0
+    if (type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) {
+        return &ggml_cuda_flash_attn_ext_vec_partial_case<KV_STREAM_HEAD_DIM, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>;
+    }
+#endif
+    return nullptr;
+}
 #endif // GGML_CUDA_FA_ALL_QUANTS
 
 } // namespace
@@ -941,6 +958,7 @@ ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type type) {
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_PQ2_0M:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
@@ -985,6 +1003,7 @@ ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type type) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_PQ2_0M:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_TURBO2_0:
         case GGML_TYPE_TURBO3_0:
@@ -1017,6 +1036,7 @@ ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type type) {
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_PQ2_0M:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ2_S:
@@ -1073,41 +1093,14 @@ ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type type) {
     return result;
 }
 
-#ifdef GGML_CUDA_FA_ALL_QUANTS
-// The original direct_attention type set (F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0)
-// is a fully-connected cross product - every pair among them has a native
-// kernel instantiated. TurboQuant breaks that assumption: turbo only pairs
-// natively with {f16, q8_0, turbo2, turbo3, turbo4, turbo5, turbo6} (see
-// kv_stream_resolve_native_partial_for_v above), not with Q4_0/Q4_1/Q5_0/
-// Q5_1/BF16. direct_attention is a per-type capability flag, so without this
-// explicit pairwise check, get_attention_mode would wrongly select DIRECT
-// for e.g. (Q4_0, TURBO2_0) - a pair with no instantiated kernel - and hit
-// the GGML_ASSERT in ggml_cuda_flash_attn_ext_streamed that guards against
-// exactly that.
-static bool kv_stream_direct_attention_pair_supported(ggml_type type_k, ggml_type type_v) {
-    const auto is_turbo = [](ggml_type t) {
-        return ggml_cuda_is_turbo_type(t);
-    };
-    if (!is_turbo(type_k) && !is_turbo(type_v)) {
-        return true;
-    }
-    const auto turbo_compatible = [&](ggml_type t) {
-        return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || is_turbo(t);
-    };
-    return turbo_compatible(type_k) && turbo_compatible(type_v);
-}
-#endif // GGML_CUDA_FA_ALL_QUANTS
-
 ggml_backend_cuda_kv_stream_attention_mode
 ggml_backend_cuda_kv_stream_get_attention_mode(ggml_type type_k, ggml_type type_v) {
     const auto capabilities_k = ggml_backend_cuda_kv_stream_get_type_capabilities(type_k);
     const auto capabilities_v = ggml_backend_cuda_kv_stream_get_type_capabilities(type_v);
-#ifdef GGML_CUDA_FA_ALL_QUANTS
     if (capabilities_k.direct_attention && capabilities_v.direct_attention &&
-            kv_stream_direct_attention_pair_supported(type_k, type_v)) {
+            kv_stream_resolve_native_partial(type_k, type_v) != nullptr) {
         return GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_DIRECT;
     }
-#endif // GGML_CUDA_FA_ALL_QUANTS
     if (capabilities_k.storage && capabilities_v.storage &&
             capabilities_k.online_write && capabilities_v.online_write &&
             capabilities_k.decode_f16 && capabilities_v.decode_f16 &&
@@ -1349,15 +1342,39 @@ static bool kv_stream_collect_timing(ggml_cuda_kv_stream_transfer_ring * ring) {
     return true;
 }
 
+// Keep the padded attention shape but fill the unoccupied tail on the device.
+static void kv_stream_copy_rows(
+        ggml_cuda_kv_stream_transfer_ring * ring, ggml_cuda_kv_stream_resident_cache * cache,
+        cudaStream_t stream, char * dst, const void * src, size_t stride, int64_t begin, int64_t rows) {
+    const int64_t used = std::max<int64_t>(0, std::min<int64_t>(rows, int64_t(ring->used_rows) - begin));
+    if (used > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, static_cast<const char *>(src) + begin*stride, used*stride, cudaMemcpyHostToDevice, stream));
+        ++ring->host_to_device_copy_commands;
+        if (cache) {
+            cache->stats.host_to_device_bytes += used*stride;
+        }
+    }
+    if (used < rows) {
+        CUDA_CHECK(cudaMemsetAsync(dst + used*stride, 0, (rows - used)*stride, stream));
+    }
+}
+
+static void kv_stream_copy_span(
+        ggml_cuda_kv_stream_transfer_ring * ring, const kv_stream_graph_request & first,
+        uint32_t slot, uint32_t pages) {
+    GGML_ASSERT(first.k_nb1 == first.k_row_bytes*first.n_head_kv && first.k_nb2 == first.k_row_bytes);
+    GGML_ASSERT(first.v_nb1 == first.v_row_bytes*first.n_head_kv && first.v_nb2 == first.v_row_bytes);
+    const int64_t rows = int64_t(pages)*first.token_count;
+    char * k = ring->pool_data + size_t(slot)*first.k_bytes;
+    char * v = ring->pool_data + size_t(ring->active_slots)*first.k_bytes + size_t(slot)*first.v_bytes;
+    kv_stream_copy_rows(ring, ring->graph_resident_cache, ring->copy_stream, k, first.k_data, first.k_nb1, first.token_begin, rows);
+    kv_stream_copy_rows(ring, ring->graph_resident_cache, ring->copy_stream, v, first.v_data, first.v_nb1, first.token_begin, rows);
+}
+
 static void kv_stream_graph_upload(
         ggml_cuda_kv_stream_transfer_ring * ring,
         kv_stream_graph_request & request,
         uint32_t slot) {
-    // Preserve the host cache's compact token-major layout. This makes each
-    // page one contiguous K transfer plus one contiguous V transfer.
-    char * k_stage = ring->pool_data + size_t(slot)*request.k_bytes;
-    char * v_stage = ring->pool_data +
-        size_t(ring->active_slots)*request.k_bytes + size_t(slot)*request.v_bytes;
     if (ring->slot_used[slot]) {
         CUDA_CHECK(cudaStreamWaitEvent(ring->copy_stream, ring->consumed[slot], 0));
         ++ring->stage_slot_reuses;
@@ -1369,17 +1386,7 @@ static void kv_stream_graph_upload(
     if (ring->timing_current && !ring->copy_sample_recorded) {
         CUDA_CHECK(cudaEventRecord(ring->copy_sample_start, ring->copy_stream));
     }
-    GGML_ASSERT(request.k_nb1 == request.k_row_bytes*request.n_head_kv);
-    GGML_ASSERT(request.k_nb2 == request.k_row_bytes);
-    GGML_ASSERT(request.v_nb1 == request.v_row_bytes*request.n_head_kv);
-    GGML_ASSERT(request.v_nb2 == request.v_row_bytes);
-    CUDA_CHECK(cudaMemcpyAsync(
-        k_stage, request.k_data + request.token_begin*request.k_nb1,
-        request.k_bytes, cudaMemcpyHostToDevice, ring->copy_stream));
-    CUDA_CHECK(cudaMemcpyAsync(
-        v_stage, request.v_data + request.token_begin*request.v_nb1,
-        request.v_bytes, cudaMemcpyHostToDevice, ring->copy_stream));
-    ring->host_to_device_copy_commands += 2;
+    kv_stream_copy_span(ring, request, slot, 1);
     if (request.deadline_sample) {
         CUDA_CHECK(cudaMemsetAsync(
             ring->ready_flags_device + slot, 1, sizeof(uint32_t), ring->copy_stream));
@@ -1402,10 +1409,6 @@ static void kv_stream_graph_upload(
         ring->current_ring_peak_occupancy, ring->current_occupancy);
     ++ring->asynchronous_page_uploads;
     ++ring->current_epoch_uploads;
-    if (ring->graph_resident_cache != nullptr) {
-        ring->graph_resident_cache->stats.host_to_device_bytes +=
-            request.k_bytes + request.v_bytes;
-    }
     if (ring->current_layer != KV_STREAM_NO_LAYER && request.layer > ring->current_layer) {
         ++ring->cross_layer_prefetches;
     }
@@ -1451,20 +1454,7 @@ static void kv_stream_graph_upload_batch(
     if (ring->timing_current && !ring->copy_sample_recorded) {
         CUDA_CHECK(cudaEventRecord(ring->copy_sample_start, ring->copy_stream));
     }
-    GGML_ASSERT(first.k_nb1 == first.k_row_bytes*first.n_head_kv);
-    GGML_ASSERT(first.k_nb2 == first.k_row_bytes);
-    GGML_ASSERT(first.v_nb1 == first.v_row_bytes*first.n_head_kv);
-    GGML_ASSERT(first.v_nb2 == first.v_row_bytes);
-    char * k_stage = ring->pool_data + size_t(first_slot)*first.k_bytes;
-    char * v_stage = ring->pool_data +
-        size_t(ring->active_slots)*first.k_bytes + size_t(first_slot)*first.v_bytes;
-    CUDA_CHECK(cudaMemcpyAsync(
-        k_stage, first.k_data + first.token_begin*first.k_nb1,
-        size_t(batch_pages)*first.k_bytes, cudaMemcpyHostToDevice, ring->copy_stream));
-    CUDA_CHECK(cudaMemcpyAsync(
-        v_stage, first.v_data + first.token_begin*first.v_nb1,
-        size_t(batch_pages)*first.v_bytes, cudaMemcpyHostToDevice, ring->copy_stream));
-    ring->host_to_device_copy_commands += 2;
+    kv_stream_copy_span(ring, first, first_slot, batch_pages);
 
     for (uint32_t page = 0; page < batch_pages; ++page) {
         auto & request = ring->graph_requests[first_request + page];
@@ -1492,10 +1482,6 @@ static void kv_stream_graph_upload_batch(
         ++ring->current_occupancy;
         ++ring->asynchronous_page_uploads;
         ++ring->current_epoch_uploads;
-        if (ring->graph_resident_cache != nullptr) {
-            ring->graph_resident_cache->stats.host_to_device_bytes +=
-                request.k_bytes + request.v_bytes;
-        }
         if (ring->current_layer != KV_STREAM_NO_LAYER && request.layer > ring->current_layer) {
             ++ring->cross_layer_prefetches;
         }
@@ -1567,6 +1553,13 @@ static void kv_stream_graph_fill_free_slots(ggml_cuda_kv_stream_transfer_ring * 
         if (ring->slot_request[slot] != KV_STREAM_NO_REQUEST) {
             continue;
         }
+        if (ring->next_request == ring->graph_requests.size()) {
+            break;
+        }
+        const uint32_t preferred = ring->graph_requests[ring->next_request].slot;
+        if (preferred != UINT32_MAX && preferred != slot) {
+            continue;
+        }
         const uint32_t scheduled = kv_stream_graph_schedule_batch(ring, slot);
         if (scheduled == 0) {
             break;
@@ -1628,11 +1621,13 @@ static void kv_stream_graph_release(
 
 } // namespace
 
-void ggml_cuda_kv_stream_graph_begin(ggml_cuda_kv_stream_transfer_ring * ring) {
+void ggml_cuda_kv_stream_graph_begin(ggml_cuda_kv_stream_transfer_ring * ring, uint32_t verify_tokens, uint32_t used_rows) {
     GGML_ASSERT(ring != nullptr);
     const bool timing_available = kv_stream_collect_timing(ring);
     ring->graph_active = true;
     ring->graph_decode = true;
+    ring->verify_tokens = verify_tokens;
+    ring->used_rows = used_rows;
     ring->graph_decode_span_pages = ring->forced_decode_span_pages != 0 ?
         ring->forced_decode_span_pages :
         (ring->span_tuner.use_bounded() ? KV_STREAM_DECODE_SPAN_PAGES : UINT32_MAX);
@@ -1668,26 +1663,24 @@ bool ggml_cuda_kv_stream_graph_add_attention(
     if (ring->graph_resident_cache != nullptr && ring->graph_resident_cache != resident_cache) {
         return false;
     }
-    ring->graph_decode = ring->graph_decode && dst->src[0]->ne[1] == 1;
-    if (dst->src[0]->ne[1] != 1) {
-        // Graphs are rebuilt across warmup, prompt chunks, and slot reuse.
-        // Relearn pointer-to-layer identity once per prefill graph while the
-        // resident page contents are refreshed by the local multi-token path.
-        if (ring->graph_resident_cache == nullptr) {
-            resident_cache->layer_by_k.clear();
-            resident_cache->layer_by_data.clear();
-            resident_cache->next_layer = 0;
-            ring->graph_resident_cache = resident_cache;
-        }
-        const uint32_t resident_layer = kv_stream_resident_layer(resident_cache, K->data);
-        resident_cache->layer_by_data[K->data] = resident_layer;
-        resident_cache->layer_by_data[V->data] = resident_layer;
-        char * layer_base = resident_cache->pool_data + resident_cache->scratch_bytes +
-            resident_cache->layer_offsets[resident_layer]*resident_cache->page_bytes;
-        resident_cache->mirror_by_data[K->data] = layer_base;
-        resident_cache->mirror_by_data[V->data] = layer_base +
-            size_t(resident_cache->layer_pages[resident_layer])*K->nb[1]*resident_cache->page_tokens;
-        return false;
+    const int64_t queries = dst->src[0]->ne[1];
+    // Wide verification lost time on the A4000 when only one or two pages could be staged.
+    // A complete Q8 layer copies in one batch locally. Prefetch splits it at dirty pages.
+    const bool local_q8 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+        K->ne[1] <= int64_t(ring->active_slots)*resident_cache->page_tokens;
+    const bool verify = queries > 1 && queries == ring->verify_tokens && !local_q8 &&
+        (queries <= 16 || ring->active_slots >= 3) &&
+        resident_cache->dirty_rows.size() == ring->verify_tokens && !resident_cache->all_pages_mutable;
+    if (!dst->src[3] || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
+        ring->used_rows = UINT32_MAX;
+    }
+    const bool plan = queries == 1 || verify;
+    ring->graph_decode = ring->graph_decode && plan;
+    if (!plan && ring->graph_resident_cache == nullptr) {
+        // Relearn pointer-to-layer identity on prefill and slot reuse.
+        resident_cache->layer_by_k.clear();
+        resident_cache->layer_by_data.clear();
+        resident_cache->next_layer = 0;
     }
     ring->graph_resident_cache = resident_cache;
     // Resident placement is stable across evaluations, while deadlines must
@@ -1701,6 +1694,9 @@ bool ggml_cuda_kv_stream_graph_add_attention(
     resident_cache->mirror_by_data[V->data] = layer_base +
         size_t(resident_cache->layer_pages[resident_layer])*K->nb[1]*resident_cache->page_tokens;
 
+    if (!plan) {
+        return false;
+    }
     const int64_t block_tokens = resident_cache->page_tokens;
     const int nchunks = int((K->ne[1] + block_tokens - 1)/block_tokens);
     if (uint32_t(nchunks) <= resident_cache->layer_pages[resident_layer]) {
@@ -1739,6 +1735,12 @@ bool ggml_cuda_kv_stream_graph_add_attention(
         request.v_head_bytes = v_row_bytes*token_count;
         request.v_bytes = request.v_head_bytes*V->ne[2];
         request.layer = layer;
+        // Keep a fully streamed verification layer contiguous for a single attention launch.
+        if (verify && resident_cache->layer_pages[resident_layer] == 0 && uint32_t(nchunks) <= ring->active_slots &&
+                uint32_t(nchunks) <= ring->graph_decode_span_pages &&
+                K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
+            request.slot = (layer % (ring->active_slots/nchunks))*nchunks + page;
+        }
         request.mutable_tail = chunk == nchunks - 1 ||
             kv_stream_page_mutable(resident_cache, page);
         request.eligible = !request.mutable_tail;
@@ -1753,6 +1755,11 @@ bool ggml_cuda_kv_stream_graph_add_attention(
 void ggml_cuda_kv_stream_graph_finalize(
         ggml_cuda_kv_stream_transfer_ring * ring, cudaStream_t compute_stream) {
     GGML_ASSERT(ring != nullptr);
+    // Local copies and prefetched layers cannot own the same slots in a mixed graph.
+    if (ring->verify_tokens && !ring->graph_decode) {
+        ring->graph_requests.clear();
+        ring->graph_layer_by_k.clear();
+    }
     ring->last_graph_decode = ring->graph_decode;
     ring->last_graph_bounded = ring->graph_decode_span_pages != UINT32_MAX;
     ring->last_graph_streamed = !ring->graph_requests.empty();
@@ -1762,6 +1769,11 @@ void ggml_cuda_kv_stream_graph_finalize(
     }
     if (ring->timing_current) {
         CUDA_CHECK(cudaEventRecord(ring->eval_start, compute_stream));
+    }
+    if (ring->verify_tokens != 0) {
+        // Earlier graphs can still be writing pages that are immutable in this graph.
+        CUDA_CHECK(cudaEventRecord(ring->producer_ready, compute_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(ring->copy_stream, ring->producer_ready, 0));
     }
     kv_stream_graph_fill_free_slots(ring);
 }
@@ -1808,13 +1820,10 @@ void ggml_cuda_flash_attn_ext_streamed(
         ggml_backend_cuda_kv_stream_get_attention_mode(K->type, V->type);
     const bool convert_to_f16 =
         attention_mode == GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_F16;
-#ifdef GGML_CUDA_FA_ALL_QUANTS
-    const kv_stream_native_partial_fn native_partial =
-        attention_mode == GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_DIRECT ?
-            kv_stream_resolve_native_partial(K->type, V->type) : nullptr;
-    GGML_ASSERT(attention_mode != GGML_BACKEND_CUDA_KV_STREAM_ATTENTION_DIRECT ||
-        native_partial != nullptr);
-#endif // GGML_CUDA_FA_ALL_QUANTS
+    const auto partial = convert_to_f16 ?
+        &ggml_cuda_flash_attn_ext_vec_partial_case<KV_STREAM_HEAD_DIM, GGML_TYPE_F16, GGML_TYPE_F16> :
+        kv_stream_resolve_native_partial(K->type, V->type);
+    GGML_ASSERT(partial != nullptr);
     const to_fp16_cuda_t converter_k = convert_to_f16 && K->type != GGML_TYPE_F16 ?
         ggml_get_to_fp16_cuda(K->type) : nullptr;
     const to_fp16_cuda_t converter_v = convert_to_f16 && V->type != GGML_TYPE_F16 ?
@@ -1825,8 +1834,6 @@ void ggml_cuda_flash_attn_ext_streamed(
         resident_cache->page_tokens : kv_stream_block_tokens(dst, stage_bytes);
     const int nchunks = (K->ne[1] + block_tokens - 1)/block_tokens;
     const int nrows = ggml_nrows(dst);
-    const uint32_t maximum_streamed_span_pages = Q->ne[1] == 1 ?
-        transfer_ring->graph_decode_span_pages : UINT32_MAX;
 
     struct chunk_descriptor {
         int64_t token_begin = 0;
@@ -1859,6 +1866,8 @@ void ggml_cuda_flash_attn_ext_streamed(
         0 : resident_cache->layer_pages[resident_layer];
     const bool graph_planned = kv_stream_graph_layer_begin(
         transfer_ring, K->data, ctx.stream());
+    const uint32_t maximum_streamed_span_pages = Q->ne[1] == 1 || graph_planned ?
+        transfer_ring->graph_decode_span_pages : UINT32_MAX;
 
     std::vector<chunk_descriptor> chunks(nchunks);
     std::vector<size_t> streamed_chunks;
@@ -1951,9 +1960,7 @@ void ggml_cuda_flash_attn_ext_streamed(
     // Turbo on either side makes the per-page F16 conversion wasteful: the
     // plain native kernels take mixed turbo + q8_0/f16 pairs directly.
     // Narrowed to both sides in {turbo, q8_0, f16} with at least one turbo:
-    // the tip's pair check (kv_stream_direct_attention_pair_supported)
-    // encodes the same set, and the VEC dispatch has no BF16/Q4_x/Q5_x
-    // x turbo instances.
+    // Mixed turbo and BF16/Q4_x/Q5_x pairs have no VEC instances.
     const auto turbo_kv = [](ggml_type t) {
         return ggml_cuda_is_turbo_type(t);
     };
@@ -1995,7 +2002,9 @@ void ggml_cuda_flash_attn_ext_streamed(
     ggml_cuda_pool_alloc<float2> meta(pool);
     ggml_cuda_pool_alloc<float> accumulator(pool);
     ggml_cuda_pool_alloc<float2> accumulator_meta(pool);
-    const bool needs_partial_reduction = effective_convert || (!streamed_chunks.empty() && nchunks > 1);
+    // Keep the more accurate partial sums for F16 decode, even when all pages are resident.
+    const bool f16_decode = Q->ne[1] == 1 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+    const bool needs_partial_reduction = effective_convert || f16_decode || (!streamed_chunks.empty() && nchunks > 1);
     if (needs_partial_reduction) {
         parts.alloc(size_t(partial_count)*workspace_elements);
         meta.alloc(size_t(partial_count)*workspace_rows);
@@ -2003,12 +2012,13 @@ void ggml_cuda_flash_attn_ext_streamed(
         accumulator_meta.alloc(nrows);
     }
 
-    auto upload = [&](const chunk_descriptor & desc, cudaStream_t stream) {
+    auto upload = [&](const chunk_descriptor & desc, cudaStream_t stream, size_t pages = 1) {
         if (!desc.upload) {
             return;
         }
         GGML_ASSERT(K->nb[1] == desc.k_stage_token_stride && K->nb[2] == desc.k_stage_head_stride);
         GGML_ASSERT(V->nb[1] == desc.v_stage_token_stride && V->nb[2] == desc.v_stage_head_stride);
+        GGML_ASSERT(pages == 1 || !desc.resident_refresh);
         size_t dirty_row_count = 0;
         if (resident_cache != nullptr && desc.resident_refresh &&
                 !resident_cache->all_pages_mutable) {
@@ -2038,16 +2048,8 @@ void ggml_cuda_flash_attn_ext_streamed(
             resident_cache->stats.host_to_device_bytes += dirty_bytes;
             return;
         }
-        CUDA_CHECK(cudaMemcpyAsync(
-            desc.k_stage, static_cast<const char *>(K->data) + desc.token_begin*K->nb[1],
-            desc.k_bytes, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(
-            desc.v_stage, static_cast<const char *>(V->data) + desc.token_begin*V->nb[1],
-            desc.v_bytes, cudaMemcpyHostToDevice, stream));
-        transfer_ring->host_to_device_copy_commands += 2;
-        if (resident_cache != nullptr) {
-            resident_cache->stats.host_to_device_bytes += desc.k_bytes + desc.v_bytes;
-        }
+        kv_stream_copy_rows(transfer_ring, resident_cache, stream, desc.k_stage, K->data, K->nb[1], desc.token_begin, int64_t(pages)*desc.token_count);
+        kv_stream_copy_rows(transfer_ring, resident_cache, stream, desc.v_stage, V->data, V->nb[1], desc.token_begin, int64_t(pages)*desc.token_count);
     };
 
     auto schedule_streamed = [&](size_t stream_index) {
@@ -2084,10 +2086,6 @@ void ggml_cuda_flash_attn_ext_streamed(
             }
             ++count;
         }
-        // The wide memcpy relies on host contiguity; upload() carried these
-        // asserts, so repeat them here (the batch path skips upload()).
-        GGML_ASSERT(K->nb[1] == first.k_stage_token_stride && K->nb[2] == first.k_stage_head_stride);
-        GGML_ASSERT(V->nb[1] == first.v_stage_token_stride && V->nb[2] == first.v_stage_head_stride);
         for (size_t i = 0; i < count; ++i) {
             auto & member = chunks[streamed_chunks[stream_index + i]];
             if (transfer_ring->slot_used[member.slot]) {
@@ -2096,16 +2094,7 @@ void ggml_cuda_flash_attn_ext_streamed(
                 ++transfer_ring->stage_slot_reuses;
             }
         }
-        CUDA_CHECK(cudaMemcpyAsync(
-            first.k_stage, static_cast<const char *>(K->data) + first.token_begin*K->nb[1],
-            count*first.k_bytes, cudaMemcpyHostToDevice, transfer_ring->copy_stream));
-        CUDA_CHECK(cudaMemcpyAsync(
-            first.v_stage, static_cast<const char *>(V->data) + first.token_begin*V->nb[1],
-            count*first.v_bytes, cudaMemcpyHostToDevice, transfer_ring->copy_stream));
-        transfer_ring->host_to_device_copy_commands += 2;
-        if (resident_cache != nullptr) {
-            resident_cache->stats.host_to_device_bytes += count*(first.k_bytes + first.v_bytes);
-        }
+        upload(first, transfer_ring->copy_stream, count);
         // Record a ready event per member: one shared batch event would be
         // re-recorded by a refill before a partially consumed span's later
         // members are waited on (F16 mode always spans one page), stalling
@@ -2236,12 +2225,23 @@ void ggml_cuda_flash_attn_ext_streamed(
                 const uint32_t resident_span_pages =
                     std::min<uint32_t>(uint32_t(nchunks), resident_layer_pages);
                 GGML_ASSERT(resident_span_pages > 0);
-                for (uint32_t page = 0; page < resident_span_pages; ++page) {
-                    upload(chunks[page], ctx.stream());
-                    if (chunks[page].upload &&
-                            resident_cache->precise_dirty_tracking[resident_layer]) {
-                        resident_cache->dirty[
-                            kv_stream_resident_index(resident_cache, resident_layer, page)] = 0;
+                for (uint32_t page = 0; page < resident_span_pages;) {
+                    if (!chunks[page].upload) {
+                        ++page;
+                        continue;
+                    }
+                    // Batch contiguous cold pages. Refreshes may copy only individual dirty rows.
+                    const uint32_t first = page++;
+                    if (!chunks[first].resident_refresh) {
+                        while (page < resident_span_pages && chunks[page].upload && !chunks[page].resident_refresh) {
+                            ++page;
+                        }
+                    }
+                    upload(chunks[first], ctx.stream(), page - first);
+                    if (resident_cache->precise_dirty_tracking[resident_layer]) {
+                        for (uint32_t i = first; i < page; ++i) {
+                            resident_cache->dirty[kv_stream_resident_index(resident_cache, resident_layer, i)] = 0;
+                        }
                     }
                 }
                 desc.token_count = int64_t(resident_span_pages)*block_tokens;
@@ -2331,17 +2331,21 @@ void ggml_cuda_flash_attn_ext_streamed(
         staged_dst.src[2] = effective_convert ? &converted_v : &staged_v;
         staged_dst.src[3] = staged_mask_ptr;
 
-        // Preserve normal CUDA flash attention when the active cache is fully resident or fits in one streamed page.
-        // This avoids a partial reduction and keeps logits identical to a non-streamed cache.
-        if (!effective_convert && (streamed_chunks.empty() || nchunks == 1)) {
+        // A contiguous F16 verification span can use the same reduction as resident attention.
+        const bool full_verify = !effective_convert && graph_planned && Q->ne[1] > 1 && desc.token_count == K->ne[1] &&
+            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+        if (!needs_partial_reduction || full_verify) {
             ggml_cuda_flash_attn_ext(ctx, &staged_dst);
-            if (desc.streamed) {
+            for (uint32_t page = 0; page < streamed_span_pages; ++page) {
+                const auto & member = chunks[chunk + page];
                 if (graph_planned) {
-                    kv_stream_graph_release(transfer_ring, desc.request_index, ctx.stream());
-                    kv_stream_graph_fill_free_slots(transfer_ring);
+                    kv_stream_graph_release(transfer_ring, member.request_index, ctx.stream());
                 } else {
-                    CUDA_CHECK(cudaEventRecord(transfer_ring->consumed[desc.slot], ctx.stream()));
+                    CUDA_CHECK(cudaEventRecord(transfer_ring->consumed[member.slot], ctx.stream()));
                 }
+            }
+            if (graph_planned) {
+                kv_stream_graph_fill_free_slots(transfer_ring);
             }
             return;
         }
@@ -2349,7 +2353,6 @@ void ggml_cuda_flash_attn_ext_streamed(
         GGML_ASSERT(needs_partial_reduction);
 
         // Keep each staged KV span alive while all bounded query tiles consume it.
-        // This bounds vector scratch without issuing another H2D transfer for the span.
         for (int64_t query_begin = 0; query_begin < Q->ne[1]; query_begin += workspace_queries) {
             const int64_t query_count = std::min<int64_t>(
                 workspace_queries, Q->ne[1] - query_begin);
@@ -2383,18 +2386,7 @@ void ggml_cuda_flash_attn_ext_streamed(
                 GGML_ABORT("fatal error");
 #endif // GGML_CUDA_KV_STREAM_MMA_PARTIAL
             } else {
-                if (effective_convert) {
-                    ggml_cuda_flash_attn_ext_vec_partial_case<
-                        KV_STREAM_HEAD_DIM, GGML_TYPE_F16, GGML_TYPE_F16>(
-                            ctx, &query_dst, parts.ptr, meta.ptr, partial_count);
-                } else {
-#ifdef GGML_CUDA_FA_ALL_QUANTS
-                    GGML_ASSERT(native_partial != nullptr);
-                    native_partial(ctx, &query_dst, parts.ptr, meta.ptr, partial_count);
-#else
-                    GGML_ABORT("native quantized KV streaming requires GGML_CUDA_FA_ALL_QUANTS");
-#endif // GGML_CUDA_FA_ALL_QUANTS
-                }
+                partial(ctx, &query_dst, parts.ptr, meta.ptr, partial_count);
             }
 
             const int tile_nrows = int(query_count*rows_per_query);
@@ -2809,6 +2801,9 @@ static void ggml_cuda_flash_attn_ext_mma_turbo_dispatch_ncols1_8(ggml_backend_cu
     const ggml_tensor * Q = dst->src[0]; // ncols2 == 8: (1,8),(2,8),(4,8)
     if (Q->ne[1] <= 1) { ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 1, 8, type_K, type_V>(ctx, dst); return; }
     if (Q->ne[1] <= 2) { ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 2, 8, type_K, type_V>(ctx, dst); return; }
+    if constexpr (ggml_cuda_fattn_mma_turbo_8x8_compiled(DKQ, type_K, type_V)) {
+        if (Q->ne[1] > 4) { ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 8, 8, type_K, type_V>(ctx, dst); return; }
+    }
     ggml_cuda_flash_attn_ext_mma_turbo_case<DKQ, DV, 4, 8, type_K, type_V>(ctx, dst); // Q->ne[1] in {3,4}
 }
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
@@ -3742,6 +3737,38 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return kernel;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_fattn_turbo56_mma_matched(const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    // turbo6/turbo6 single-token decode at 512 stays on the f16 conversion.
+    return ggml_cuda_fattn_mma_turbo56_pair_compiled(K->type, V->type) &&
+        (Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) &&
+        !(Q->ne[0] == 512 && Q->ne[1] == 1 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO6_0);
+}
+
+// true if the op runs on the fused turbo MMA kernels, which read K/V in place: no f16 scratch is needed
+static bool ggml_cuda_fattn_turbo_mma_applies(const int device, const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const int cc = ggml_cuda_info().devices[device].cc;
+    // The 256-wide turbo2 pair stays on VEC.
+    const bool turbo234_matched = K->type == V->type &&
+        (((K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0) && (Q->ne[0] == 128 || Q->ne[0] == 256)) ||
+         (K->type == GGML_TYPE_TURBO2_0 && Q->ne[0] == 128));
+    if (!ggml_cuda_turbo_mma_fused() || !(ggml_cuda_fattn_turbo56_mma_matched(dst) || turbo234_matched) ||
+            V->ne[0] != Q->ne[0] || !turing_mma_available(cc) || ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false;
+    }
+    // 5-16 queries (one or two 8x8 tiles), measured on an RTX A4000
+    const bool use_8x8 = cc == GGML_CUDA_CC_AMPERE_GA10X && ampere_mma_available(cc) && ggml_cuda_fattn_mma_turbo_8x8_compiled(Q->ne[0], K->type, V->type) &&
+        ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
+    return Q->ne[1] <= (use_8x8 ? 16 : 4);
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_UNUSED(device);
@@ -3752,6 +3779,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_fattn_turbo_mma_applies(device, dst)) {
+        return ggml_nbytes(dst);
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 
@@ -3947,22 +3980,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // The fused loaders read consecutive K/V rows. Indexed bias and row lists require the generic dispatch.
+    // The fused loaders follow kv_rows. An indexed bias requires the generic dispatch.
     {
         const ggml_tensor * Q = dst->src[0];
-        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        // turbo6/turbo6 single-token decode at 512 stays on the f16 conversion.
-        const bool turbo56_matched = ggml_cuda_fattn_mma_turbo56_pair_compiled(K->type, V->type) &&
-            (Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) &&
-            !(Q->ne[0] == 512 && Q->ne[1] == 1 && K->type == GGML_TYPE_TURBO6_0 && V->type == GGML_TYPE_TURBO6_0);
-        // The 256-wide turbo2 pair stays on VEC.
-        const bool turbo234_matched = K->type == V->type &&
-            (((K->type == GGML_TYPE_TURBO4_0 || K->type == GGML_TYPE_TURBO3_0) && (Q->ne[0] == 128 || Q->ne[0] == 256)) ||
-             (K->type == GGML_TYPE_TURBO2_0 && Q->ne[0] == 128));
-        if (ggml_cuda_turbo_mma_fused() && (turbo56_matched || turbo234_matched)
-                && Q->ne[1] <= 4 && V->ne[0] == Q->ne[0] && turing_mma_available(cc)
-                && dst->src[5] == nullptr && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
-            if (turbo56_matched) {
+        if (ggml_cuda_fattn_turbo_mma_applies(device, dst)) {
+            if (ggml_cuda_fattn_turbo56_mma_matched(dst)) {
                 switch (Q->ne[0]) {
                     case 128: ggml_cuda_flash_attn_ext_mma_turbo56<128>(ctx, dst); return;
                     case 256: ggml_cuda_flash_attn_ext_mma_turbo56<256>(ctx, dst); return;

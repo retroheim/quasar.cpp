@@ -275,6 +275,30 @@ CPU-only Release A/B alternated binaries for nine pairs per core. Results are me
 
 All eight CPU suites passed. Twelve live `/completion` fixtures matched their full response's selected fields, exact field order, and baseline results across TinyStories 260K F32 and 15M Q4_0.
 
+## Backend sampling with token IDs only
+
+With backend sampling enabled, the server needs just the selected token ID for ordinary generation when `n_probs` is zero and speculative decoding is off. A fully offloaded sampler can omit its logits, probabilities and candidate IDs. If sampling finishes on the CPU, the backend still supplies the intermediate scores and IDs. Requests for probabilities retain the usual outputs.
+
+One RTX A4000 run used Qwen3 0.6B Q8_0 with all 29 layers offloaded. Two contexts decoded 32 tokens each per pair, alternating order for 18 pairs per chain. Both started with token 42 and used seed 42 for distribution sampling. All 1,728 generated token IDs matched. The table excludes two warmup pairs per chain. Times cover decode, reading the selected token and accepting it. They exclude HTTP processing. Bytes count the sampler output payload per token from tensor sizes.
+
+| Backend chain | Full bytes | ID only bytes | Full us/token | ID only us/token | Median paired throughput change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Greedy | 607,748 | 4 | 2,956 | 2,863 | +3.3% |
+| Distribution over the full vocabulary | 1,215,492 | 4 | 3,144 | 2,983 | +6.0% |
+| Top-40 then distribution | 484 | 4 | 2,967 | 2,958 | +0.3% |
+
+Top-40 already transfers a small shortlist. Its timing difference was too small to call a clear win. These measurements cover one small model and one GPU. CPU sampling is unchanged.
+
+`test-backend-sampler --test test_backend_token_only` checks mixed output requirements in one batch. `test_backend_token_only_slot_reuse` switches probability output on and off for the same server slot.
+
+### Sampling buffer size and row ordering
+
+An ordinary backend sampler now reads a view of the existing logits. Empty outputs and reserve graphs with too few rows still get padding. On Qwen3 0.6B Q8_0, CPU, 151,936 vocabulary entries, context 512, this removed one graph node and reduced the reserved compute buffer from 604.60 to 307.27 MiB. This measures CPU scratch space. GPU allocation depends on the scheduler and model.
+
+When a batch produces rows out of order, Quasar exchanges the larger of the two populated ranges for sampled logits, probabilities and candidate IDs. It still swaps the raw output rows in full. For a 151,936-entry vocabulary, a CPU microbenchmark of two rows with no sampler arrays populated went from 76.9 to 19.1 us per swap. For 248,320 entries it went from 126.9 to 31.5 us. The benchmark alternated order over 32 pairs of 20 swaps on a Ryzen 9 5950X. These savings only apply when rows move. Both rows already in order means zero swaps.
+
+A separate CPU check matched all 216 generated IDs across greedy, full distribution and top-40 in 18 alternating pairs of four steps per chain. Run order affected timings, so these results establish output agreement only. The earlier A4000 timings predate the padding and row changes.
+
 ## Completion probability response assembly
 
 `test-server-component --bench-completion-probabilities` measures JSON assembly in both probability and log-probability modes. Shapes are one generated token with five alternatives, 64 tokens with 20 alternatives each, and 128 tokens with no alternatives. The fixtures include complete and incomplete UTF-8 pieces. Process CPU time excludes sampling and JSON text serialization.

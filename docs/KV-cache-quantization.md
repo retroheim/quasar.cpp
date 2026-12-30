@@ -95,9 +95,14 @@ with `GGML_CUDA_FA_ALL_QUANTS`, at head dims 128, 256 and, on CUDA, 512.
 
 ## On-demand layer calibration
 
-For a specific GGUF and deployment, test which attention layers benefit most from Q8_0 keys. All other keys stay Turbo6 and all values stay Turbo4. Only the selected layers use the extra Q8 key rotation by default. They share one read-only rotation matrix per cache buffer type.
+For a specific GGUF and deployment, compare the Turbo6/Turbo4 preset with two ways to redistribute precision.
+
+- Balanced K/V uses `-ctk turbo5 -ctv turbo5 --kv-auto-asym off`. The last flag keeps the requested key type on high-GQA models. Some models are very sensitive to key precision, so check the measured result before using these flags.
+- Selective Q8_0 keys keep Turbo6 on the remaining layers and Turbo4 for all values. Only the selected layers use the extra Q8 key rotation by default. They share one read-only rotation matrix per cache buffer type.
 
 Run the local calibrator explicitly or schedule the same command with your own off-hours timer. The server never starts calibration or applies a report automatically.
+
+Treat `recommended_flags` as a cache fidelity recommendation. Agreement with F16 can improve while task accuracy falls. Compare the selected flags with the preset on your own scored tasks before deployment.
 
 ```bash
 python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity -m model.gguf \
@@ -106,9 +111,58 @@ python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity -m mo
 
 - Use disjoint, representative text files with enough tokens for the requested chunks. Keep a third sample for final evaluation. The script rejects identical token chunks across the two inputs.
 - The default is full offload on CUDA0. Use `--gpu-layers 12` for partial offload or `--device none` for CPU. F16 KV must fit. Budget for one model load per trial and two temporary logit files (about 592 MiB total for Qwen3 0.6B with these settings).
-- Each trial changes one layer and measures mean KL divergence against F16. The script ranks improvements and searches for the longest prefix that fits 35% of the F16 KV allocation, counting KV and rotation buffers across devices. This is a heuristic. It excludes weights, compute buffers and recurrent state.
-- The report recommends the combined profile only if held-out KL divergence falls, top-token agreement rises, perplexity does not increase and savings reach 65%. Otherwise `recommended_flags` keeps plain `--turbo-kv`. If that preset already exhausts the budget the script exits with an error.
+- The script measures Turbo5/Turbo5 once on calibration text. It also ranks single-layer Q8_0 key upgrades by mean KL divergence against F16 and searches for the longest prefix that fits the KV budget (default 35% of the F16 KV allocation, adjustable with `--kv-budget-pct`). This budget counts KV and rotation buffers across devices. It excludes weights, compute buffers and recurrent state.
+- The lowest calibration KL divergence within budget wins. The search keeps every measured single layer and every measured prefix that fits. More upgraded layers can increase the error, so the longest prefix can lose to a shorter one. The preset wins ties. The report includes `calibration_balanced` and `calibration_hybrid`. The latter is null if no individual upgrade improves KL divergence or no improving upgrade fits.
+- Only the winning alternative is compared with the preset on held-out text. It must lower KL divergence, raise top-token agreement, avoid increasing perplexity and stay within the KV budget (at least 65% savings by default). Otherwise `recommended_flags` keeps plain `--turbo-kv`. If the preset itself exceeds the budget the script exits with an error.
 - Copy `recommended_flags` to the CLI or server for this model. Recalibrate when changing the weights, backend, offload, context length or workload. Layer indices are zero-based model indices. Recurrent and shared-only layers cannot be selected. Positive adaptive modes, streamed KV, tiered KV and MLA are incompatible. C API clients must rebuild with the extended `llama_context_params` and initialize it with `llama_context_default_params()`.
+
+### Optional WinoGrande answer check
+
+Add `--winogrande questions.csv` to the calibration command above or the CUDA command below. Use a separate, labeled file in the format accepted by `llama-perplexity --winogrande`. Each line contains an index, a sentence with a blank marked by `_`, two choices and the correct choice number (1 or 2). Omit the header.
+
+For four-choice tasks such as math, code completion or logic, use `--hellaswag choices.txt` alone or alongside WinoGrande. Use six nonempty lines per example in the format accepted by `llama-perplexity --hellaswag`. Put the context first, the correct ending index (0-3) second, then the four endings in order. The tool scores continuations without executing code. It uses a fixed shuffle seed.
+
+If a profile passes validation, the script runs the preset and that profile on the same questions. It uses four parallel sequences and divides the context among them. Use a context large enough to fit all alternatives of every question. A skipped question, invalid score, layout mismatch or KV budget overrun stops calibration.
+
+Each requested check reports its own JSON field (`winogrande` or `hellaswag`) with total questions, correct counts, gains and losses. A gain fixes a wrong answer. A loss breaks a correct one. If losses exceed gains on either task, `accepted` becomes false and the recommendation reverts to the preset with no tuning overrides. Ties pass. This check never promotes a failed candidate or the separate scale128 experiment.
+
+The rule rejects even a one-answer decline. A small change can be sampling noise. Keep another independent task set for estimating final performance.
+
+### CUDA prefill and uniform cache tuning
+
+Use binaries from the same build on an idle device. Leave the prefill, fusion, GDN and rounding overrides unset. This mode compares uniform KV pairs and skips the individual layer search.
+
+```bash
+python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity --bench build/bin/llama-bench \
+    -m model.gguf --calibration train.txt --validation held-out.txt --ctx 512 --chunks 4 \
+    --test-scale128 --kv-budget-pct 67 > profile.json
+```
+
+- The default budget compares Turbo6/Turbo4 and Turbo5/Turbo5. Raising it above 35% also measures Turbo6/Turbo5, Turbo6/Turbo6 and Q8_0/Q8_0. Only pairs within budget get timed. Rotation buffers count toward the limit.
+- For each pair the script tests device defaults, the full `GGML_CUDA_PREFILL_OPT=1` setting, and activation fusion alone. The last option enables `GGML_CUDA_FWHT_MMQ=1` and `GGML_CUDA_FWHT_MMQ_GLU=1` with `GGML_CUDA_PREFILL_OPT=0`. This lets a GPU reuse quantized activations without also changing the J128 and gated delta net schedules. Optional `--test-scale128` adds a separate experiment with one activation scale per 128 values. It never enables this in `recommended_env`.
+- Each configuration gets four timings in each of two opposite orders. In both rounds median prefill at the requested context must improve at least 3% over the default Turbo6/Turbo4 run and median 32-token decode must retain at least 97% of baseline throughput.
+- KL divergence and perplexity must stay at or below baseline and top-token agreement must stay at or above it. The script checks the lowest-KL qualifying configuration in each group once on held-out text. A null candidate means none qualified on calibration. The normal recommendation falls back to the preset if validation fails.
+- Read `recommended_flags` and `recommended_env` together. Check `scale128_candidate` separately. Retest at deployment context length, on task prompts, and after changing model, GPU or build. Short-context KV bytes exclude temporary attention buffers and are not peak VRAM.
+
+#### Decode tuning
+
+Add `--tune-decode` to `--bench` and omit `--test-scale128`. Leave `GGML_CUDA_Q8CACHE` and `GGML_CUDA_FUSE_CHAIN` unset. This sweep compares the defaults with disabling shared activation quantization or elementwise chain fusion separately. Without the energy objective, both runs must gain at least 3% in 32-token decode and retain at least 97% of prefill throughput. Rank by mean decode speed, then KL divergence. Check the result again at production context depth.
+
+#### Optional GPU energy objective
+
+Add `--energy-gpu GPU-<full UUID>` to the command above. Copy the UUID from `nvidia-smi -L`. Leave `CUDA_VISIBLE_DEVICES` unset or set it to that UUID. The script pins both binaries to that board as logical `CUDA0`. Use an idle board with an NVML total energy counter. Other GPU work contributes to the readings.
+
+Each run reports board joules per token for prefill and decode. The score `workload_joules` adds the energy for one `--ctx` prefill and one separate 32-token decode starting at depth zero. Measure full requests separately to include startup, actual context depth and CPU costs.
+
+In both run orders the score must drop at least 3% and **each** phase must retain at least 97% of baseline throughput. This replaces the speed target for either sweep. The script ranks qualifying profiles by mean energy, breaking ties by KL divergence. The KV budget, quality checks, held-out validation and separate rounding experiment still apply. An unavailable or stalled energy counter stops calibration.
+
+When `--energy-gpu` accompanies an answer check, each dataset also reports baseline and candidate board joules and correct answers per joule. This interval covers one whole perplexity process per profile, including model load and teardown. The candidate must retain at least the preset's correct answers per joule on each dataset. A stalled counter fails the run. Retest on an idle board before adopting a recommendation.
+
+#### Quasar Intelligence Efficiency Score (QIES v1.0)
+
+Add `--usd-per-hour RATE` to `--energy-gpu` with at least one answer check to measure [QIES](quasar/INTELLIGENCE-EFFICIENCY.md). Use the hourly price of the whole host. Each evaluated dataset gets its own `efficiency` object in the JSON report. The local preset scores 100. A lower score, fewer correct answers or longer cold batch time vetoes the candidate. All existing quality and energy checks still apply.
+
+### Example of layer calibration
 
 Example measured on Qwen3 0.6B Q8_0, RTX A4000, with `--turbo-kv --turbo-kv-q8-layers 0,1,3,4,5,6,7,8,11,14`. The first four 512-token chunks from WikiText-2 test lines 1 and 1001 were used for calibration and validation respectively. The table uses a separate 16 chunks starting at line 3001 (4,080 predictions) against CUDA F16. Decode speed is the median of three separate 16,384-token prompt runs with 192 generated tokens.
 
@@ -186,3 +240,27 @@ its generic dequantize path leaves TQ weights in the WHT-rotated domain, so TQ
 models are unsupported on SYCL. For TQ MoE weights, the small-batch
 `MUL_MAT_ID` path routes experts on device and stays CUDA-graph capturable;
 only the large-batch fallback dequantizes to f16 and synchronizes the stream.
+
+### Tracing native TQ4_1S on CUDA
+
+For a model run, set `GGML_TQ_NATIVE=1` to keep the TQ4_1S weights through loading.
+For dense `MUL_MAT`, start at `ggml_cuda_mul_mat` in [ggml-cuda.cu](../ggml/src/ggml-cuda/ggml-cuda.cu).
+`is_tq_weight` bypasses the ordinary MMVQ selector.
+`tq_fast_path_ok` requires a 2D weight, contiguous F32 activations and a contiguous output.
+The batch size here is `ggml_nrows(src1)`, including higher dimensions.
+
+| Input | CUDA path |
+| --- | --- |
+| Eligible, up to `MMVQ_MAX_BATCH_SIZE` (8) columns | `ggml_cuda_mul_mat_tq` in [mmvq-tq.cu](../ggml/src/ggml-cuda/mmvq-tq.cu) |
+| Eligible, larger batch on NVIDIA | `ggml_cuda_mul_mat_tq4_1s_cublas` converts both inputs to FP16 scratch for cuBLAS with FP32 compute |
+| Padded F32 activations | `ggml_cuda_mul_mat_cublas` honors the row strides |
+
+In a CUDA build with tests enabled, compare the same logical matrix with packed rows (`k_v=0`) and padded rows (`k_v=1600`).
+The [backend suite](../tests/test-backend-ops.cpp) creates tensors directly, so no GGUF is needed.
+
+```sh
+cmake --build build --target test-backend-ops
+GGML_TQ_NATIVE=1 build/bin/test-backend-ops -b CUDA0 -o MUL_MAT -p 'type_a=tq4_1s,type_b=f32,m=256,n=(2|256),k=1536,'
+```
+
+Check that both layouts ran at each batch size. This compares results against the CPU reference. Use a profiler to confirm the kernel selected.

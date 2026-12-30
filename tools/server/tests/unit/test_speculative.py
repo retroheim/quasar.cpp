@@ -358,19 +358,180 @@ def test_draft_token_probs():
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
 
 
-def test_mtp_draft_matches_target():
+@pytest.mark.parametrize("spec_type", ["draft-mtp", "draft-mtp-adaptive"])
+def test_mtp_draft_matches_target(spec_type: str):
     # greedy tokens are identical with and without the MTP head of small-test, and the draft is actually used
     global server
     server = ServerPreset.small_test()
     server.start()
-    req = {"prompt": "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n", "n_predict": 48, "temperature": 0.0, "top_k": 1, "return_tokens": True}
+    req = {"prompt": "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n", "n_predict": 48,
+           "temperature": 0.0, "top_k": 1, "return_tokens": True, "cache_prompt": False, "id_slot": 0}
     res = server.make_request("POST", "/completion", data=req)
     assert res.status_code == 200
     tokens_no_draft = res.body["tokens"]
     server.stop()
-    server.spec_type = "draft-mtp"
+    server.spec_type = spec_type
     server.start()
     res = server.make_request("POST", "/completion", data=req)
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+    if spec_type == "draft-mtp-adaptive":
+        repeat = server.make_request("POST", "/completion", data=req)
+        assert repeat.status_code == 200
+        assert repeat.body["tokens"] == tokens_no_draft
+        assert repeat.body["timings"]["draft_n"] == res.body["timings"]["draft_n"]
+
+
+@pytest.mark.parametrize("n_max,p_stop,max_batch", [(3, "0", "0"), (7, "0.45", "0"), (7, "0", "8")])
+def test_mtp_two_slots_match_single_slot(monkeypatch, n_max: int, p_stop: str, max_batch: str):
+    # two active slots: same tokens and same acceptance as one slot alone
+    # with p_stop the drafts of both slots end together: other draft lengths than alone, same tokens
+    # with max_batch 8 one slot drafts 7 tokens and two slots draft 3 each: same tokens
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_SLOTS", "2")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_STOP", p_stop)
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH", max_batch)
+    global server
+    server = ServerPreset.small_test()
+    server.spec_type = "draft-mtp"
+    server.spec_draft_n_max = n_max
+    server.n_slots = 2
+    server.kv_unified = True
+    server.start()
+
+    def complete(prompts):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompts,
+            "n_predict": 96, "temperature": 0.0, "top_k": 1, "return_tokens": True, "ignore_eos": True, "cache_prompt": False,
+        })
+        assert res.status_code == 200
+        bodies = res.body if isinstance(res.body, list) else [res.body]
+        return [(b["tokens"], b["timings"]["draft_n"], b["timings"]["draft_n_accepted"]) for b in bodies]
+
+    prompts = [f"<|im_start|>user\nList three {t}.<|im_end|>\n<|im_start|>assistant\n" for t in ("colors", "animals that can swim")]
+    alone = [complete(p)[0] for p in prompts]
+    # greedy drafting is deterministic, also where p_stop ends the draft (a fresh server's first request may differ)
+    warm = [complete(p)[0] for p in prompts]
+    assert [complete(p)[0] for p in prompts] == warm
+    # one request with both prompts: both slots start in the same server step, so they really generate together
+    together = complete(prompts)
+    print("drafted, accepted:", [r[1:] for r in alone], [r[1:] for r in together])
+    assert all(n_accepted > 0 for _, _, n_accepted in alone)
+    assert [r[0] for r in together] == [r[0] for r in alone]
+    if max_batch != "0":
+        assert all(t[1] < a[1] for t, a in zip(together, alone))
+    elif p_stop == "0":
+        assert together == alone
+    else:
+        # n_predict - n_accepted steps, most drafts end before n_max tokens
+        assert all(n_draft < (96 - n_accepted) * n_max // 2 for _, n_draft, n_accepted in alone)
+
+
+def test_mtp_chain_one_active_slot(monkeypatch, tmp_path):
+    monkeypatch.setenv("LLAMA_ARG_N_GPU_LAYERS", "0")
+    monkeypatch.setenv("LLAMA_ARG_N_GPU_LAYERS_DRAFT", "0")
+    monkeypatch.setenv("LLAMA_MTP_DRAFT_HEAD_OFF", "1")
+    monkeypatch.setenv("LLAMA_MTP_CHAIN_GPU_EMBD", "1")
+    # Three verification rows leave room for the sampled token and two draft steps.
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH", "3")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_MIN", "0")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_STOP", "0")
+    log = tmp_path / "chain.jsonl"
+    request = {"prompt": "List three colors.", "id_slot": 1, "n_predict": 12, "ignore_eos": True,
+               "temperature": 0.0, "top_k": 1, "return_tokens": True, "cache_prompt": False}
+    results = []
+    for chain, eager in (("0", True), ("0", False), ("1", False)):
+        if eager:
+            monkeypatch.setenv("LLAMA_MTP_EAGER_CATCHUP", "1")
+        else:
+            monkeypatch.delenv("LLAMA_MTP_EAGER_CATCHUP", raising=False)
+        monkeypatch.setenv("LLAMA_MTP_CHAIN", chain)
+        monkeypatch.setenv("LLAMA_MTP_DRAFT_LOG", str(log))
+        server = ServerPreset.small_test()
+        server.n_gpu_layer = 0
+        server.spec_type = "draft-mtp"
+        server.spec_draft_n_max = 3
+        server.kv_unified = True
+        server.fa = "on"
+        # CPU exercises the host fallback. Its one-time lookup decision must precede the first request.
+        startup = tmp_path / "server.log"
+        server.log_path = str(startup)
+        server.debug = True
+        server.start()
+        marker = "MTP chain: no device copy of token_embd"
+        try:
+            assert startup.read_text().count(marker) == int(chain)
+            res = server.make_request("POST", "/completion", data=request)
+            if eager:
+                repeat = server.make_request("POST", "/completion", data=request)
+            # Windows can terminate the server without flushing its C streams.
+            rows = [json.loads(line) for line in log.read_text().splitlines() if line]
+        finally:
+            server.stop()
+        assert startup.read_text().count(marker) == int(chain)
+        assert res.status_code == 200 and res.body["id_slot"] == 1
+        log.unlink()
+        if eager:
+            # A fresh prompt on a reused slot must start with the same draft state.
+            assert repeat.status_code == 200 and repeat.body["tokens"] == res.body["tokens"]
+            starts = [i for i, row in enumerate(rows) if "begin" in row]
+            assert len(starts) == 2
+            assert rows[:starts[1]] == rows[starts[1]:]
+            rows = rows[:starts[1]]
+        drafts = [r for r in rows if "c" in r]
+        assert any(r.get("chain") for r in drafts) == (chain == "1")
+        assert drafts and max(r["d"] for r in drafts) == 1
+        results.append((res.body["tokens"], [(r["pos"], r["c"][0][0]) for r in drafts]))
+    assert results[0] == results[1] == results[2]
+
+
+def test_mtp_with_ngram_copies_matches_plain(monkeypatch):
+    # copies of up to 15 tokens next to MTP drafts of up to 7, one and two active slots: same tokens as without drafts
+    text = " ".join(f"item {i} is {c}," for i, c in enumerate(["red", "green", "blue", "black", "white", "brown"]))
+    prompt = f"<|im_start|>user\nRepeat: {text}<|im_end|>\n<|im_start|>assistant\n{text} {text} item 0 is"
+
+    def run(spec: bool):
+        global server
+        server = ServerPreset.small_test()
+        server.n_slots = 2
+        server.kv_unified = True
+        if spec:
+            monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH", "8")
+            monkeypatch.setenv("LLAMA_ARG_SPEC_NGRAM_MAX_BATCH", "16")
+            server.spec_type = "draft-mtp,ngram-mod"
+            server.spec_draft_n_max = 7
+        server.start()
+
+        def complete(id_slot):
+            res = server.make_request("POST", "/completion", data={
+                "prompt": prompt, "n_predict": 96, "temperature": 0.0, "top_k": 1, "return_tokens": True, "ignore_eos": True, "cache_prompt": False, "id_slot": id_slot,
+            })
+            assert res.status_code == 200
+            return res.body["tokens"], res.body["timings"].get("draft_n_accepted", 0)
+
+        res = [complete(0)] + parallel_function_calls([(complete, (i,)) for i in range(2)])
+        server.stop()
+        return res
+
+    plain, spec = run(False), run(True)
+    print("accepted:", [r[1] for r in spec])
+    assert [r[0] for r in spec] == [r[0] for r in plain]
+    assert all(r[1] > 0 for r in spec)
+
+
+@pytest.mark.parametrize("max_batch,ngram_max_batch,drafts", [("8", "1", False), ("1", "8", True)])
+def test_ngram_max_batch_has_its_own_allowance(monkeypatch, max_batch: str, ngram_max_batch: str, drafts: bool):
+    # a batch of 1 leaves no room for a draft: that switches off the drafter it limits, and only that one
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_MAX_BATCH", max_batch)
+    monkeypatch.setenv("LLAMA_ARG_SPEC_NGRAM_MAX_BATCH", ngram_max_batch)
+    global server
+    server = ServerPreset.small_test()
+    server.spec_type = "ngram-mod"
+    server.start()
+    text = " ".join(f"item {i} is {c}," for i, c in enumerate(["red", "green", "blue", "black", "white", "brown"]))
+    res = server.make_request("POST", "/completion", data={
+        "prompt": f"<|im_start|>user\nRepeat: {text}<|im_end|>\n<|im_start|>assistant\n{text} {text} item 0 is",
+        "n_predict": 96, "temperature": 0.0, "top_k": 1, "ignore_eos": True,
+    })
+    assert res.status_code == 200
+    assert (res.body["timings"].get("draft_n", 0) > 0) == drafts

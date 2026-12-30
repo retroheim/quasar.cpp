@@ -26,10 +26,12 @@
 
 #include "common.cuh"
 #include "l2-hint.cuh"
+#include "mma.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
 #include <algorithm>
+#include <type_traits>
 
 #define PTQ1_0_PT_PLANES 9
 
@@ -88,6 +90,22 @@ static __device__ __forceinline__ uint32_t ptq1_0_trit_step(uint32_t & vlo, uint
     return __byte_perm(wlo, whi, 0x7531);
 }
 
+// digit t (0..4 in order) of the four bytes. sm_86 takes it from the unchanged lanes as F(t+1) - 3 F(t) with
+// F(t) = floor(q * 3^t / 256), kept in f: one operation less per digit, same value
+static __device__ __forceinline__ uint32_t ptq1_0_trit_at(uint32_t & vlo, uint32_t & vhi, uint32_t & f, const int t) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+    constexpr uint32_t pow3[5] = {3, 9, 27, 81, 243};
+    const uint32_t fn = __byte_perm(vlo * pow3[t], vhi * pow3[t], 0x7531);
+    const uint32_t q  = fn - 3*f;
+    f = fn;
+    return q;
+#else
+    GGML_UNUSED(f);
+    GGML_UNUSED(t);
+    return ptq1_0_trit_step(vlo, vhi);
+#endif
+}
+
 // Dot products of nrows PTQ1_0 blocks with the same block index of ncols
 // activation columns. bq[i] points at the weight block of row i, ycol[j] at
 // the PT column base of column j, kbx is the block index along K.
@@ -139,6 +157,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
     // plane t holds words 4*t .. 4*t+3
     uint32_t vlo[nrows][4];
     uint32_t vhi[nrows][4];
+    uint32_t vf[nrows][4];
 #pragma unroll
     for (int i = 0; i < nrows; ++i) {
 #pragma unroll
@@ -146,6 +165,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
             const uint32_t packed = get_int_b4(bq[i]->qs, g);
             vlo[i][g] = __byte_perm(packed, 0, 0x4140);
             vhi[i][g] = __byte_perm(packed, 0, 0x4342);
+            vf[i][g]  = 0;
         }
     }
 #pragma unroll
@@ -159,7 +179,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
         for (int i = 0; i < nrows; ++i) {
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                const uint32_t q = ptq1_0_trit_step(vlo[i][g], vhi[i][g]);
+                const uint32_t q = ptq1_0_trit_at(vlo[i][g], vhi[i][g], vf[i][g], t);
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
                     sumi[j][i] = ggml_cuda_dp4a_us(q, int4_at(u[j], g), sumi[j][i]);
@@ -178,6 +198,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
     // words 20..29 live in planes 5, 6 and the lower half of 7
     uint32_t vlo2[nrows][2];
     uint32_t vhi2[nrows][2];
+    uint32_t vf2[nrows][2];
 #pragma unroll
     for (int i = 0; i < nrows; ++i) {
 #pragma unroll
@@ -185,6 +206,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
             const uint32_t packed = get_int_b4(bq[i]->qs + 16, g);
             vlo2[i][g] = __byte_perm(packed, 0, 0x4140);
             vhi2[i][g] = __byte_perm(packed, 0, 0x4342);
+            vf2[i][g]  = 0;
         }
     }
     int4 u2[ncols];
@@ -200,7 +222,7 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
         for (int i = 0; i < nrows; ++i) {
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
-                const uint32_t q = ptq1_0_trit_step(vlo2[i][g], vhi2[i][g]);
+                const uint32_t q = ptq1_0_trit_at(vlo2[i][g], vhi2[i][g], vf2[i][g], t);
                 const int w = 20 + 2*t + g; // word index within the 128-element block
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
@@ -242,6 +264,63 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
     }
 }
 
+// Fused gate+up helper: at nrows == 2 and ncols >= 2, pack the two up rows and two gate rows
+// into one 4-row dot product so activation planes load once across all four blocks without spilling.
+template <int ncols, int nrows>
+static __device__ __forceinline__ void ptq1_0_pt_block_dot_gate(
+        const block_ptq1_0 * const (&bq)[nrows],
+        const block_ptq1_0 * const (&bg)[nrows],
+        const char * const (&ycol)[ncols],
+        const int kbx, const int nblk,
+        float (&dots)[ncols][nrows],
+        float (&dots_gate)[ncols][nrows]) {
+    if constexpr (nrows == 2 && ncols >= 2) {
+        const block_ptq1_0 * bqg[4] = { bq[0], bq[1], bg[0], bg[1] };
+        float both[ncols][4];
+        ptq1_0_pt_block_dot<ncols, 4>(bqg, ycol, kbx, nblk, both);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            dots[j][0]      = both[j][0];
+            dots[j][1]      = both[j][1];
+            dots_gate[j][0] = both[j][2];
+            dots_gate[j][1] = both[j][3];
+        }
+        return;
+    }
+    ptq1_0_pt_block_dot<ncols, nrows>(bq, ycol, kbx, nblk, dots);
+    ptq1_0_pt_block_dot<ncols, nrows>(bg, ycol, kbx, nblk, dots_gate);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int ROWS>
+static __device__ __forceinline__ void ptq1_0_ks_block_dot(
+        const uint32_t (&w)[ROWS][7], const int (&ua)[36], float (&dd)[ROWS], float (&aa)[ROWS]);
+
+// The SM86 one-column path uses the same dot product as KS with planar Q8 activations.
+template <>
+__device__ __forceinline__ void ptq1_0_pt_block_dot<1, 1>(
+        const block_ptq1_0 * const (&bq)[1], const char * const (&ycol)[1],
+        const int kbx, const int nblk, float (&result)[1][1]) {
+    uint32_t w[1][7];
+    int ua[36];
+#pragma unroll
+    for (int k = 0; k < 7; ++k) {
+        w[0][k] = get_int_b4(bq[0], k);
+    }
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const int4 v = ((const int4 *) ycol[0])[k*nblk + kbx];
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            ua[4*k + a] = int4_at(v, a);
+        }
+    }
+    float d[1], acc[1];
+    ptq1_0_ks_block_dot(w, ua, d, acc);
+    result[0][0] = __fmul_rn(d[0], acc[0]);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Dedicated PTQ1_0 mat-vec for plain 2D MUL_MAT (no batch dims, no expert ids).
 //
@@ -260,7 +339,15 @@ static __device__ __forceinline__ void ptq1_0_pt_block_dot(
 // ---------------------------------------------------------------------------
 
 // rows_per_cta: fill whole 128-thread iterations where possible, within the shared memory budget
-static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int ncols_dst, const int nrows_x, const int rows_per_item) {
+static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int ncols_dst, const int nrows_x, const int rows_per_item,
+        const bool has_gate, const int cc) {
+    // sm_86, 2 and 3 columns: measured on an RTX A4000 with K = 5120, 6144 and 17408 (40, 48 and 136 blocks)
+    if (cc == GGML_CUDA_CC_AMPERE_GA10X && ncols_dst > 1 && ncols_dst < GGML_CUDA_MMA_VEC_MIN_COLS && blocks_per_row >= 32) {
+        const int rows = 12;
+        if (ncols_dst * rows * (blocks_per_row + 1) * (has_gate ? 2 : 1) <= 2*PTQ1_0_PT_SMEM_FLOATS) {
+            return rows;
+        }
+    }
     int rmax = PTQ1_0_PT_SMEM_FLOATS / (ncols_dst * (blocks_per_row + 1));
     rmax = rmax < rows_per_item ? rows_per_item : (rmax > PTQ1_0_PT_MAX_ROWS ? PTQ1_0_PT_MAX_ROWS : rmax);
     rmax -= rmax % rows_per_item;
@@ -292,15 +379,20 @@ static __host__ int ptq1_0_pt_rows_per_cta(const int blocks_per_row, const int n
 #define PTQ1_0_PT_ROWS_34 4
 #endif
 
-// Same row-per-item rule the launcher instantiates. Multi-column paths retain
-// their existing 4/2-row schedule.
+// Same row-per-item rule the launcher instantiates.
 static constexpr __host__ __device__ int ptq1_0_pt_rows_per_item(const int ncols_dst) {
     return ncols_dst <= 2 ? 4 : (ncols_dst <= 4 ? PTQ1_0_PT_ROWS_34 : 2);
 }
 
 static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const int cc, const bool has_gate) {
-    if (ncols_dst == 1 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 860) {
-        return PTQ1_0_PT_ROWS_1;
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 860) {
+        if (ncols_dst == 1) {
+            return PTQ1_0_PT_ROWS_1;
+        }
+        // measured on an RTX A4000: two weight streams per item (gate and up) are faster with two rows each
+        if (ncols_dst < GGML_CUDA_MMA_VEC_MIN_COLS) {
+            return has_gate || ncols_dst == 2 ? 2 : 4;
+        }
     }
     // Fused gate/up benefits from two rows on sm_61; standalone projections use four.
     if (has_gate && ncols_dst == 2 && cc == GGML_CUDA_CC_DP4A) {
@@ -313,14 +405,39 @@ static __host__ int ptq1_0_pt_rows_per_item_for_cc(const int ncols_dst, const in
 // twice that with gate fusion. The +1 is the odd stride the epilogue uses to avoid bank conflicts.
 // Guard and launcher both call this so a shape that would exceed smpb falls back to the generic kernel.
 static __host__ size_t ptq1_0_pt_smem_bytes(const int blocks_per_row, const int ncols_dst, const int nrows_x,
-        const int rows_per_item, const bool has_gate) {
-    const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item);
+        const int rows_per_item, const bool has_gate, const int cc) {
+    const int rows_per_cta = ptq1_0_pt_rows_per_cta(blocks_per_row, ncols_dst, nrows_x, rows_per_item, has_gate, cc);
     return (size_t) ncols_dst * rows_per_cta * (blocks_per_row + 1) * sizeof(float) * (has_gate ? 2 : 1);
 }
 
 #ifndef GGML_USE_HIP
+// bias, gate and GLU of output i after the row sums
+template <bool has_fusion, bool has_gate>
+static __device__ __forceinline__ float ptq1_0_pt_finish(
+        const ggml_cuda_mm_fusion_args_device & fusion, float result, float gate_value, const int64_t i) {
+    if constexpr (has_fusion) {
+        if (fusion.x_bias) {
+            result += ((const float *) fusion.x_bias)[i];
+        }
+        if constexpr (has_gate) {
+            if (fusion.gate_bias) {
+                gate_value += ((const float *) fusion.gate_bias)[i];
+            }
+            switch (fusion.glu_op) {
+                case GGML_GLU_OP_SWIGLU:       return result * ggml_cuda_op_silu_single(gate_value);
+                case GGML_GLU_OP_GEGLU:        return result * ggml_cuda_op_gelu_single(gate_value);
+                case GGML_GLU_OP_SWIGLU_OAI:   return ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                case GGML_GLU_OP_SWIGLU_CLAMP: return ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
+                default:                       return result * gate_value;
+            }
+        }
+    }
+    GGML_UNUSED(gate_value);
+    return result;
+}
+
 template <int ncols, int ROWS, bool has_fusion, bool has_gate>
-__launch_bounds__(PTQ1_0_PT_THREADS, (ncols <= 2 ? 4 : (ncols <= 4 ? PTQ1_0_PT_MINB_34 : 2)))
+__launch_bounds__(PTQ1_0_PT_THREADS, (ncols <= 2 ? 4 : (ncols <= 4 ? (has_gate && ROWS == 2 ? 2 : PTQ1_0_PT_MINB_34) : 2)))
 static __global__ void mul_mat_vec_ptq1_0_pt(
         const void * vx_, const void * vy_, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst_,
@@ -367,14 +484,6 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
             bq[i] = (const block_ptq1_0 *) vx + (int64_t) (row0 + r)*stride_row_x + kbx;
         }
         float dots[ncols][ROWS];
-        ptq1_0_pt_block_dot<ncols, ROWS>(bq, ycol, kbx, nblk, dots);
-#pragma unroll
-        for (int j = 0; j < ncols; ++j) {
-#pragma unroll
-            for (int i = 0; i < ROWS; ++i) {
-                partials[(j*rows_per_cta + rg*ROWS + i)*bprp + kbx] = dots[j][i];
-            }
-        }
         if constexpr (has_gate) {
             const block_ptq1_0 * bg[ROWS];
 #pragma unroll
@@ -383,12 +492,23 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
                 r = r < n_rows_cta ? r : n_rows_cta - 1;
                 bg[i] = (const block_ptq1_0 *) fusion.gate + (int64_t) (row0 + r)*stride_row_x + kbx;
             }
-            ptq1_0_pt_block_dot<ncols, ROWS>(bg, ycol, kbx, nblk, dots);
+            float dots_gate[ncols][ROWS];
+            ptq1_0_pt_block_dot_gate<ncols, ROWS>(bq, bg, ycol, kbx, nblk, dots, dots_gate);
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
 #pragma unroll
                 for (int i = 0; i < ROWS; ++i) {
-                    partials_gate[(j*rows_per_cta + rg*ROWS + i)*bprp + kbx] = dots[j][i];
+                    partials[(j*rows_per_cta + rg*ROWS + i)*bprp + kbx]      = dots[j][i];
+                    partials_gate[(j*rows_per_cta + rg*ROWS + i)*bprp + kbx] = dots_gate[j][i];
+                }
+            }
+        } else {
+            ptq1_0_pt_block_dot<ncols, ROWS>(bq, ycol, kbx, nblk, dots);
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    partials[(j*rows_per_cta + rg*ROWS + i)*bprp + kbx] = dots[j][i];
                 }
             }
         }
@@ -434,36 +554,8 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
             }
 
             if (lane == 0 && row < nrows_x) {
-                float result = sum;
-                if constexpr (has_fusion) {
-                    if (fusion.x_bias) {
-                        result += ((const float *) fusion.x_bias)[j*stride_col_dst + row];
-                    }
-                    if constexpr (has_gate) {
-                        float gate_value = sum_gate;
-                        if (fusion.gate_bias) {
-                            gate_value += ((const float *) fusion.gate_bias)[j*stride_col_dst + row];
-                        }
-                        switch (fusion.glu_op) {
-                            case GGML_GLU_OP_SWIGLU:
-                                result *= ggml_cuda_op_silu_single(gate_value);
-                                break;
-                            case GGML_GLU_OP_GEGLU:
-                                result *= ggml_cuda_op_gelu_single(gate_value);
-                                break;
-                            case GGML_GLU_OP_SWIGLU_OAI:
-                                result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
-                                break;
-                            case GGML_GLU_OP_SWIGLU_CLAMP:
-                                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
-                                break;
-                            default:
-                                result = result * gate_value;
-                                break;
-                        }
-                    }
-                }
-                dst[j*stride_col_dst + row] = result;
+                const int64_t i = j*stride_col_dst + row;
+                dst[i] = ptq1_0_pt_finish<has_fusion, has_gate>(fusion, sum, sum_gate, i);
             }
         }
         return;
@@ -498,39 +590,279 @@ static __global__ void mul_mat_vec_ptq1_0_pt(
         [[maybe_unused]] const float sum_gate = (g0 + g1) + (g2 + g3);
 
         if (row < nrows_x) {
-            float result = sum;
-            if constexpr (has_fusion) {
-                if (fusion.x_bias) {
-                    result += ((const float *) fusion.x_bias)[j*stride_col_dst + row];
-                }
-                if constexpr (has_gate) {
-                    float gate_value = sum_gate;
-                    if (fusion.gate_bias) {
-                        gate_value += ((const float *) fusion.gate_bias)[j*stride_col_dst + row];
-                    }
-                    switch (fusion.glu_op) {
-                        case GGML_GLU_OP_SWIGLU:
-                            result *= ggml_cuda_op_silu_single(gate_value);
-                            break;
-                        case GGML_GLU_OP_GEGLU:
-                            result *= ggml_cuda_op_gelu_single(gate_value);
-                            break;
-                        case GGML_GLU_OP_SWIGLU_OAI:
-                            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
-                            break;
-                        case GGML_GLU_OP_SWIGLU_CLAMP:
-                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
-                            break;
-                        default:
-                            result = result * gate_value;
-                            break;
-                    }
-                }
-            }
-            dst[j*stride_col_dst + row] = result;
+            const int64_t i = j*stride_col_dst + row;
+            dst[i] = ptq1_0_pt_finish<has_fusion, has_gate>(fusion, sum, sum_gate, i);
         }
     }
 }
+
+#if !defined(GGML_USE_MUSA)
+// Tensor core version for 4-16 columns, used on sm_86. One int8 MMA multiplies 16 rows by 8 columns over 32 weights, which is one
+// activation scale, so the weights are decoded once for all columns and the time hardly depends on their number.
+// Warp w takes the K blocks with kb % 4 == w. These are the four partial sums of mul_mat_vec_ptq1_0_pt, added in the same order: same bits.
+// block_t: block_ptq1_0 or block_pq2_0. PQ2_0 has the same blocks and scales, its codes 0..3 take the place of the digits 0..2.
+// Tiles of 16 rows per warp, with a gate half of them of each matrix. Measured on an RTX A4000.
+template <typename block_t, int ngroups>
+static constexpr __host__ __device__ int ptq1_0_mma_tiles() {
+    return std::is_same<block_t, block_pq2_0>::value == (ngroups == 1) ? 2 : 4;
+}
+
+template <int ntiles, int ngroups> // ngroups of 8 columns
+struct ptq1_0_mma_step {
+    uint32_t w[ntiles][2][3]; // weights of the rows g and g + 8, see ptq1_0_mma_load_w
+    int      y[ngroups][8];   // activations of column g of the group, two words per scale, see ptq1_0_mma_load_y
+    int4     ds[ngroups][2];  // scales and sums of the columns 2t and 2t + 1 of the group
+};
+
+// PTQ1_0: the words t, 4 + t % 2 and 6 of a block, the scale is the upper half of the last one
+static __device__ __forceinline__ void ptq1_0_mma_load_w(const block_ptq1_0 * x, const int t, uint32_t (&w)[3]) {
+    w[0] = ((const uint32_t *) x)[t];
+    w[1] = ((const uint32_t *) x)[4 + t % 2];
+    w[2] = ((const uint32_t *) x)[6];
+}
+
+// PQ2_0: the codes of the elements 32k + 8t .. + 7, k = 0..3, then the scale in the same place
+static __device__ __forceinline__ void ptq1_0_mma_load_w(const block_pq2_0 * x, const int t, uint32_t (&w)[3]) {
+    const uint16_t * q = (const uint16_t *) x->qs; // blocks are only 2-byte aligned
+    w[0] = q[t]     | (uint32_t) q[4 + t]  << 16;
+    w[1] = q[8 + t] | (uint32_t) q[12 + t] << 16;
+    w[2] = (uint32_t) *(const uint16_t *) &x->d << 16;
+}
+
+// the elements 32k + 4t .. + 3 and 32k + 16 + 4t .. + 3 of a column: word t of every piece, y: the first piece of the block
+static __device__ __forceinline__ void ptq1_0_mma_load_y(const block_ptq1_0 *, const int4 * yq, const int t, int (&y)[8]) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        y[k] = ((const int *) (yq + 8*k))[t];
+    }
+}
+
+// the elements 32k + 8t + {0, 4, 1, 5} and + {2, 6, 3, 7}, the order in which ptq1_0_mma_decode finds the codes
+static __device__ __forceinline__ void ptq1_0_mma_load_y(const block_pq2_0 *, const int4 * yq, const int t, int (&y)[8]) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int2 v = ((const int2 *) (yq + 8*(2*k + t/2)))[t % 2];
+        y[2*k]     = __byte_perm(v.x, v.y, 0x5140);
+        y[2*k + 1] = __byte_perm(v.x, v.y, 0x7362);
+    }
+}
+
+// 3^e, e = 0..5
+static __device__ __forceinline__ uint32_t ptq1_0_mma_pow3(const int e) {
+    return (e & 1 ? 3 : 1) * (e & 2 ? 9 : 1) * (e & 4 ? 81 : 1);
+}
+
+// digit = F(e + 1) - 3 F(e) of four bytes, F(e) = floor(q * 3^e / 256), see ptq1_0_trit_at. mlo and mhi are 3^e for the two byte pairs
+static __device__ __forceinline__ uint32_t ptq1_0_mma_digit(const uint32_t lo, const uint32_t hi, const uint32_t mlo, const uint32_t mhi) {
+    const uint32_t vlo = lo*mlo;
+    const uint32_t vhi = hi*mhi;
+    return __byte_perm(vlo*3, vhi*3, 0x7531) - 3*__byte_perm(vlo, vhi, 0x7531);
+}
+
+// the A fragments of lane (g, t) for one block of a row: a[k][0] holds the elements 32k + 4t .. + 3, a[k][1] the elements 32k + 16 + 4t .. + 3
+// m: 3^e for the digits t/2 and t/2 + 2 of word 4 + t % 2, then for the two halves of the last word
+static __device__ __forceinline__ void ptq1_0_mma_decode(
+        const block_ptq1_0 *, const uint32_t (&w)[3], const int t, const uint32_t (&m)[4], int (&a)[4][2]) {
+    uint32_t vlo = __byte_perm(w[0], 0, 0x4140);
+    uint32_t vhi = __byte_perm(w[0], 0, 0x4342);
+    uint32_t f = 0;
+#pragma unroll
+    for (int e = 0; e < 5; ++e) {
+        constexpr uint32_t pow3[5] = {3, 9, 27, 81, 243};
+        const uint32_t fn = __byte_perm(vlo*pow3[e], vhi*pow3[e], 0x7531);
+        a[e/2][e % 2] = fn - 3*f;
+        f = fn;
+    }
+    vlo = __byte_perm(w[1], 0, 0x4140);
+    vhi = __byte_perm(w[1], 0, 0x4342);
+    a[2][1] = ptq1_0_mma_digit(vlo, vhi, m[0], m[0]);
+    a[3][0] = ptq1_0_mma_digit(vlo, vhi, m[1], m[1]);
+    if (t >= 2) { // the two bytes with four digits, interleaved
+        vlo = vhi = __byte_perm(w[2], 0, 0x4140);
+    }
+    a[3][1] = ptq1_0_mma_digit(vlo, vhi, m[2], m[3]);
+}
+
+// PQ2_0: a[k][0] holds the elements 32k + 8t + {0, 4, 1, 5}, a[k][1] + {2, 6, 3, 7}: 8 codes with one shift and one mask per word
+static __device__ __forceinline__ void ptq1_0_mma_decode(
+        const block_pq2_0 *, const uint32_t (&w)[3], const int, const uint32_t (&)[4], int (&a)[4][2]) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t q = w[k/2];
+        const uint32_t v = k % 2 == 0 ? (q & 0xFFFFu) | (q << 14 & 0xFFFF0000u) : q >> 16 | (q >> 2 & 0xFFFF0000u);
+        a[k][0] = v & 0x03030303u;
+        a[k][1] = v >> 4 & 0x03030303u;
+    }
+}
+
+template <typename block_t, int ngroups, bool has_fusion, bool has_gate>
+__launch_bounds__(PTQ1_0_PT_THREADS, 2)
+static __global__ void mul_mat_vec_ptq1_0_mma(
+        const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const int bpr, const int nrows_x, const int ncols, const int stride_row_x, const int stride_col_y, const int stride_col_dst) {
+#ifdef TURING_MMA_AVAILABLE
+    using namespace ggml_cuda_mma;
+    constexpr int ntiles = ptq1_0_mma_tiles<block_t, ngroups>();
+    constexpr int nup    = has_gate ? ntiles/2 : ntiles; // tiles of vx, the others are of the gate matrix
+    __shared__ float partials[4][4*ngroups*ntiles][WARP_SIZE];
+
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int g    = lane / 4;
+    const int t    = lane % 4;
+    const int row0 = 16*nup*blockIdx.x;
+
+    // PT8 activations: a load of the warp reads one cache line. The buffer has room for 8 columns per group, the results of missing ones are not written
+    const int4 * yq[ngroups];
+    const int4 * yd[ngroups][2];
+#pragma unroll
+    for (int c = 0; c < ngroups; ++c) {
+        const int4 * y = (const int4 *) ((const block_q8_1 *) vy + 8*c*stride_col_y);
+        yq[c]    = y + g;
+        yd[c][0] = y + 8*8 + 2*t;
+        yd[c][1] = y + 8*8 + 2*t + 1;
+    }
+
+    const block_t * x[ntiles][2];
+#pragma unroll
+    for (int i = 0; i < ntiles; ++i) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = min(row0 + 16*(i % nup) + g + 8*r, nrows_x - 1);
+            x[i][r] = (const block_t *) (i < nup ? vx : fusion.gate) + (int64_t) row*stride_row_x;
+        }
+    }
+    const uint32_t m[4] = {
+        ptq1_0_mma_pow3(t/2), ptq1_0_mma_pow3(t/2 + 2), ptq1_0_mma_pow3(t < 2 ? 4 : 2*t - 4), ptq1_0_mma_pow3(t < 2 ? 4 : 2*t - 3)};
+
+    const auto load = [&](ptq1_0_mma_step<ntiles, ngroups> & st, const int kb) {
+#pragma unroll
+        for (int i = 0; i < ntiles; ++i) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                ptq1_0_mma_load_w(x[i][r] + kb, t, st.w[i][r]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < ngroups; ++c) {
+            ptq1_0_mma_load_y(x[0][0], yq[c] + 9*8*kb, t, st.y[c]);
+            st.ds[c][0] = yd[c][0][9*8*kb];
+            st.ds[c][1] = yd[c][1][9*8*kb];
+        }
+    };
+
+    float sum[ntiles][ngroups][4] = {{{0.0f}}};
+    ptq1_0_mma_step<ntiles, ngroups> next;
+    if (warp < bpr) {
+        load(next, warp);
+    }
+    for (int kb = warp; kb < bpr; kb += 4) {
+        const ptq1_0_mma_step<ntiles, ngroups> st = next;
+        if (kb + 4 < bpr) {
+            load(next, kb + 4); // one step ahead, so that the loads overlap the arithmetic
+        }
+#pragma unroll
+        for (int i = 0; i < ntiles; ++i) {
+            int a[2][4][2];
+            ptq1_0_mma_decode(x[i][0], st.w[i][0], t, m, a[0]);
+            ptq1_0_mma_decode(x[i][1], st.w[i][1], t, m, a[1]);
+            float d[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                d[r] = __half2float(__ushort_as_half((unsigned short) (st.w[i][r][2] >> 16)));
+            }
+#pragma unroll
+            for (int c = 0; c < ngroups; ++c) {
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // rows g, g, g + 8, g + 8 and columns 2t, 2t + 1, 2t, 2t + 1
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const half2 ds[2] = {((const half2 *) &st.ds[c][0])[k], ((const half2 *) &st.ds[c][1])[k]};
+                    tile<16, 8, int> A;
+                    tile< 8, 8, int> B;
+                    tile<16, 8, int> C;
+                    A.x[0] = a[0][k][0];
+                    A.x[1] = a[1][k][0];
+                    A.x[2] = a[0][k][1];
+                    A.x[3] = a[1][k][1];
+                    B.x[0] = st.y[c][2*k];
+                    B.x[1] = st.y[c][2*k + 1];
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        C.x[l] = -__half_as_short(__high2half(ds[l % 2])); // the digits are 0..2: subtract the activation sum
+                    }
+                    mma(C, A, B);
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        acc[l] = __fmaf_rn(__low2float(ds[l % 2]), (float) C.x[l], acc[l]);
+                    }
+                }
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    sum[i][c][l] = __fadd_rn(sum[i][c][l], __fmul_rn(d[l/2], acc[l]));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < ntiles; ++i) {
+#pragma unroll
+        for (int c = 0; c < ngroups; ++c) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                partials[warp][4*(ngroups*i + c) + l][lane] = sum[i][c][l];
+            }
+        }
+    }
+    __syncthreads();
+
+    const auto total = [&](const int q) {
+        return (partials[0][q][lane] + partials[1][q][lane]) + (partials[2][q][lane] + partials[3][q][lane]);
+    };
+    for (int q = warp; q < 4*ngroups*nup; q += 4) {
+        const int j   = 8*((q/4) % ngroups) + 2*t + q % 2;
+        const int row = row0 + 16*(q/(4*ngroups)) + g + 8*((q/2) % 2);
+        if (j < ncols && row < nrows_x) {
+            const int64_t i = (int64_t) j*stride_col_dst + row;
+            dst[i] = ptq1_0_pt_finish<has_fusion, has_gate>(fusion, total(q), has_gate ? total(4*ngroups*nup + q) : 0.0f, i);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx, vy, fusion, dst, bpr, nrows_x, ncols, stride_row_x, stride_col_y, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // TURING_MMA_AVAILABLE
+}
+
+template <typename block_t, int ngroups>
+static void mul_mat_vec_ptq1_0_mma_launch(
+        const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int ncols, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        cudaStream_t stream) {
+    const int  bpr      = ncols_x / QK_PTQ1_0;
+    const bool has_gate = fusion.gate != nullptr;
+    const int  nrows    = 16*ptq1_0_mma_tiles<block_t, ngroups>()/(has_gate ? 2 : 1);
+    const dim3 block_nums((nrows_x + nrows - 1)/nrows, 1, 1);
+    const dim3 block_dims(PTQ1_0_PT_THREADS, 1, 1);
+    if (has_gate) {
+        mul_mat_vec_ptq1_0_mma<block_t, ngroups, true, true><<<block_nums, block_dims, 0, stream>>>(
+            vx, vy, fusion, dst, bpr, nrows_x, ncols, stride_row_x, stride_col_y, stride_col_dst);
+    } else {
+        mul_mat_vec_ptq1_0_mma<block_t, ngroups, true, false><<<block_nums, block_dims, 0, stream>>>(
+            vx, vy, fusion, dst, bpr, nrows_x, ncols, stride_row_x, stride_col_y, stride_col_dst);
+    }
+}
+
+template <typename block_t>
+static void mul_mat_vec_ptq1_0_mma_switch(
+        const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int ncols, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        cudaStream_t stream) {
+    if (ncols <= 8) {
+        mul_mat_vec_ptq1_0_mma_launch<block_t, 1>(vx, vy, fusion, dst, ncols_x, nrows_x, ncols, stride_row_x, stride_col_y, stride_col_dst, stream);
+    } else {
+        mul_mat_vec_ptq1_0_mma_launch<block_t, 2>(vx, vy, fusion, dst, ncols_x, nrows_x, ncols, stride_row_x, stride_col_y, stride_col_dst, stream);
+    }
+}
+#endif // !defined(GGML_USE_MUSA)
 
 template <int ncols, int ROWS = ptq1_0_pt_rows_per_item(ncols)>
 static void mul_mat_vec_ptq1_0_pt_launch(
@@ -541,13 +873,14 @@ static void mul_mat_vec_ptq1_0_pt_launch(
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
     const bool has_gate   = fusion.gate != nullptr;
 
-    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, nrows_x, ROWS);
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int rows_per_cta = ptq1_0_pt_rows_per_cta(bpr, ncols, nrows_x, ROWS, has_gate, cc);
     const uint3 bpr_fd = init_fastdiv_values((uint32_t) bpr);
     const uint3 rpc_fd = init_fastdiv_values((uint32_t) rows_per_cta);
     const dim3 block_nums((nrows_x + rows_per_cta - 1) / rows_per_cta, 1, 1);
     const dim3 block_dims(PTQ1_0_PT_THREADS, 1, 1);
 
-    const size_t smem = ptq1_0_pt_smem_bytes(bpr, ncols, nrows_x, ROWS, has_gate);
+    const size_t smem = ptq1_0_pt_smem_bytes(bpr, ncols, nrows_x, ROWS, has_gate, cc);
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, smem, stream);
 
     // L2 prefetch of the next mat-vec's weights (hint from the node loop)
@@ -569,7 +902,6 @@ static void mul_mat_vec_ptq1_0_pt_launch(
         ggml_cuda_batch_invariant(), pf_ptr, pf_lines_per_cta, pf_ctas)
 
     if (has_fusion) {
-        GGML_ASSERT(ncols <= 4 && "fusion only supported for ncols_dst <= 4");
         if (has_gate) {
             PTQ1_0_PT_LAUNCH(true, true);
         } else {
@@ -581,21 +913,35 @@ static void mul_mat_vec_ptq1_0_pt_launch(
 #undef PTQ1_0_PT_LAUNCH
 }
 
-// true when the dedicated kernel handles this call (plain 2D, K a multiple of 128, up to 8 columns)
+#if !defined(GGML_USE_MUSA)
+static bool mul_mat_vec_ptq1_0_pt_ks_switch(
+        const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int stride_row_x, cudaStream_t stream);
+#endif
+
+// true when a dedicated kernel handles this call (plain 2D, K a multiple of 128, up to 8 columns)
 static bool mul_mat_vec_ptq1_0_pt_switch(
         const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
         const int nchannels_dst, const int nsamples_dst, cudaStream_t stream) {
     if (!ptq1_0_pt_enabled() || nchannels_dst != 1 || nsamples_dst != 1 || ncols_x % QK_PTQ1_0 != 0 ||
-        ncols_dst < 1 || ncols_dst > PTQ1_0_PT_MAX_COLS) {
+        ncols_dst < 1) {
         return false;
     }
+#if !defined(GGML_USE_MUSA)
+    if (ncols_dst == 1 && mul_mat_vec_ptq1_0_pt_ks_switch(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stream)) {
+        return true;
+    }
+#endif
     const int device = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[device].cc;
+    if (ncols_dst > PTQ1_0_PT_MAX_COLS) {
+        return false;
+    }
     const int rows_per_item = ptq1_0_pt_rows_per_item_for_cc(ncols_dst, cc, fusion.gate != nullptr);
     const size_t smem = ptq1_0_pt_smem_bytes(ncols_x / QK_PTQ1_0, ncols_dst, nrows_x,
-            rows_per_item, fusion.gate != nullptr);
+            rows_per_item, fusion.gate != nullptr, cc);
     if (smem > ggml_cuda_info().devices[device].smpb) {
         return false;
     }
@@ -618,8 +964,20 @@ static bool mul_mat_vec_ptq1_0_pt_switch(
                         vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
             }
             break;
-        case 3: mul_mat_vec_ptq1_0_pt_launch<3>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
-        case 4: mul_mat_vec_ptq1_0_pt_launch<4>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
+        case 3:
+            if (rows_per_item == 2) {
+                mul_mat_vec_ptq1_0_pt_launch<3, 2>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            } else {
+                mul_mat_vec_ptq1_0_pt_launch<3>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            }
+            break;
+        case 4:
+            if (rows_per_item == 2) {
+                mul_mat_vec_ptq1_0_pt_launch<4, 2>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            } else {
+                mul_mat_vec_ptq1_0_pt_launch<4>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream);
+            }
+            break;
         case 5: mul_mat_vec_ptq1_0_pt_launch<5>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 6: mul_mat_vec_ptq1_0_pt_launch<6>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 7: mul_mat_vec_ptq1_0_pt_launch<7>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); break;
@@ -893,6 +1251,193 @@ static bool ggml_cuda_ptq1_0_ks_enabled() {
         return env == nullptr || atoi(env) != 0;
     }();
     return enabled;
+}
+
+// One-column K-block-stationary PTQ1_0 mat-vec on the planar-transposed (PT) Q8_1 layout.
+// Thread (g, kb) keeps activation block kb in registers across RPT rows; four lanes per row reduce
+// partials with the exact (s0 + s1) + (s2 + s3) order of mul_mat_vec_ptq1_0_pt.
+template <int G, int RPT, int ROWS, int LB, int MINB, bool has_fusion, bool has_gate>
+__launch_bounds__(LB, MINB)
+static __global__ void mul_mat_vec_ptq1_0_pt_ks(
+        const void * vx_, const void * vy_, const ggml_cuda_mm_fusion_args_device fusion, float * dst_,
+        const int ncols_x, const int nrows_x, const int stride_row_x, const uint3 bpr_fd) {
+    static_assert(RPT % ROWS == 0, "RPT must be a multiple of ROWS");
+    constexpr int R  = G * RPT;
+    constexpr int NM = has_gate ? 2 : 1;
+    const void * GGML_CUDA_RESTRICT vx  = vx_;
+    const void * GGML_CUDA_RESTRICT vy  = vy_;
+    float      * GGML_CUDA_RESTRICT dst = dst_;
+
+    ggml_cuda_pdl_sync();
+
+    extern __shared__ float ptq1_0_pt_ks_part[]; // [NM][R][bprp]
+
+    const int bpr  = ncols_x / QK_PTQ1_0;
+    const int bprp = bpr + 1;
+    const int nblk = ptq1_0_pt_nblk(ncols_x);
+    const int row0 = R * blockIdx.x;
+    const int nr   = min(R, nrows_x - row0);
+    const int tid  = threadIdx.x;
+    const int g    = fastdiv((uint32_t) tid, bpr_fd);
+    const int kb   = tid - g*bpr;
+
+    if (g < G) {
+        int ua[36];
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int4 v = ((const int4 *) vy)[k*nblk + kb];
+#pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                ua[4*k + a] = int4_at(v, a);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < RPT; j += ROWS) {
+            uint32_t w[ROWS*NM][7];
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                const int r = min(g + G*(j + i), nr - 1);
+#pragma unroll
+                for (int m = 0; m < NM; ++m) {
+                    const block_ptq1_0 * blk = (const block_ptq1_0 *) (m == 0 ? vx : fusion.gate) +
+                                               (int64_t) (row0 + r)*stride_row_x + kb;
+#pragma unroll
+                    for (int k = 0; k < 7; ++k) {
+                        w[i*NM + m][k] = get_int_b4(blk, k);
+                    }
+                }
+            }
+            float dd[ROWS*NM];
+            float aa[ROWS*NM];
+            ptq1_0_ks_block_dot<ROWS*NM>(w, ua, dd, aa);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                const int r = g + G*(j + i);
+                if (r < nr) {
+#pragma unroll
+                    for (int m = 0; m < NM; ++m) {
+                        ptq1_0_pt_ks_part[(m*R + r)*bprp + kb] = __fmul_rn(dd[i*NM + m], aa[i*NM + m]);
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+
+    const int      sub  = tid & 3;
+    const int      bpr4 = bpr & ~3;
+    const uint32_t msk  = 0xfu << (tid & 28);
+    for (int r = tid >> 2; r < nr; r += blockDim.x / 4) {
+        const float * src = ptq1_0_pt_ks_part + r*bprp;
+        [[maybe_unused]] const float * sg = ptq1_0_pt_ks_part + (R + r)*bprp;
+
+        float s = 0.0f;
+        [[maybe_unused]] float gv = 0.0f;
+        for (int kbx = sub; kbx < bpr4; kbx += 4) {
+            s += src[kbx];
+            if constexpr (has_gate) {
+                gv += sg[kbx];
+            }
+        }
+        if (sub == 0) {
+            for (int kbx = bpr4; kbx < bpr; ++kbx) {
+                s += src[kbx];
+                if constexpr (has_gate) {
+                    gv += sg[kbx];
+                }
+            }
+        }
+        s += __shfl_down_sync(msk, s, 1, 4);
+        const float sum = s + __shfl_down_sync(msk, s, 2, 4);
+        [[maybe_unused]] float sum_gate = 0.0f;
+        if constexpr (has_gate) {
+            gv += __shfl_down_sync(msk, gv, 1, 4);
+            sum_gate = gv + __shfl_down_sync(msk, gv, 2, 4);
+        }
+
+        if (sub == 0) {
+            const int row = row0 + r;
+            float result = sum;
+            if constexpr (has_fusion) {
+                if (fusion.x_bias) {
+                    result += ((const float *) fusion.x_bias)[row];
+                }
+                if constexpr (has_gate) {
+                    float gate_value = sum_gate;
+                    if (fusion.gate_bias) {
+                        gate_value += ((const float *) fusion.gate_bias)[row];
+                    }
+                    result = ptq1_0_ks_glu(fusion.glu_op, result, gate_value, fusion.glu_limit);
+                }
+            }
+            dst[row] = result;
+        }
+    }
+}
+
+template <int G, int RPT, int ROWS, int LB, int MINB, bool GATE>
+static void mul_mat_vec_ptq1_0_pt_ks_launch(
+        const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int stride_row_x, cudaStream_t stream) {
+    constexpr int R = G * RPT;
+    const int bpr = ncols_x / QK_PTQ1_0;
+    const int nthreads = (G*bpr + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE;
+    GGML_ASSERT(nthreads <= LB);
+    GGML_ASSERT(GATE == (fusion.gate != nullptr));
+    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+    const size_t smem = (size_t) (GATE ? 2 : 1) * R * (bpr + 1) * sizeof(float);
+    const dim3 block_nums((nrows_x + R - 1) / R, 1, 1);
+    const dim3 block_dims(nthreads, 1, 1);
+    const uint3 bpr_fd = init_fastdiv_values((uint32_t) bpr);
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, smem, stream);
+    if constexpr (GATE) {
+        ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_pt_ks<G, RPT, ROWS, LB, MINB, true, true>, lp,
+            vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, bpr_fd);
+    } else if (has_fusion) {
+        ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_pt_ks<G, RPT, ROWS, LB, (MINB > 5 ? 5 : MINB), true, false>, lp,
+            vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, bpr_fd);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_ptq1_0_pt_ks<G, RPT, ROWS, LB, MINB, false, false>, lp,
+            vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, bpr_fd);
+    }
+}
+
+static bool mul_mat_vec_ptq1_0_pt_ks_switch(
+        const void * vx, const void * vy, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
+        const int ncols_x, const int nrows_x, const int stride_row_x, cudaStream_t stream) {
+    const int device = ggml_cuda_get_device();
+    const int cc     = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc != 860 || ggml_cuda_batch_invariant() || !ggml_cuda_ptq1_0_ks_enabled()) {
+        return false;
+    }
+    if (nrows_x < 512 || ncols_x % QK_PTQ1_0 != 0 || fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
+        (uintptr_t) vx % 4 != 0 || (uintptr_t) fusion.gate % 4 != 0) {
+        return false;
+    }
+    const int  bpr      = ncols_x / QK_PTQ1_0;
+    const bool has_gate = fusion.gate != nullptr;
+    if (bpr >= 32 && bpr < 64 && !has_gate && (nrows_x < 2048 || nrows_x >= 32768)) {
+        const size_t smem = (size_t) (nrows_x < 2048 ? 8 : 16) * (bpr + 1) * sizeof(float);
+        if (smem > ggml_cuda_info().devices[device].smpb) {
+            return false;
+        }
+        if (nrows_x < 2048) {
+            mul_mat_vec_ptq1_0_pt_ks_launch<4, 2, 2, 256, 4, false>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stream);
+        } else {
+            mul_mat_vec_ptq1_0_pt_ks_launch<4, 4, 2, 256, 4, false>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stream);
+        }
+        return true;
+    }
+    if (bpr > 128 && bpr <= 160 && !has_gate) {
+        const size_t smem = (size_t) 8 * (bpr + 1) * sizeof(float);
+        if (smem > ggml_cuda_info().devices[device].smpb) {
+            return false;
+        }
+        mul_mat_vec_ptq1_0_pt_ks_launch<1, 8, 2, 160, 5, false>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stream);
+        return true;
+    }
+    return false;
 }
 
 // true when the K-block-stationary kernel handled a plain 2D one-column call on the SoA layout.

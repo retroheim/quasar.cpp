@@ -80,26 +80,25 @@ inside cache construction.
 
 ## Attention dispatch: direct vs F16 fallback
 
-Streamed attention picks between two CUDA code paths per (K type, V type)
-pair, independent of everything else in this document:
+Streamed CUDA attention selects a kernel for each K/V pair.
 
-- **`direct_attention`** - the same native turbo2/3/4/5/6 kernel (and the
-  classic F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 kernels) ordinary non-streamed
-  Flash Attention already uses, adapted to read resident/streamed pages
-  directly. No extra workspace, no precision loss beyond the KV type's own
-  quantization.
-- **F16 fallback** - dequantizes each streamed page to F16 into a
-  conversion workspace, then runs ordinary F16 attention on it. Works for
-  any KV type this cache supports streaming for at all, but costs a
-  dequant pass and workspace bandwidth per page.
+- The default build reads F16/F16 and Q8_0/Q8_0 directly from resident and streamed pages. These pairs use no F16 conversion workspace.
+- Custom builds need the corresponding pair in `GGML_CUDA_FA_QUANTS`. Set `-DGGML_CUDA_FA_QUANTS=all` to build the full set of supported direct combinations, including compatible TurboQuant pairs.
+- Other supported pairs use a page-sized F16 conversion buffer. The startup warning identifies the pair. PQ2_0M uses this path.
 
-`direct_attention` for the streamed path requires the ggml-cuda backend to
-be built with `GGML_CUDA_FA_ALL_QUANTS` (off by default - it substantially
-increases build time and the CUDA library size, since it instantiates
-Flash Attention across the full K/V type cross product). **Without it,
-every streamed KV type pair falls back to F16**, regardless of arena size
-or model. Ordinary (non-streamed) attention is unaffected either way - the
-turbo-native kernel it uses is unconditionally compiled in.
+The default direct path keeps partial sums for single-query F16 decode. During verification, a fully streamed F16 layer can use ordinary Flash Attention when it fits in one contiguous span. Different reduction orders can change close token decisions.
+
+Streamed Q8_0/Q8_0 rounds the active length to 256-token pages. For example, 1,267 occupied slots need five pages. Resident GPU attention normally rounds to 1,024 tokens, which would use eight pages here.
+
+Streamed contexts use a dense attention mask in physical cache order. After a rollback or cell removal, a compact row list can skip holes that the partial attention kernels still read.
+
+F16/F16 keeps the original padded length to preserve the reduction order. For masked attention on a single stream, the host reports the end of the highest occupied cell after applying the batch. CUDA copies rows below that bound and zeroes the padded tail on the device. It keeps holes below the bound and falls back to a full copy if the bound is unavailable or excludes a modified row. This reduces transfers without shrinking the allocated cache.
+
+On entering generation and when the active cache grows to a new page count, the phase arena can use spare transfer slots to make the whole active cache resident. This applies to direct attention when there is still room to stage a complete layer. If the active cache grows beyond that capacity, the arena restores its planned ring size without moving the compute slice. The arena remembers the largest page count in the current generation phase so a speculative rollback does not repeatedly invalidate resident copies. A fixed ring setting disables this adjustment.
+
+When switching phases, batches with more than 32 query tokens use the uniform layout from the start. The feedback path uses the same cutoff to avoid a second layout change on a continued prompt.
+
+Direct attention loads adjacent cold resident pages with one K transfer and one V transfer per run. Dirty-row refreshes stay separate.
 
 **The fallback's cost is not a fixed factor - it grows with context**,
 because every streamed page is dequantized again on every ubatch, so the
@@ -127,10 +126,7 @@ keeps widening with context - which is the regime this feature exists for.
 Arena size barely matters either way: 4096 MiB lands within 3% of 1024 MiB
 at every length in both builds.
 
-Every benchmark number in the PR description was measured with the flag on. A default build remains functionally correct -
-output is unchanged - but treat the flag as a practical requirement rather
-than an optimization. Since it is off by default, `llama_kv_cache` logs a
-one-time warning at startup naming the K/V pair that fell back.
+These historical measurements predate the default F16 and Q8_0 direct paths. Check the actual pair and build before applying them to a new workload.
 
 **Head dim must be 256 for either path to activate at all.** Both
 `direct_attention` and F16 fallback require `Q->ne[0] == V->ne[0] == 256`
@@ -280,17 +276,17 @@ the draft path is untouched; they do shift across arena sizes, which is the
 non-bit-identical behaviour described under [Numerical
 exactness](#numerical-exactness).
 
-## Known inefficiency: MTP verification batches use the prompt-phase layout
+## Verification batches
 
-`tools/server/server-context.cpp` never calls `llama_set_decode_phase()`, so
-phase classification always falls back to automatic batch-size detection
-(`llama_kv_stream_phase_is_generation()`): exactly one token is "generation",
-anything else is "prompt". A speculative-decoding (MTP) verification batch is
-several tokens wide (`--spec-chain N` produces up to `N+1`), so every
-verification step gets classified as "prompt" and the arena stays in its
-prefill-shaped (compute-heavy, KV-light) layout for the entire session -
-the "generation" (KV-heavy, compute-light) layout is only reached on a true
-single-token step, which barely happens once MTP is active.
+The default automatic policy uses the generation layout for a single token. With MTP, the target typically verifies the sampled token plus several drafts at once. Those steps ordinarily keep the larger prefill workspace.
+
+Set `LLAMA_KV_STREAM_VERIFY=1` to try the generation layout for small verification batches. Keep `-np 1` and use a separate draft cache. The server sets the per-sequence output limit from the draft depth. The arena measures all widths through that limit, bounded by the microbatch and context size. It reserves the CUDA peak even if an intermediate width needs more space. Widths above 32 or a measurement exceeding the prefill budget leave the single-token policy in place.
+
+Automatic selection requires an output for every token in a multi-token batch. This also matches short all-logit prompts. Callers can force the prompt phase with `llama_set_decode_phase()`. Explicit generation outside the reserved shapes fails. CUDA can prefetch unchanged KV pages across layers during verification. Pages written by the batch and the last page wait for each layer to finish its K and V writes. Batches above 16 queries need at least three staging slots for prefetch. Q8_0 on both sides uses one local copy batch when the ring can hold the full active layer. A verification graph uses per-layer copies throughout if any layer needs that path. Older CUDA backends and batches whose row count differs from the query count also keep per-layer copies.
+
+Check for `phase arena verification up to` and `activated decode phase` in the log. Compare against the same build with the option off and against resident KV. Test split prompts, repeated requests, both F16 and Q8, and an active context larger than the resident allocation. Compare token IDs and log probabilities before timing. With `LLAMA_KV_STREAM_TRACE=1`, inspect resident pages and copy deadlines separately.
+
+### Earlier measurements with the default policy
 
 Measured on a real MTP+streaming request (Qwen3.8-27B, `-c 22000`, 8192 MiB
 arena, `--spec-chain 8`, 200 generated tokens / 90 decode steps): 89 of 90
@@ -303,20 +299,4 @@ larger contexts before assuming it stays this small.
 A second, sharper symptom shows up under real streaming pressure. On the
 arena-512 runs above, the no-MTP request reports `samples 26, copy busy
 24.2%` and settles at 31 resident pages/layer, while the MTP request reports
-`samples 0, misses 0, copy busy 0.0%` and only 22 resident pages/layer: a
-verification batch is never classified as generation, so no decode deadline
-feedback is collected at all and the partition controller never adapts away
-from its prefill-shaped split. MTP still wins 1.28x there, so this costs
-throughput it could have had rather than causing a regression.
-
-Fixing this is not just wiring up `llama_set_decode_phase()` in the server:
-the "generation" phase's compute-buffer reservation is sized via
-`graph_reserve(n_seqs, n_seqs, n_seqs, ...)` in `sched_reserve()` - built for
-exactly `n_seq_max` (1) token per step. A multi-token verification batch
-correctly classified as "generation" would immediately hit the existing
-guard at `llama_context.cpp` ("phase arena currently supports TG1 without
-speculative batches") and fail decode. Making this work requires resizing
-the generation-phase reservation to the true max speculative width, not
-just relaxing that guard. Not attempted - left as a known, quantified,
-low-priority inefficiency rather than risk the arena-repartitioning logic
-while the feature is stable.
+`samples 0, misses 0, copy busy 0.0%` and only 22 resident pages/layer. Verification used the prefill layout. These figures predate the opt-in policy. They do not establish a speedup from changing the arena split.

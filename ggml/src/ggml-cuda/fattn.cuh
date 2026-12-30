@@ -85,7 +85,7 @@ bool ggml_cuda_kv_stream_transfer_ring_observe_decode_latency(
     ggml_cuda_kv_stream_transfer_ring * ring, double elapsed_ms);
 ggml_cuda_kv_stream_transfer_stats ggml_cuda_kv_stream_transfer_ring_get_stats(
     const ggml_cuda_kv_stream_transfer_ring * ring);
-void ggml_cuda_kv_stream_graph_begin(ggml_cuda_kv_stream_transfer_ring * ring);
+void ggml_cuda_kv_stream_graph_begin(ggml_cuda_kv_stream_transfer_ring * ring, uint32_t verify_tokens, uint32_t used_rows);
 bool ggml_cuda_kv_stream_graph_add_attention(
     ggml_cuda_kv_stream_transfer_ring * ring,
     ggml_cuda_kv_stream_resident_cache * resident_cache,

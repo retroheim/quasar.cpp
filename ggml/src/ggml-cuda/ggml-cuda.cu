@@ -2468,6 +2468,8 @@ struct ggml_backend_cuda_kv_stream_runtime {
     ggml_cuda_kv_stream_resident_cache * resident_cache = nullptr;
     std::vector<int64_t> dirty_rows;
     uint32_t dirty_rows_remaining = 0;
+    uint32_t verify_tokens = 0;
+    uint32_t used_rows = UINT32_MAX;
     uint64_t staged_set_rows = 0;
     uint64_t staged_set_rows_bytes = 0;
     uint64_t generation = 0;
@@ -2852,6 +2854,8 @@ bool ggml_backend_cuda_kv_stream_resize_pool(
     runtime->stage_slots = stage_slots;
     runtime->dirty_rows.clear();
     runtime->dirty_rows_remaining = 0;
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->staged_set_rows = 0;
     runtime->staged_set_rows_bytes = 0;
     ++runtime->generation;
@@ -2896,6 +2900,8 @@ bool ggml_backend_cuda_kv_stream_reconfigure(
     runtime->stage_slots = stage_slots;
     runtime->dirty_rows.clear();
     runtime->dirty_rows_remaining = 0;
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->staged_set_rows = 0;
     runtime->staged_set_rows_bytes = 0;
     ++runtime->generation;
@@ -2927,6 +2933,8 @@ bool ggml_backend_cuda_kv_stream_repartition(
     runtime->stage_slots = stage_slots;
     runtime->dirty_rows.clear();
     runtime->dirty_rows_remaining = 0;
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->staged_set_rows = 0;
     runtime->staged_set_rows_bytes = 0;
     runtime->generation += changed;
@@ -2954,6 +2962,8 @@ bool ggml_backend_cuda_kv_stream_set_decode_layout(
     ggml_cuda_kv_stream_transfer_ring_reset_span_tuner(runtime->transfer_ring);
     runtime->dirty_rows.clear();
     runtime->dirty_rows_remaining = 0;
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->staged_set_rows = 0;
     runtime->staged_set_rows_bytes = 0;
     ++runtime->generation;
@@ -2968,6 +2978,8 @@ bool ggml_backend_cuda_kv_stream_mark_dirty_rows(
                 runtime->resident_cache, rows, count)) {
         return false;
     }
+    runtime->verify_tokens = 0;
+    runtime->used_rows = UINT32_MAX;
     runtime->dirty_rows.assign(rows, rows + count);
     // Every attention layer sharing this runtime updates both K and V.
     const uint64_t set_rows_uses = 2ULL*runtime->resident_layer_count;
@@ -3100,7 +3112,10 @@ static std::vector<ggml_backend_cuda_kv_stream_runtime_t> ggml_cuda_kv_stream_pr
         auto * runtime = ggml_cuda_kv_stream_runtime_from_tensor(node->src[1]);
         if (runtime != nullptr && runtime == ggml_cuda_kv_stream_runtime_from_tensor(node->src[2]) &&
                 seen.insert(runtime).second) {
-            ggml_cuda_kv_stream_graph_begin(runtime->transfer_ring);
+            // The verification marker belongs to this submission only.
+            ggml_cuda_kv_stream_graph_begin(runtime->transfer_ring, runtime->verify_tokens, runtime->used_rows);
+            runtime->verify_tokens = 0;
+            runtime->used_rows = UINT32_MAX;
             runtimes.push_back(runtime);
         }
     }
@@ -4009,7 +4024,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    if (!use_mmq_few && !is_tq_weight && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    if (!use_mmq_few && !is_tq_weight && ggml_cuda_should_use_mmvq(src0, src1, cc)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
@@ -5577,6 +5592,11 @@ static ggml_cuda_l2_hint_t ggml_cuda_l2_hint_for_node(const ggml_cgraph * cgraph
         }
         bool partner = false;
         if (nj->src[1] == cur->src[1]) {
+            static const bool multi_mm = getenv("GGML_CUDA_PTQ1_MULTI_MM") == nullptr ||
+                                         atoi(getenv("GGML_CUDA_PTQ1_MULTI_MM")) != 0;
+            if (multi_mm && j <= i + 2) {
+                partner = true;
+            }
             for (int k = i + 1; k <= std::min(j + 8, cgraph->n_nodes - 1) && !partner; k++) {
                 const ggml_tensor * g = cgraph->nodes[k];
                 partner = g->op == GGML_OP_GLU && ((g->src[0] == cur && g->src[1] == nj) || (g->src[0] == nj && g->src[1] == cur));
@@ -5909,27 +5929,32 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                if (timing) {
-                    ggml_cuda_op_timing_of(cuda_ctx->device).record(node, cuda_ctx->stream(cuda_ctx->device, 0));
-                }
-
                 // GDN decode conv chain: the conv-state gather moves into the fused launch at its CONCAT, which
                 // also computes the conv-state CPY, SSM_CONV + SILU and the q/k L2_NORM (marked done)
                 if (!cuda_ctx->gdn_conv().done.empty() && cuda_ctx->gdn_conv().done.count(node)) {
                     continue;
                 }
                 if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active &&
+                        !ggml_cuda_fusion_disabled() &&
                         ggml_cuda_try_gdn_conv_gather_skip(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
-                if (node->op == GGML_OP_CONCAT && !is_concurrent_event_active &&
-                        ggml_cuda_try_gdn_conv_fused(*cuda_ctx, cgraph, i)) {
-                    continue;
-                }
-
                 // recurrent-state gather folded into the GDN kernel (no temp, no kernel)
                 if (node->op == GGML_OP_GET_ROWS && !is_concurrent_event_active &&
                         ggml_cuda_try_gdn_gather_skip(*cuda_ctx, cgraph, i)) {
+                    continue;
+                }
+                if (node->op == GGML_OP_CONT && !is_concurrent_event_active && !ggml_cuda_fusion_disabled() &&
+                        ggml_cuda_try_attn_gate_cont_skip(*cuda_ctx, cgraph, i)) {
+                    continue;
+                }
+
+                if (timing) {
+                    ggml_cuda_op_timing_of(cuda_ctx->device).record(node, cuda_ctx->stream(cuda_ctx->device, 0));
+                }
+
+                if (node->op == GGML_OP_CONCAT && !is_concurrent_event_active &&
+                        ggml_cuda_try_gdn_conv_fused(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
 
@@ -7653,6 +7678,34 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     if (strcmp(name, "mul_mat_glu") == 0) {
         return ctx->fusion_stats.mul_mat_glu;
     }
+    // -2: this device does not use the fused kernel, so there is nothing to count
+    const int  cc     = ggml_cuda_info().devices[ctx->device].cc;
+    const bool turing = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
+    if (strcmp(name, "gdn_conv") == 0) {
+        return GGML_CUDA_CC_IS_NVIDIA(cc) ? ctx->fusion_stats.gdn_conv : -2;
+    }
+    if (strcmp(name, "mul_mat_glu_mc") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.mul_mat_glu : -2;
+    }
+    if (strcmp(name, "gdn_raw_gates") == 0) {
+        return turing ? ctx->fusion_stats.gdn_raw_gates : -2;
+    }
+    if (strcmp(name, "gdn_replay_cache") == 0) {
+        return ctx->fusion_stats.gdn_replay_cache;
+    }
+    if (strcmp(name, "norm_swiglu_fwht_q8") == 0) {
+        return turing ? ctx->fusion_stats.norm_swiglu_fwht_q8 : -2;
+    }
+    if (strcmp(name, "sigmoid_mul_fwht_q8") == 0) {
+        return turing ? ctx->fusion_stats.sigmoid_mul_fwht_q8 : -2;
+    }
+    // the _ga10x names count the same fusions, for shapes that only sm_86 is sure to take
+    if (strcmp(name, "norm_swiglu_fwht_q8_ga10x") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.norm_swiglu_fwht_q8 : -2;
+    }
+    if (strcmp(name, "sigmoid_mul_fwht_q8_ga10x") == 0) {
+        return cc == GGML_CUDA_CC_AMPERE_GA10X ? ctx->fusion_stats.sigmoid_mul_fwht_q8 : -2;
+    }
     return -1;
 }
 
@@ -8013,6 +8066,27 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             return ggml_backend_cuda_kv_stream_set_decode_layout(
                 static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime),
                 active_pages_per_layer);
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_stream_set_used_rows") == 0) {
+        return (void *) +[](void * runtime, uint32_t limit) {
+            auto * rt = static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime);
+            if (rt && !rt->dirty_rows.empty() && limit && std::all_of(rt->dirty_rows.begin(), rt->dirty_rows.end(),
+                    [limit](int64_t row) { return row >= 0 && row < limit; })) {
+                rt->used_rows = limit;
+            }
+        };
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_stream_mark_verify_rows") == 0) {
+        return (void *) +[](void * runtime, const int64_t * rows, size_t count) -> bool {
+            auto * rt = static_cast<ggml_backend_cuda_kv_stream_runtime_t>(runtime);
+            if (!ggml_backend_cuda_kv_stream_mark_dirty_rows(rt, rows, count)) {
+                return false;
+            }
+            if (count > 1 && count <= 32) {
+                rt->verify_tokens = uint32_t(count);
+            }
+            return true;
         };
     }
     if (strcmp(name, "ggml_backend_cuda_kv_stream_mark_dirty_rows") == 0) {

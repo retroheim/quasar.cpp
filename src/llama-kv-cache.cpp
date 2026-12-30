@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-stream-config.h"
 #include "llama-kv-stream-plan.h"
 
 #include "gguf.h"
@@ -176,6 +177,17 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
     return type_v;
 }
 
+// GPU attention pads the cell count to 1024 to keep the graph shape stable, on the CPU every padded cell costs time
+static uint32_t llama_kv_padding(const llama_model & model, bool offload, uint32_t n_layer) {
+    for (uint32_t il = 0; offload && il < n_layer; ++il) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return 1024;
+        }
+    }
+    return 256;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -200,7 +212,11 @@ llama_kv_cache::llama_kv_cache(
                      size_t   kv_stream_maximum_pool_bytes,
                    uint32_t   n_kv_vram_cells) :
     model(model), hparams(hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa),
+    // Stream Q8 in whole pages. Changing F16 padding can change the attention reduction order.
+    n_kv_pad(kv_stream_stage_bytes && type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0
+            ? LLAMA_KV_STREAM_PAGE_TOKENS : llama_kv_padding(model, offload, hparams.n_layer_all)),
+    is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -554,19 +570,14 @@ llama_kv_cache::llama_kv_cache(
                             " and V " + ggml_type_name(type_v));
                     }
 
-                    // The F16 fallback dequantizes every streamed page on every ubatch, so its
-                    // cost grows with context rather than being a fixed factor: measured 8x
-                    // slower prefill than direct attention at 40K tokens on one RTX 5090. It is
-                    // selected silently by a build without GGML_CUDA_FA_ALL_QUANTS, which is the
-                    // default, so say so once instead of letting it look like the feature itself
-                    // is this slow.
+                    // Repeated page conversions get more expensive as the context grows.
                     if (type_pair_direct_fn != nullptr && !type_pair_direct_fn(type_k, type_v) &&
                             !kv_stream_fallback_warned) {
                         kv_stream_fallback_warned = true;
                         LLAMA_LOG_WARN(
                             "%s: block KV streaming: K %s / V %s has no native streamed attention "
                             "kernel in this build, falling back to F16 dequantization per page. "
-                            "Rebuild with -DGGML_CUDA_FA_ALL_QUANTS=ON for full prefill speed "
+                            "Check the supported direct pairs and build options "
                             "(see docs/kv-stream.md).\n",
                             __func__, ggml_type_name(type_k), ggml_type_name(type_v));
                     }
@@ -575,14 +586,14 @@ llama_kv_cache::llama_kv_cache(
                     if (!page_bytes_fn(
                             type_k, type_v,
                             hparams.n_embd_head_k(il), hparams.n_embd_head_v(il), hparams.n_head_kv(il),
-                            256, &page_bytes)) {
+                            LLAMA_KV_STREAM_PAGE_TOKENS, &page_bytes)) {
                         throw std::runtime_error("invalid block KV streaming page geometry");
                     }
                     size_t conversion_bytes = 0;
                     if (!workspace_bytes_fn(
                             type_k, type_v,
                             hparams.n_embd_head_k(il), hparams.n_embd_head_v(il), hparams.n_head_kv(il),
-                            256, &conversion_bytes)) {
+                            LLAMA_KV_STREAM_PAGE_TOKENS, &conversion_bytes)) {
                         throw std::runtime_error("invalid block KV streaming conversion workspace geometry");
                     }
                     kv_stream_runtime.runtime = kv_stream_phase_arena == nullptr ?
@@ -600,6 +611,13 @@ llama_kv_cache::llama_kv_cache(
                     kv_stream_runtime.reconfigure_fn = reconfigure_fn;
                     kv_stream_runtime.decode_layout_fn = decode_layout_fn;
                     kv_stream_runtime.mark_dirty_rows_fn = mark_dirty_rows_fn;
+                    kv_stream_runtime.mark_verify_rows_fn = (mark_dirty_rows_fn_t) ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_cuda_kv_stream_mark_verify_rows");
+                    if (type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16) {
+                        using set_used_rows_fn_t = decltype(kv_stream_runtime.set_used_rows_fn);
+                        kv_stream_runtime.set_used_rows_fn = (set_used_rows_fn_t) ggml_backend_reg_get_proc_address(
+                            reg, "ggml_backend_cuda_kv_stream_set_used_rows");
+                    }
                     kv_stream_runtime.resize_pool_fn = resize_pool_fn;
                     kv_stream_runtime.layer_count = kv_stream_layer_count;
                     if (kv_stream_runtime.runtime == nullptr) {
@@ -991,7 +1009,11 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // Keep rotation weights on the device. A host-backed matrix splits the streamed graph at each layer.
+            if (kv_stream_runtime.runtime) {
+                buft = ggml_backend_dev_buffer_type(model.dev_layer(layer.il));
+            }
             // Turbo6 already rotates keys. The selected Q8 layers share one read-only matrix per device.
             if (is_k && !policy.q8_k_layers.empty()) {
                 if (cache->type != GGML_TYPE_Q8_0) {
@@ -1283,22 +1305,25 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
-    auto & cells = v_cells[seq_to_stream[seq_id]];
-    auto & head  = v_heads[seq_to_stream[seq_id]];
+    // the other sequences can live in their own streams
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        auto & cells = v_cells[s];
+        auto & head  = v_heads[s];
 
-    uint32_t new_head = cells.size();
+        uint32_t new_head = cells.size();
 
-    for (uint32_t i = 0; i < cells.size(); ++i) {
-        if (cells.seq_keep(i, seq_id)) {
-            if (new_head == cells.size()) {
-                new_head = i;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.seq_keep(i, seq_id)) {
+                if (new_head == cells.size()) {
+                    new_head = i;
+                }
             }
         }
-    }
 
-    // If we freed up a slot, set head to it so searching can start there.
-    if (new_head != cells.size() && new_head < head) {
-        head = new_head;
+        // If we freed up a slot, set head to it so searching can start there.
+        if (new_head != cells.size() && new_head < head) {
+            head = new_head;
+        }
     }
 }
 
@@ -2009,8 +2034,7 @@ bool llama_kv_cache::kv_stream_resize_pool(
             ring_slots == 0) {
         return false;
     }
-    const uint32_t active_pages =
-        active_tokens/256U + (active_tokens%256U != 0);
+    const uint32_t active_pages = llama_kv_stream_page_count(active_tokens);
     if (!owner.resize_pool_fn(
             owner.runtime, pool_bytes, active_pages, ring_slots)) {
         return false;
@@ -2022,20 +2046,20 @@ bool llama_kv_cache::kv_stream_resize_pool(
     return true;
 }
 
-bool llama_kv_cache::kv_stream_adapt(uint32_t active_tokens, uint32_t query_tokens) {
+bool llama_kv_cache::kv_stream_adapt(uint32_t active_tokens, uint32_t query_tokens, bool verifying) {
     auto & owner = kv_stream_runtime;
+    owner.verifying = verifying;
     if (owner.runtime == nullptr || owner.feedback_fn == nullptr ||
             owner.span_feedback_fn == nullptr || owner.reconfigure_fn == nullptr ||
             owner.layer_count == 0) {
         return false;
     }
 
-    constexpr uint32_t MAX_DECODE_QUERY_TOKENS = 32;
     constexpr double MAX_DECODE_INTERVAL_MS = 1000.0;
     const int64_t now_us = ggml_time_us();
     if (owner.previous_adapt_us != 0 &&
-            owner.previous_query_tokens <= MAX_DECODE_QUERY_TOKENS &&
-            query_tokens <= MAX_DECODE_QUERY_TOKENS) {
+            owner.previous_query_tokens <= LLAMA_KV_STREAM_MAX_DECODE_QUERY &&
+            query_tokens <= LLAMA_KV_STREAM_MAX_DECODE_QUERY) {
         const double elapsed_ms = (now_us - owner.previous_adapt_us)/1000.0;
         if (elapsed_ms > 0.0 && elapsed_ms <= MAX_DECODE_INTERVAL_MS) {
             (void) owner.span_feedback_fn(owner.runtime, elapsed_ms);
@@ -2070,14 +2094,13 @@ bool llama_kv_cache::kv_stream_adapt(uint32_t active_tokens, uint32_t query_toke
             100.0*copy_busy_ratio, peak_occupancy);
     }
 
-    const uint32_t active_pages = (active_tokens + 255)/256;
+    const uint32_t active_pages = llama_kv_stream_page_count(active_tokens);
     // Prompt chunks use the uniform layout because it grows without
     // repartitioning. Decode-like microbatches concentrate the same page
     // budget into fewer split layers, bounded by the ring working set so copy
     // and compute can still overlap. A zero target restores prefill.
-    const uint32_t decode_layout_pages =
-        query_tokens <= MAX_DECODE_QUERY_TOKENS && active_pages > resident_pages ?
-            active_pages : 0;
+    const uint32_t decode_layout_pages = llama_kv_stream_page_count(
+        llama_kv_stream_layout_tokens(active_tokens, query_tokens, resident_pages));
     const bool entering_decode_layout =
         decode_layout_pages != 0 && decode_layout_pages != owner.decode_layout_pages;
 
@@ -2224,6 +2247,10 @@ const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     return v_cells[seq_to_stream[seq_id]];
 }
 
+uint32_t llama_kv_cache::pad_n_kv(uint32_t n_kv) const {
+    return std::min(get_size(), std::max(n_kv_pad, GGML_PAD(n_kv, n_kv_pad)));
+}
+
 uint32_t llama_kv_cache::get_n_kv_prefix(const slot_info & sinfo, uint32_t n_rows) const {
     GGML_ASSERT(sinfo.n_stream() == 1);
 
@@ -2244,10 +2271,7 @@ uint32_t llama_kv_cache::get_n_kv_prefix(const slot_info & sinfo, uint32_t n_row
         --p1;
     }
 
-    // same padding as get_n_kv
-    const uint32_t n_pad_cur = 256u;
-
-    return std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(p1, n_pad_cur)));
+    return pad_n_kv(p1);
 }
 
 uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
@@ -2259,14 +2283,10 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
-    // pad the n_kv value so that the graph remains constant across batches and can be reused
-    // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        result = std::max(pad_n_kv(cells.used_max_p1()), result);
     }
 
     return result;
@@ -2344,8 +2364,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -2360,9 +2378,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
 
-    // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+    return pad_n_kv(n_max);
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -2494,7 +2511,12 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     // TODO: add ggml helper function for this?
     GGML_ASSERT(ggml_row_size(k_cur->type, n_embd_head) == k_cur->nb[1]);
 
-    k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
+    // Streamed SET_ROWS must update the device mirror. ROPE + VIEW + SET_ROWS fusion writes only the host keys.
+    if (kv_stream_runtime.runtime && k_cur->op == GGML_OP_ROPE && ggml_is_contiguous(k_cur) && k_cur->ne[3] == 1) {
+        k_cur = ggml_reshape_2d(ctx, k_cur, n_embd_gqa, n_tokens);
+    } else {
+        k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
+    }
 
     const int64_t n_stream = k->ne[2];
 
@@ -2834,10 +2856,15 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     }
 
     if (kv_stream_runtime.runtime != nullptr) {
-        GGML_ASSERT(kv_stream_runtime.mark_dirty_rows_fn != nullptr);
-        const bool marked = kv_stream_runtime.mark_dirty_rows_fn(
-            kv_stream_runtime.runtime, data, n_tokens);
+        const auto & owner = kv_stream_runtime;
+        const auto mark = owner.verifying && owner.mark_verify_rows_fn ? owner.mark_verify_rows_fn : owner.mark_dirty_rows_fn;
+        GGML_ASSERT(mark != nullptr);
+        const bool marked = mark(owner.runtime, data, n_tokens);
         GGML_ASSERT(marked);
+        if (owner.set_used_rows_fn && sinfo.n_stream() == 1 && sinfo.strm[0] == 0) {
+            // Rollback can leave live rows above the current write.
+            owner.set_used_rows_fn(owner.runtime, v_cells[0].used_max_p1());
+        }
     }
 }
 

@@ -327,6 +327,15 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# Replay changes the state format. Keep the environment fixed across parallel model workers.
+llama_test(test-llama-context NAME test-llama-context-replay LABEL "main behavior backend"
+    WORKING_DIRECTORY "${MODEL_DIR}"
+    ARGS -m "${MODEL_DIR}qwen35-dense.gguf" -t 2 -tb 2 --test "replay|mix|seq_keep|shared_batch|moved_rollback|moved_pending_rollback")
+set_tests_properties(test-llama-context-replay PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;LLAMA_GDN_REPLAY_MULTI=1"
+)
+
 # calls llama_kv_cache members that are not exported from the Windows DLL
 if (NOT WIN32)
     llama_build_and_test(test-kv-mean-center.cpp LABEL behavior)
@@ -343,9 +352,19 @@ llama_test_cmd(python3
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
 llama_test_cmd(python3
+    NAME test-moe-cache-tune
+    LABEL "python behavior"
+    ARGS ${PROJECT_SOURCE_DIR}/scripts/test_moe_cache_tune.py
+)
+llama_test_cmd(python3
+    NAME test-quasar-bench-vram
+    LABEL "python behavior"
+    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-quasar-bench-vram.py
+)
+llama_test_cmd(python3
     NAME test-quasar-calibrate-kv
     LABEL "python behavior"
-    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-quasar-calibrate-kv.py
+    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-quasar-calibrate-kv.py -v
 )
 llama_test_cmd(python3
     NAME test-kv-cache-scales
@@ -575,7 +594,15 @@ target_include_directories(test-expert-residency PRIVATE ${PROJECT_SOURCE_DIR}/s
 # llama-expert-cost.cpp is not exported from the llama DLL on Windows, so build it into the test
 llama_build_and_test(test-expert-cost.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-cost.cpp LINK ggml)
 target_include_directories(test-expert-cost PRIVATE ${PROJECT_SOURCE_DIR}/src)
-llama_build_and_test(test-moe-cache-policy.cpp LINK ggml)
+
+# Policy tests only need ggml_abort. External GGML packages may expose only ggml.
+set(POLICY_TEST_LIB ggml)
+if (TARGET ggml-base)
+    set(POLICY_TEST_LIB ggml-base)
+endif()
+llama_build_and_test(test-kv-policy.cpp ${PROJECT_SOURCE_DIR}/src/llama-kv-policy.cpp LINK ${POLICY_TEST_LIB} Threads::Threads)
+target_include_directories(test-kv-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_build_and_test(test-moe-cache-policy.cpp LINK ${POLICY_TEST_LIB})
 target_include_directories(test-moe-cache-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-expert-prefetch.cpp ${PROJECT_SOURCE_DIR}/src/llama-expert-prefetch.cpp)
 target_include_directories(test-expert-prefetch PRIVATE ${PROJECT_SOURCE_DIR}/src)
