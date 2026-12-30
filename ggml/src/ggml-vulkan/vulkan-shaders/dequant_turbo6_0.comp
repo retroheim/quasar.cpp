@@ -1,0 +1,44 @@
+#version 450
+
+#include "dequant_head.glsl"
+
+// 128 elements per block (QK_TURBO6 = 128)
+// Each workgroup processes one block. 128 threads, 1 element per thread.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {block_turbo6_0 data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+
+void main() {
+    const float centroids[64] = float[64](
+        -0.330935, -0.286417, -0.257865, -0.236198,
+        -0.218435, -0.203203, -0.189753, -0.177626,
+        -0.166522, -0.156230, -0.146600, -0.137517,
+        -0.128895, -0.120663, -0.112765, -0.105157,
+        -0.097801, -0.090663, -0.083717, -0.076940,
+        -0.070310, -0.063809, -0.057422, -0.051133,
+        -0.044929, -0.038798, -0.032729, -0.026710,
+        -0.020733, -0.014787, -0.008863, -0.002953,
+         0.002953,  0.008863,  0.014787,  0.020733,
+         0.026710,  0.032729,  0.038798,  0.044929,
+         0.051133,  0.057422,  0.063809,  0.070310,
+         0.076940,  0.083717,  0.090663,  0.097801,
+         0.105157,  0.112765,  0.120663,  0.128895,
+         0.137517,  0.146600,  0.156230,  0.166522,
+         0.177626,  0.189753,  0.203203,  0.218435,
+         0.236198,  0.257865,  0.286417,  0.330935
+    );
+
+    const uint ib  = gl_WorkGroupID.x;
+    const uint j   = gl_LocalInvocationID.x;  // element index 0..127
+
+    if (ib >= p.nel / 128) return;
+
+    const float norm = float(data_a[ib].norm);
+
+    const uint lo = (uint(data_a[ib].qs[j / 2]) >> ((j % 2) * 4)) & 0xFu;
+    const uint hi = (uint(data_a[ib].qh[j / 4]) >> ((j % 4) * 2)) & 0x3u;
+    const uint idx = lo | (hi << 4u);
+
+    data_b[ib * 128 + j] = D_TYPE(centroids[idx] * norm);
+}
