@@ -33,14 +33,14 @@ These commands require CMake 3.20 or newer for `ctest --test-dir`. They need no 
 Run the calibration and benchmark parser tests directly.
 
 ```sh
-python3 scripts/test-quasar-calibrate-kv.py && python3 scripts/test-quasar-bench-vram.py
+python3 scripts/test-moe-cache-tune.py && python3 scripts/test-quasar-calibrate-kv.py && python3 scripts/test-quasar-bench-vram.py
 ```
 
 Build the CPU quantization and cache tests, then run the CTest subset.
 
 ```sh
 cmake -S . -B build-arene -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF -DGGML_METAL=OFF && cmake --build build-arene --config Release --parallel 4 --target test-quant-estimate test-kv-policy test-moe-cache-policy test-quantize-fns
-ctest --test-dir build-arene -C Release --no-tests=error --output-on-failure -R "^(test-quant-estimate|test-kv-policy|test-moe-cache-policy|test-quantize-fns|test-quasar-calibrate-kv)$"
+ctest --test-dir build-arene -C Release --no-tests=error --output-on-failure -R "^(test-quant-estimate|test-kv-policy|test-moe-cache-policy|test-quantize-fns|test-quasar-calibrate-kv|test-moe-cache-tune|test-quasar-bench-vram)$"
 ```
 
 For KV and MoE policy changes, build just these two targets in a configured test tree.

@@ -17,6 +17,7 @@
 #   --max-kld <value>      maximum mean KL divergence, required with --kl-base
 #   --threshold <pct>      allowed speed regression before failing (default: 5); without a real
 #                          model the generated tiny model is too noisy, so speed only warns
+#   --peer-bench <path>    gate F16 and Q8 against another llama-bench (requires --model)
 #   --reps <n>             llama-bench repetitions (default: 5)
 #   --update-baselines     write the measured speeds as the new baseline instead of comparing
 #   --baseline-dir <dir>   default: bench/baselines
@@ -44,6 +45,7 @@ kl_args=()
 max_kld=''
 threshold=5
 reps=5
+peer=""
 update=0
 baseline_dir="bench/baselines"
 log_dir=""
@@ -61,18 +63,24 @@ while [ $# -gt 0 ]; do
         --kl-allow-model-mismatch) kl_args=("$1"); shift ;;
         --max-kld)          max_kld="$2"; shift 2 ;;
         --threshold)        threshold="$2"; shift 2 ;;
+        --peer-bench)       peer="$2"; shift 2 ;;
         --reps)             reps="$2"; shift 2 ;;
         --update-baselines) update=1; shift ;;
         --baseline-dir)     baseline_dir="$2"; shift 2 ;;
         --log-dir)          log_dir="$2"; shift 2 ;;
         --dry-run)          dry=1; shift ;;
-        -h|--help)          sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)          sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
 
 if [ -n "$kl_base$max_kld${kl_args[*]}" ] && { [ -z "$kl_base" ] || [ -z "$max_kld" ] || [ -z "$model" ]; }; then
     echo "KLD requires --kl-base, --max-kld and --model" >&2
+    exit 2
+fi
+
+if [ -n "$peer" ] && { [ -z "$model" ] || [ "$do_speed" = 0 ] || [ "$update" = 1 ]; }; then
+    echo "--peer-bench requires --model and speed comparison without --update-baselines" >&2
     exit 2
 fi
 
@@ -292,28 +300,35 @@ speed() {
         local dev_args=(-dev "$b" -ngl 99)
         [ "$b" = "CPU" ] && dev_args=(-dev none -ngl 0)
         [ -n "${LLAMA_ARG_THREADS:-}" ] && dev_args+=(-t "$LLAMA_ARG_THREADS")
-        local out="$log_dir/bench-$b.jsonl"
-        if [ "$dry" = "0" ]; then
-            : > "$out" || exit 1
-            : > "$log_dir/bench-$b.err" || exit 1
-        fi
-        for kv in f16 q8_0 turbo3; do
-            if [ "$dry" = "1" ]; then
-                echo "+ $bin/llama-bench -m $m ${dev_args[*]} -fa 1 -p 512 -n 128 -r $reps -ctk $kv -ctv $kv -o jsonl" >&2
-                continue
+        local out="$log_dir/bench-$b.jsonl" peer_out="" exe dest
+        local -a executables=("$bin/llama-bench")
+        [ -z "$peer" ] || executables+=("$peer")
+        dest="$out"
+        for exe in "${executables[@]}"; do
+            if [ "$dry" = "0" ]; then
+                : > "$dest" || exit 1
+                : > "${dest%.jsonl}.err" || exit 1
             fi
-            "$bin/llama-bench" -m "$m" "${dev_args[@]}" -fa 1 -p 512 -n 128 -r "$reps" \
-                -ctk "$kv" -ctv "$kv" -o jsonl >> "$out" 2>> "$log_dir/bench-$b.err" \
-                || echo "{\"failed\": \"$kv\"}" >> "$out"
+            for kv in f16 q8_0 turbo3; do
+                [ "$dest" = "$out" ] || [ "$kv" != turbo3 ] || continue
+                local args=(-m "$m" "${dev_args[@]}" -fa 1 -p 512 -n 128 -r "$reps" -ctk "$kv" -ctv "$kv" -o jsonl)
+                if [ "$dry" = "1" ]; then
+                    echo "+ $exe ${args[*]}" >&2
+                    continue
+                fi
+                "$exe" "${args[@]}" >> "$dest" 2>> "${dest%.jsonl}.err" || echo "{\"failed\": \"$kv\"}" >> "$dest"
+            done
+            dest="$log_dir/peer-$b.jsonl"
         done
+        [ -z "$peer" ] || peer_out="$dest"
         [ "$dry" = "1" ] && continue
 
         local base_file="$baseline_dir/$host-$b-$tag.json"
         local verdict
-        if ! verdict="$(python3 - "$out" "$base_file" "$threshold" "$update" "$host" "$b" "$m" "$(git rev-parse --short HEAD)" <<'PY'
+        if ! verdict="$(python3 - "$out" "$base_file" "$threshold" "$update" "$host" "$b" "$m" "$(git rev-parse --short HEAD)" "$peer_out" <<'PY'
 import datetime, json, math, os, sys, tempfile
 
-out, base_file, thr, update, host, backend, model, commit = sys.argv[1:]
+out, base_file, thr, update, host, backend, model, commit, peer = sys.argv[1:]
 thr = float(thr)
 if not 0 <= thr < math.inf:
     sys.exit("invalid speed threshold")
@@ -322,23 +337,42 @@ def validate(scores, expected):
     if scores.keys() != expected or not all(0 < v < math.inf for v in scores.values()):
         sys.exit("incomplete, mismatched or invalid speed results")
 
-cur = {}
-with open(out) as results:
-    for line in results:
-        if not line.strip():
-            continue
-        r = json.loads(line)
-        if "failed" in r:
-            sys.exit(f"benchmark failed for {r['failed']}")
-        test = {(512, 0): "pp512", (0, 128): "tg128"}[r["n_prompt"], r["n_gen"]]
-        key = f"{test} {r['type_k']}/{r['type_v']}"
-        if key in cur:
-            sys.exit(f"duplicate speed result for {key}")
-        cur[key] = round(r["avg_ts"], 2)
+def compare(key, value, ref):
+    delta = 100 * (value / ref - 1)
+    status = "fail" if delta < -thr and not math.isclose(delta, -thr, abs_tol=1e-12) else "ok"
+    print(f"ROW|{key}|{value:.2f}|{delta:+.1f}% vs {ref:.2f}|{status}")
+
+def read_results(out):
+    cur, configs = {}, {}
+    with open(out) as results:
+        for line in results:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if "failed" in r:
+                sys.exit(f"benchmark failed for {r['failed']}")
+            test = {(512, 0): "pp512", (0, 128): "tg128"}[r["n_prompt"], r["n_gen"]]
+            key = f"{test} {r['type_k']}/{r['type_v']}"
+            if key in cur:
+                sys.exit(f"duplicate speed result for {key}")
+            if peer:
+                configs[key] = tuple(r[field] for field in ("model_n_params", "n_batch", "n_ubatch", "n_threads",
+                                                           "n_gpu_layers", "flash_attn", "n_depth", "devices", "gpu_info"))
+            cur[key] = round(r["avg_ts"], 2)
+    return cur, configs
+
+cur, configs = read_results(out)
 # llama-bench reports the effective K type after auto-asymmetric selection.
 turbo = "q8_0/turbo3" if "pp512 q8_0/turbo3" in cur else "turbo3/turbo3"
 expected = {f"{test} {pair}" for test in ("pp512", "tg128") for pair in ("f16/f16", "q8_0/q8_0", turbo)}
 validate(cur, expected)
+if peer:
+    speeds, other = read_results(peer)
+    validate(speeds, {k for k in expected if "turbo" not in k})
+    for key, speed in sorted(speeds.items()):
+        if other[key] != configs[key]:
+            sys.exit(f"mismatched peer settings for {key}")
+        compare(f"peer {key}", cur[key], speed)
 if update == "1":
     directory = os.path.dirname(base_file)
     os.makedirs(directory, exist_ok=True)
@@ -361,9 +395,7 @@ else:
     print("NOBASE")
 for k, v in sorted(cur.items()):
     if k in base:
-        d = (v / base[k] - 1.0) * 100.0
-        status = "fail" if d < -thr and not math.isclose(d, -thr, abs_tol=1e-12) else "ok"
-        print(f"ROW|{k}|{v:.2f}|{d:+.1f}% vs {base[k]:.2f}|{status}")
+        compare(k, v, base[k])
     else:
         print(f"ROW|{k}|{v:.2f}|no baseline|ok")
 PY
@@ -405,6 +437,7 @@ fi
 echo "## quasar gate: $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
 echo
 echo "host \`$host\` · build \`$build\` · backends \`$backends\` · $(( $(date +%s) - start ))s · logs \`$log_dir\`"
+[ -z "$peer" ] || echo "Compared with $peer"
 echo
 echo "| check | result | detail |"
 echo "|---|---|---|"

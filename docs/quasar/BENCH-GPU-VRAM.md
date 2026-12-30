@@ -46,6 +46,8 @@ The lower-memory profile saved 2,524 MiB (22.5%) at server readiness. TTFT is th
 
 ## Reproduce
 
+On Linux, `pcie_path_at_peak` lists the GPU and upstream bridges at the first sample that reached peak process VRAM. Each entry reports the negotiated lane count, maximum width and current link speed. Unreadable links are omitted. Power management can lower the sampled speed. A bridge limited to x4 keeps the path at x4 even for an x16 card. The readings describe the host link. Measure decode and prefill separately to see whether those transfers limit throughput.
+
 Use a CUDA build with the model and all CUDA libraries available to the process. `MODEL_GGUF` is the local model path.
 
 ```sh
@@ -68,6 +70,19 @@ build-cuda/bin/llama-perplexity -m "$MODEL_GGUF" -f docs/build.md \
 ```
 
 For the live test, start `llama-server` with `-c 65536 -np 1 --fit off -ngl 99 -dev CUDA0 -fa on -b 512 -t 4` and the matching cache and microbatch flags. Send the prompt `Explain this technical log.\n` followed by 96 copies of `A cached block holds fixed tokens for comparison.\n` to `/completion`. Use `stream: true`, `n_predict: 24`, temperature zero, and grammar `root ::= "The measurement is complete."`. Alternate `cache_prompt: false` and `true`.
+
+## GPU energy per token
+
+On Linux with an NVIDIA board that exposes the NVML cumulative energy counter, use an otherwise idle GPU and long enough runs for the counter to advance. This example compares the fused rotation and quantization kernels with other prefill optimizations disabled.
+
+```sh
+GGML_CUDA_PREFILL_OPT=0 GGML_CUDA_FWHT_MMQ=1 GGML_CUDA_FWHT_MMQ_GLU=1 \
+    python3 scripts/quasar-bench-vram.py --bench build-cuda/bin/llama-bench \
+    --model "$MODEL_GGUF" --energy --gpu 0 --depth 0 --prompt 2048 --generate 192 \
+    --batch 512 --threads 4 --repetitions 3 --profile fused:turbo6:turbo4:512
+```
+
+The script reads the board counter at the first timed repetition and at the JSON result for each workload. It reports joules per token and tokens per joule for prefill and decode separately. Model load and warmup are outside these intervals. The intervals include work between repetitions, including context restoration at nonzero depth. Use `--depth 0` to exclude restoration. The counter includes other GPU users and excludes host CPU energy. Repeat comparisons in reverse order to check for clock drift.
 
 ## F16 shared pool sizing
 

@@ -1,5 +1,6 @@
 """Model-free checks for the on-demand KV calibration and its acceptance criteria."""
 
+import json
 from pathlib import Path
 import runpy
 import struct
@@ -28,7 +29,7 @@ class CalibrationTest(unittest.TestCase):
     def calibrate(self, *, balanced_kld=.03, balanced_bytes=320, balanced_type="turbo5/turbo5",
                   agreement=94, validation="validation", q8_gain=True):
         args = SimpleNamespace(binary="tool", model="model", ctx=2, chunks=1, calibration="train",
-                               validation=validation, device="CUDA0", gpu_layers=12)
+                               validation=validation, device="CUDA0", gpu_layers=12, bench=None, kv_budget_pct=35)
         validated = []
 
         def run(cmd, **kwargs):
@@ -61,6 +62,84 @@ class CalibrationTest(unittest.TestCase):
             result = tool["calibrate"](args, Path(tmp))
             self.assertEqual(len(validated), 1 if result["validation_candidate"] is None else 2)
             return result
+
+    def test_speed(self):
+        args = SimpleNamespace(bench="bench", model="model", device="CUDA0", ctx=512, gpu_layers="all")
+        rows = [dict(type_k="turbo5", type_v="turbo5", n_prompt=p, n_gen=n, samples_ts=[10, 12, 11, 999],
+                     gpu_info="GPU", build_commit="rev", devices="CUDA0", n_batch=512, n_ubatch=512, flash_attn=1)
+                for p, n in [(0, 32), (512, 0)]]
+        with patch("subprocess.run") as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(rows))
+            self.assertEqual(tool["speed"](args, tool["BALANCED"], {})["pp"], 11.5)
+            self.assertEqual(run.call_args.kwargs["env"]["TURBO_AUTO_ASYMMETRIC"], "0")
+            for change in (dict(samples_ts=[0] * 4), dict(samples_ts=[float("inf")] * 4), dict(type_k="q8_0"),
+                           dict(n_prompt=512, n_gen=0), dict(samples_ts=[]), dict(gpu_info="other"),
+                           dict(devices="CPU"), dict(flash_attn=0), dict(n_batch=256)):
+                run.return_value.stdout = json.dumps([{**rows[0], **change}, rows[1]])
+                with self.assertRaises(ValueError):
+                    tool["speed"](args, tool["BALANCED"], {})
+
+    def test_tuning(self):
+        args = SimpleNamespace(test_scale128=True, kv_budget_pct=35)
+        calls = []
+
+        def measure(ref, *, pair=tool["PRESET"], env=None):
+            balanced = pair == tool["BALANCED"]
+            scale = (env or {}).get("GGML_CUDA_MMQ_SCALE128")
+            return dict(kld=.03 if balanced else .06, agreement_pct=94 if balanced else 90, bytes=320,
+                        ppl=11 if scale and ref == "valid" else 10, flags=["balanced" if balanced else "base"])
+
+        def speed(args, pair, env):
+            calls.append((pair, env))
+            return dict(pp=125 if "GGML_CUDA_MMQ_SCALE128" in env else 110 if env else 100, tg=100, gpu="GPU", build="rev")
+
+        with patch.dict(tool["tune"].__globals__, speed=speed):
+            report = tool["tune"](args, measure, "train", "valid", 350)
+            self.assertEqual(calls[:8], calls[8:][::-1])
+            self.assertEqual(report["recommended_env"], {"GGML_CUDA_PREFILL_OPT": "1"})
+            self.assertEqual(report["recommended_flags"], ["balanced"])
+            self.assertFalse(report["scale128_candidate"]["passed"])
+
+        args.test_scale128 = False
+
+        def faster_activation(args, pair, env):
+            run = speed(args, pair, env)
+            if env.get("GGML_CUDA_FWHT_MMQ_GLU") == "1":
+                run["pp"] = 115
+            return run
+
+        with patch.dict(tool["tune"].__globals__, speed=faster_activation):
+            report = tool["tune"](args, measure, "train", "valid", 350)
+            self.assertEqual(report["recommended_env"], {"GGML_CUDA_PREFILL_OPT": "0", "GGML_CUDA_FWHT_MMQ": "1",
+                                                         "GGML_CUDA_FWHT_MMQ_GLU": "1"})
+
+        for bad in (dict(pp=102, tg=100), dict(pp=110, tg=96)):
+            runs = iter([dict(pp=100, tg=100)] * 2 + [dict(pp=110, tg=100)] * 4 + [bad] * 4 + [dict(pp=100, tg=100)] * 2)
+            with patch.dict(tool["tune"].__globals__, speed=lambda *args: dict(next(runs), gpu="GPU", build="rev")):
+                report = tool["tune"](args, measure, "train", "valid", 350)
+                self.assertFalse(report["accepted"])
+                self.assertEqual(report["recommended_env"], {})
+                self.assertEqual(report["recommended_flags"], ["base"])
+
+    def test_larger_budget(self):
+        args = SimpleNamespace(test_scale128=True, kv_budget_pct=67)
+        q8 = ("q8_0", "q8_0")
+
+        def measure(ref, *, pair=tool["PRESET"], env=None):
+            return dict(kld=.01 if pair == q8 else .03, ppl=10, agreement_pct=95,
+                        bytes=665 if pair == q8 else 330, flags=list(pair))
+
+        def speed(args, pair, env):
+            return dict(pp=120 if env else 100, tg=100, gpu="GPU", build="rev")
+
+        with patch.dict(tool["tune"].__globals__, speed=speed):
+            report = tool["tune"](args, measure, "train", "valid", 670)
+            self.assertEqual(report["recommended_flags"], list(q8))
+            self.assertTrue(report["scale128_candidate"]["passed"])
+            self.assertNotIn("GGML_CUDA_MMQ_SCALE128", report["recommended_env"])
+            report = tool["tune"](args, measure, "train", "valid", 660)
+            self.assertNotEqual(report["recommended_flags"], list(q8))
+            self.assertTrue(all(not t["runs"] for t in report["trials"] if t["pair"] == q8))
 
     def test_hybrid(self):
         flags = ["--turbo-kv", "--turbo-kv-q8-layers", "7"]

@@ -5,6 +5,7 @@ When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), t
 | Argument | |
 |---|---|
 | `--moe-cache-mib N` | cache size in MiB, split among the GPUs like the layers (default: 0, disabled) |
+| `--moe-cache-policy NAME` | SLRU (default, `slru`) protects recent hits in half the cache. ClassLRU (`classlru`) weights recency by frequency. |
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
 
 With the CUDA backend and host experts that are loaded into pinned memory (`-lm none`, `-lm mlock`, `-lm dio`), batches of up to 8 tokens look up the cache and copy the missing experts on the device, within the graph, without a round trip to the host per layer. This is used without a CPU share and not with mmap'd experts, also when they are pinned in place; `LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off.
@@ -39,6 +40,8 @@ python3 scripts/moe-cache-tune.py -- build/bin/llama-server -m model.gguf -cmoe 
 ```
 
 It starts the server 6 times, at two cache sizes × shares 0, 0.5 and 0.95, and times the generation of a few thousand tokens. That takes a few minutes, mostly model loading.
+
+The tuner reads the policy from the server logs. It compares SLRU and ClassLRU uploads in MiB/token on the same warm trace with no CPU share. Lower traffic can help when uploads limit speed. To check the other policy on hardware, pass it to the server and use a separate `--out` directory. Keep separate directories for different commands, policy settings and `LLAMA_MOE_CACHE_MAX_BATCH` values (default 16). The tuner keeps existing results if the settings change.
 
 From these runs it fits the upload and CPU speeds of the machine, then replays the routing of all the runs through a copy of the cache logic for other sizes and shares. It prints the measured speeds, the predicted t/s and the recommended arguments: the lowest share within 5% of the fastest.
 

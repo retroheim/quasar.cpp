@@ -5,7 +5,7 @@ and **the multi-GPU host** (2× RTX 3090 + RTX A4000, 128 GB RAM, Optane + NVMe)
 that to a different box. Numbers marked *measured* come from the AMD host and are listed in
 [BENCH-MOE-AMD-HOST.md](BENCH-MOE-AMD-HOST.md), [CPU-THREADING.md](CPU-THREADING.md) and
 [LOCAL-SERVING.md](LOCAL-SERVING.md). Planner numbers are estimates from a bandwidth model.
-Nothing here has run on an NVIDIA GPU yet.
+See [CUDA prefill calibration](../KV-cache-quantization.md#cuda-prefill-and-uniform-cache-tuning) for on-device CUDA comparisons.
 
 ## The knobs
 
@@ -188,3 +188,15 @@ scripts/quasar-gate.sh --build build --backend <Vulkan0|CUDA0|CPU>              
 
 Change one knob at a time and keep the KLD check: routing and placement never change the math, but a
 different quant type does.
+
+
+### Cross-fork speed check
+
+Run this after a sync with a model both binaries support. The gate compares F16 and Q8_0 prompt processing and decode on the same device. It also checks Quasar against its own saved baselines, including Turbo3. A missing or mismatched peer result fails the check. Use a separate log directory per peer.
+
+```sh
+scripts/quasar-gate.sh --build build --backend CUDA0 --model model.gguf --no-correctness \
+    --peer-bench ../llama.cpp/build/bin/llama-bench --log-dir build/vs-upstream --reps 5
+```
+
+The default allowed slowdown is 5%. The peer check never writes baselines. Use a separate quality check before deployment.

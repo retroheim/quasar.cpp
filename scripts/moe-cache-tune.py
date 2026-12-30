@@ -22,7 +22,7 @@ import urllib.request
 
 logger = logging.getLogger("moe-cache-tune")
 
-MAX_BATCH = 32  # llama_moe_cache::impl::max_batch
+MAX_BATCH = 16  # llama_moe_cache::impl::max_batch
 SHARES = [0.0, 0.5, 0.8, 0.9, 0.95, 0.98]
 CALIB_SHARES = [0.0, 0.5, 0.95]
 N_FIRST = 2048  # tokens per request, first run
@@ -136,12 +136,14 @@ def full_mib(trace, share):
     return math.ceil(res / 2**20) + 1
 
 
-class ClassLRU:
+class ExpertCache:
     """moe_cache_lru, with its float32 rounding of the CRF"""
     N_CLASS = 8
     CRF_HALF_LIFE = 128.0  # tokens
 
-    def __init__(self, layers, n_expert, n_slots):
+    def __init__(self, layers, n_expert, n_slots, policy):
+        self.slru = policy == "slru"
+        self.n_protected = 0
         self.n_expert = n_expert
         self.n_slots = n_slots
         self.slot_map = {il: [n_slots] * n_expert for il in layers}
@@ -179,6 +181,8 @@ class ClassLRU:
             head[c] = s
         tail[c] = s
         self.list_of[s] = c
+        if self.slru:
+            self.n_protected += int(c == 1) - int(frm == 1)
 
     def class_of(self, key):
         return min(self.N_CLASS - 1, int(f32(math.log2(self.crf[key]))))  # (int) log2f
@@ -206,8 +210,8 @@ class ClassLRU:
             if s < 0:
                 continue
             key = self.key_of[s]
-            if key < 0:
-                return s  # unused slot
+            if self.slru or key < 0:
+                return s
             score = math.ldexp(float(self.clock[key // self.n_expert] - self.last_use[key]), -c)  # age/2^class
             if score > res_score:
                 res, res_score = s, score
@@ -235,7 +239,9 @@ class ClassLRU:
             key = il * self.n_expert + e
             self.use(il, key)
             if slots[e] < n_slots:
-                self.move(slots[e], self.class_of(key))
+                self.move(slots[e], 1 if self.slru else self.class_of(key))
+                if self.slru and self.n_protected > self.n_slots // 2:
+                    self.move(self.head[1], 0)
             else:
                 misses.append(e)
 
@@ -277,21 +283,22 @@ class ClassLRU:
             key = il * self.n_expert + e
             self.key_of[s] = key
             slots[e] = s
-            self.move(s, self.class_of(key))
+            self.move(s, 0 if self.slru else self.class_of(key))
         self.clock[il] += n_tokens
         return len(misses), n_cpu_done
 
 
-def replay(trace, size_mib, share, skip_tokens):
+def replay(trace, size_mib, share, skip_tokens, policy):
     """GiB of experts uploaded and computed on the CPU per token, after skip_tokens"""
     n_layer, n_expert_used, groups, records = trace
+    max_batch = max(1, int(os.environ.get("LLAMA_MOE_CACHE_MAX_BATCH", MAX_BATCH)))
     share = f32(share)
     share_q = int(math.floor(f32(share * 65536.0) + 0.5))  # std::lround(cpu_share*65536.0f)
     n_zero = min(n_expert_used, 64) if share > 0.0 else 0
     caches, group_of = [], {}
     for ig, g in enumerate(groups):
         n = n_slots_of(g, size_mib, n_zero, n_expert_used)
-        caches.append(ClassLRU(g.layers, g.n_expert, n) if n > 0 else None)
+        caches.append(ExpertCache(g.layers, g.n_expert, n, policy) if n > 0 else None)
         group_of.update((il, ig) for il in g.layers)
 
     first = min(il for il, _, _ in records)
@@ -305,7 +312,7 @@ def replay(trace, size_mib, share, skip_tokens):
                 tokens += n_tokens
         count = seen > skip_tokens
         g, c = groups[group_of[il]], caches[group_of[il]]
-        if c is None or n_tokens > MAX_BATCH or min(n_tokens * n_used, g.n_expert) > c.n_slots:
+        if c is None or n_tokens > max_batch or min(n_tokens * n_used, g.n_expert) > c.n_slots:
             if count:
                 cpu += len(set(ids)) * g.expert_bytes  # not cached
             continue
@@ -504,6 +511,13 @@ def cache_stats(log):
     return r
 
 
+def cache_policy(log):
+    policies = set(re.findall(r"MoE cache size = .*?on the CPU, (SLRU|ClassLRU)\b", log))
+    if len(policies) != 1:
+        sys.exit("missing or inconsistent MoE cache policy in server log")
+    return policies.pop().lower()
+
+
 def device_room(log):
     """host experts, cache device, its free memory at load and the memory the model uses on it"""
     host = sum(float(x) for x in re.findall(r"MoE cache size =\s+[0-9.]+ MiB for ([0-9.]+) MiB of host experts", log))
@@ -572,10 +586,15 @@ def tune(cmd, out, max_mib):
         sys.exit("the server command needs -m")
     os.makedirs(out, exist_ok=True)
     command = os.path.join(out, "command.txt")
-    if os.path.isfile(command) and open(command).read() != shlex.join(cmd):
-        for f in os.listdir(out):
-            os.remove(os.path.join(out, f))
-    open(command, "w").write(shlex.join(cmd))
+    env = [f"{key}={os.environ[key]}" for key in ("LLAMA_ARG_MOE_CACHE_POLICY", "LLAMA_MOE_CACHE_POLICY",
+                                                  "LLAMA_MOE_CACHE_MAX_BATCH") if key in os.environ]
+    signature = shlex.join(env + cmd)
+    if os.path.isfile(command):
+        with open(command) as f:
+            if f.read() != signature:
+                sys.exit(f"command or cache settings changed, use a fresh --out directory (keeping {out})")
+    with open(command, "w") as f:
+        f.write(signature)
 
     shards = shard_args(cmd)
     files = model_files(model, shards)
@@ -606,7 +625,16 @@ def tune(cmd, out, max_mib):
     for i, (mib, share) in enumerate([(small, s) for s in CALIB_SHARES[1:]] + [(large, s) for s in CALIB_SHARES]):
         runs.append(run_server(cmd, out, mib, share, N_CALIB, 2 * i + 3, f"{i + 2}/{n}", warm))
 
-    trace = concat_traces([os.path.join(out, f"run-{r['mib']}-{r['share']:g}.trace") for r in runs])
+    paths = [os.path.join(out, f"run-{r['mib']}-{r['share']:g}") for r in runs]
+    policies = set()
+    for path in paths:
+        with open(path + ".log", errors="replace") as f:
+            policies.add(cache_policy(f.read()))
+    if len(policies) != 1:
+        sys.exit("mixed cache policies, use a fresh --out directory")
+    policy = policies.pop()
+    other = "classlru" if policy == "slru" else "slru"
+    trace = concat_traces([path + ".trace" for path in paths])
     groups = trace[2]
     gib = sum(g.expert_bytes * len(g.layers) for g in groups) / sum(len(g.layers) for g in groups) / 2**30
     for r in runs:
@@ -619,9 +647,11 @@ def tune(cmd, out, max_mib):
     skip = trace_tokens(trace) // 2  # warm-up
     rows, pick = [], {}
     for mib in [s for s in sizes if s <= top]:
-        ms = [model_ms(m, *replay(trace, mib, share, skip), share) for share in SHARES]
+        traffic = [replay(trace, mib, share, skip, policy) for share in SHARES]
+        ms = [model_ms(m, *pair, share) for pair, share in zip(traffic, SHARES)]
+        alt_up, _ = replay(trace, mib, 0, skip, other)
         k = min(i for i in range(len(ms)) if ms[i] <= 1.05 * min(ms))  # lowest share within 5% of the fastest
-        rows.append([mib] + [best(f"{1000 / x:.1f}") if i == k else f"{1000 / x:.1f}" for i, x in enumerate(ms)])
+        rows.append([mib, f"{traffic[0][0] * 1024:.2f}", f"{alt_up * 1024:.2f}"] + [best(f"{1000 / x:.1f}") if i == k else f"{1000 / x:.1f}" for i, x in enumerate(ms)])
         pick[mib] = (SHARES[k], 1000 / ms[k], 1000 / ms[0])
 
     say(f"{code(os.path.basename(model))}: {host:.0f} MiB of experts, {dev} {free} MiB free, cache up to {cap} MiB")
@@ -631,8 +661,8 @@ def tune(cmd, out, max_mib):
     say(f"machine: uploads {1000 / m['up']:.1f} GiB/s, CPU {1000 / m['cpu']:.1f} GiB/s, CPU part {m['split']:.2f} ms, overlap {m['overlap']:.1f} ms/GiB,"
         f" rest {m['base']:.2f} ms per token, fit within {100 * max(abs(e) for e in errs):.1f}%")
     say()
-    say("predicted t/s, warm cache:")
-    say(table(["cache MiB"] + [f"{s:g}" for s in SHARES], rows))
+    say(f"uploads in MiB/token at share 0, then predicted t/s by CPU share for {policy}, warm cache:")
+    say(table(["cache MiB", policy, other] + [f"{s:g}" for s in SHARES], rows))
     say()
     if not ok or max(abs(e) for e in errs) > 0.10:
         sys.exit(f"the runs do not fit the time model, was the machine busy? delete {out} and run again")

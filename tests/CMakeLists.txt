@@ -352,6 +352,16 @@ llama_test_cmd(python3
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
 llama_test_cmd(python3
+    NAME test-moe-cache-tune
+    LABEL "python behavior"
+    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-moe-cache-tune.py
+)
+llama_test_cmd(python3
+    NAME test-quasar-bench-vram
+    LABEL "python behavior"
+    ARGS ${PROJECT_SOURCE_DIR}/scripts/test-quasar-bench-vram.py
+)
+llama_test_cmd(python3
     NAME test-quasar-calibrate-kv
     LABEL "python behavior"
     ARGS ${PROJECT_SOURCE_DIR}/scripts/test-quasar-calibrate-kv.py

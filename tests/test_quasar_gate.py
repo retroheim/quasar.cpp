@@ -71,6 +71,31 @@ row 0 128
         baseline.write_text('{"tok_s":{}}')
         self.gate(success=False)
 
+    def test_peer(self):
+        self.command.extend(["--no-correctness", "--peer-bench", str(self.bin / "peer bench")])
+        body = r"""
+while [[ $1 != -ctk ]]; do shift; done
+kv=$2
+threads=4
+speed=10
+if [[ $0 == *"peer bench" ]]; then
+    [[ $kv != turbo3 ]]
+    threads=${THREADS:-4}
+    speed=${PEER_SPEED:-10}
+fi
+for workload in '512 0' '0 128'; do
+    read -r pp tg <<<"$workload"
+    echo "{\"type_k\":\"$kv\",\"type_v\":\"$kv\",\"n_prompt\":$pp,\"n_gen\":$tg,\"avg_ts\":$speed,\"n_threads\":$threads,\"model_n_params\":10,\"n_batch\":512,\"n_ubatch\":512,\"n_gpu_layers\":0,\"flash_attn\":1,\"n_depth\":0,\"devices\":\"none\",\"gpu_info\":\"\"}"
+done
+"""
+        for name in ("llama-bench", "peer bench"):
+            self.executable(name, body)
+        self.assertIn("peer tg128 q8_0/q8_0", self.gate())
+        self.gate(THREADS="3", success=False)
+        self.gate(PEER_SPEED="11", success=False)
+        self.gate("--update-baselines", success=False)
+        self.assertEqual(list(self.build.glob("*.json")), [])
+
     def test_quality(self):
         self.executable("llama-perplexity", """
 [[ " $* " == *" --kl-divergence "* ]]

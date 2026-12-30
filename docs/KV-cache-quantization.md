@@ -111,10 +111,28 @@ python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity -m mo
 
 - Use disjoint, representative text files with enough tokens for the requested chunks. Keep a third sample for final evaluation. The script rejects identical token chunks across the two inputs.
 - The default is full offload on CUDA0. Use `--gpu-layers 12` for partial offload or `--device none` for CPU. F16 KV must fit. Budget for one model load per trial and two temporary logit files (about 592 MiB total for Qwen3 0.6B with these settings).
-- The script measures Turbo5/Turbo5 once on calibration text. It also ranks single-layer Q8_0 key upgrades by mean KL divergence against F16 and searches for the longest prefix that fits 35% of the F16 KV allocation. This budget counts KV and rotation buffers across devices. It excludes weights, compute buffers and recurrent state.
+- The script measures Turbo5/Turbo5 once on calibration text. It also ranks single-layer Q8_0 key upgrades by mean KL divergence against F16 and searches for the longest prefix that fits the KV budget (default 35% of the F16 KV allocation, adjustable with `--kv-budget-pct`). This budget counts KV and rotation buffers across devices. It excludes weights, compute buffers and recurrent state.
 - The lowest calibration KL divergence within budget wins. The preset wins ties. The report includes `calibration_balanced` and `calibration_hybrid`. The latter is null if no individual upgrade improves KL divergence or no prefix fits.
-- Only the winning alternative is compared with the preset on held-out text. It must lower KL divergence, raise top-token agreement, avoid increasing perplexity and save at least 65% against F16. Otherwise `recommended_flags` keeps plain `--turbo-kv`. If the preset itself exceeds the budget the script exits with an error.
+- Only the winning alternative is compared with the preset on held-out text. It must lower KL divergence, raise top-token agreement, avoid increasing perplexity and stay within the KV budget (at least 65% savings by default). Otherwise `recommended_flags` keeps plain `--turbo-kv`. If the preset itself exceeds the budget the script exits with an error.
 - Copy `recommended_flags` to the CLI or server for this model. Recalibrate when changing the weights, backend, offload, context length or workload. Layer indices are zero-based model indices. Recurrent and shared-only layers cannot be selected. Positive adaptive modes, streamed KV, tiered KV and MLA are incompatible. C API clients must rebuild with the extended `llama_context_params` and initialize it with `llama_context_default_params()`.
+
+### CUDA prefill and uniform cache tuning
+
+Use binaries from the same build on an idle device. Leave the prefill, fusion, GDN and rounding overrides unset. This mode compares uniform KV pairs and skips the individual layer search.
+
+```bash
+python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity --bench build/bin/llama-bench \
+    -m model.gguf --calibration train.txt --validation held-out.txt --ctx 512 --chunks 4 \
+    --test-scale128 --kv-budget-pct 67 > profile.json
+```
+
+- The default budget compares Turbo6/Turbo4 and Turbo5/Turbo5. Raising it above 35% also measures Turbo6/Turbo5, Turbo6/Turbo6 and Q8_0/Q8_0. Only pairs within budget get timed. Rotation buffers count toward the limit.
+- For each pair the script tests device defaults, the full `GGML_CUDA_PREFILL_OPT=1` setting, and activation fusion alone. The last option enables `GGML_CUDA_FWHT_MMQ=1` and `GGML_CUDA_FWHT_MMQ_GLU=1` with `GGML_CUDA_PREFILL_OPT=0`. This lets a GPU reuse quantized activations without also changing the J128 and gated delta net schedules. Optional `--test-scale128` adds a separate experiment with one activation scale per 128 values. It never enables this in `recommended_env`.
+- Each configuration gets four timings in each of two opposite orders. In both rounds median prefill at the requested context must improve at least 3% over the default Turbo6/Turbo4 run and median 32-token decode must retain at least 97% of baseline throughput.
+- KL divergence and perplexity must stay at or below baseline and top-token agreement must stay at or above it. The script checks the lowest-KL qualifying configuration in each group once on held-out text. A null candidate means none qualified on calibration. The normal recommendation falls back to the preset if validation fails.
+- Read `recommended_flags` and `recommended_env` together. Check `scale128_candidate` separately. Retest at deployment context length, on task prompts, and after changing model, GPU or build. Short-context KV bytes exclude temporary attention buffers and are not peak VRAM.
+
+### Example of layer calibration
 
 Example measured on Qwen3 0.6B Q8_0, RTX A4000, with `--turbo-kv --turbo-kv-q8-layers 0,1,3,4,5,6,7,8,11,14`. The first four 512-token chunks from WikiText-2 test lines 1 and 1001 were used for calibration and validation respectively. The table uses a separate 16 chunks starting at line 3001 (4,080 predictions) against CUDA F16. Decode speed is the median of three separate 16,384-token prompt runs with 192 generated tokens.
 

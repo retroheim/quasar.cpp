@@ -2,8 +2,10 @@
 """Model-free checks for the GPU benchmark's result validation."""
 
 import argparse
+import io
 import json
 import runpy
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -38,6 +40,34 @@ sched_reserve: CUDA0 compute buffer size = 132.10 MiB
                                   log if log is not None else self.log,
                                   self.workload, self.profile)
 
+    def energy(self, readings, repetitions=3):
+        lines = []
+        for index, (kind, row) in enumerate(zip(("prompt", "generation"), self.rows().splitlines()), 1):
+            prefix = f"llama-bench: benchmark {index}/2: "
+            lines.extend([prefix + f"warmup {kind} run", prefix + "depth run 1/3"])
+            lines.extend(prefix + f"{kind} run {i}/3" for i in range(1, 4))
+            lines.append(row)
+        log = io.StringIO()
+        result = bench["measure_energy"](lines, log, iter(readings).__next__, self.workload, repetitions)
+        self.assertEqual(log.getvalue(), "".join(lines))
+        return result
+
+    def test_energy_excludes_warmup_and_between_workloads(self):
+        result = self.energy([1000, 39400, 60000, 252000])
+        self.assertAlmostEqual(result["prefill_joules_per_token"], .05)
+        self.assertAlmostEqual(result["decode_joules_per_token"], 1)
+        self.assertAlmostEqual(result["prefill_tokens_per_joule"], 20)
+        self.assertAlmostEqual(result["decode_tokens_per_joule"], 1)
+
+    def test_reject_invalid_energy(self):
+        for end in (10, 9):
+            with self.assertRaisesRegex(ValueError, "did not advance"):
+                self.energy([10, end])
+        with self.assertRaisesRegex(ValueError, "progress"):
+            self.energy([10], repetitions=2)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            bench["measure_energy"]([], io.StringIO(), None, self.workload, 3)
+
     def test_memory_and_throughput(self):
         result = self.summarize()
         self.assertEqual(result["model_mib"], 7292)
@@ -59,6 +89,22 @@ sched_reserve: CUDA0 compute buffer size = 132.10 MiB
             self.summarize(log=self.log.replace("65/65", "59/65"))
         with self.assertRaisesRegex(ValueError, "compute buffer"):
             self.summarize(log="\n".join(self.log.splitlines()[:-1]))
+
+    def test_pcie_path_keeps_narrow_bridge_and_handles_missing_sysfs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge = root / "0000:03:01.0"
+            gpu = bridge / "0000:05:00.0"
+            gpu.mkdir(parents=True)
+            (root / gpu.name).symlink_to(gpu, target_is_directory=True)
+            for node, width in [(gpu, 16), (bridge, 4)]:
+                (node / "current_link_width").write_text("4")
+                (node / "max_link_width").write_text(str(width))
+                (node / "current_link_speed").write_text("16.0 GT/s PCIe\n")
+            links = bench["pcie_path"]("00000000:05:00.0", root)
+            self.assertEqual([(link["width"], link["max_width"]) for link in links], [(4, 16), (4, 4)])
+            self.assertEqual(bench["pcie_path"]("00000000:06:00.0", root), [])
+            self.assertEqual(bench["pcie_path"]("N/A", root), [])
 
     def test_memory_is_scoped_to_the_benchmark_process(self):
         rows = "48, 900\n123, 8500\n47, [Not Supported]\n"
