@@ -2055,12 +2055,11 @@ bool llama_kv_cache::kv_stream_adapt(uint32_t active_tokens, uint32_t query_toke
         return false;
     }
 
-    constexpr uint32_t MAX_DECODE_QUERY_TOKENS = 32;
     constexpr double MAX_DECODE_INTERVAL_MS = 1000.0;
     const int64_t now_us = ggml_time_us();
     if (owner.previous_adapt_us != 0 &&
-            owner.previous_query_tokens <= MAX_DECODE_QUERY_TOKENS &&
-            query_tokens <= MAX_DECODE_QUERY_TOKENS) {
+            owner.previous_query_tokens <= LLAMA_KV_STREAM_MAX_DECODE_QUERY &&
+            query_tokens <= LLAMA_KV_STREAM_MAX_DECODE_QUERY) {
         const double elapsed_ms = (now_us - owner.previous_adapt_us)/1000.0;
         if (elapsed_ms > 0.0 && elapsed_ms <= MAX_DECODE_INTERVAL_MS) {
             (void) owner.span_feedback_fn(owner.runtime, elapsed_ms);
@@ -2100,9 +2099,8 @@ bool llama_kv_cache::kv_stream_adapt(uint32_t active_tokens, uint32_t query_toke
     // repartitioning. Decode-like microbatches concentrate the same page
     // budget into fewer split layers, bounded by the ring working set so copy
     // and compute can still overlap. A zero target restores prefill.
-    const uint32_t decode_layout_pages =
-        query_tokens <= MAX_DECODE_QUERY_TOKENS && active_pages > resident_pages ?
-            active_pages : 0;
+    const uint32_t decode_layout_pages = llama_kv_stream_page_count(
+        llama_kv_stream_layout_tokens(active_tokens, query_tokens, resident_pages));
     const bool entering_decode_layout =
         decode_layout_pages != 0 && decode_layout_pages != owner.decode_layout_pages;
 

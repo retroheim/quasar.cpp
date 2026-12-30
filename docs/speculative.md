@@ -129,13 +129,11 @@ Multi Token Prediction (MTP) with an adaptive draft depth. Same machinery as `dr
 tuned per sequence at runtime by a hysteresis controller instead of being fixed at
 `--spec-draft-n-max`.
 
-The depth starts at the floor `max(1, --spec-draft-n-min-adaptive)` (default 3) and stays in
-`[floor, n_max]`. It climbs one step after a run of consecutive verifies that accepted every
-drafted token (the run length required is low at the floor and at depth, high in the middle), and
-drops one step when accumulated misses reach a depth-scaled budget. Content that verifies well
-quickly reaches high depth; content that keeps missing sheds depth until it stops wasting
-drafting compute. Use `--spec-draft-n-min-adaptive` to keep the depth above 1 on difficult
-content:
+Adaptive MTP starts each prompt at one token and can climb to three by default. Set `--spec-draft-n-min-adaptive` and `--spec-draft-n-max` to change the range. Equal limits keep the depth fixed. Reused slots start at the configured minimum.
+
+For single-slot experiments, set `LLAMA_MTP_ADAPTIVE_COST=1` with `--spec-type draft-mtp-adaptive -np 1`. This also times each round from draft start through verification. It divides elapsed time by accepted drafts plus the target token. After a depth increase, if the first four full rounds cost over 10% more per emitted token than the preceding depth, it steps back and waits eight rounds before allowing another increase. Shortened rounds are excluded. The timer includes host scheduling delays. This experiment is off by default and inactive with multiple slots.
+
+The controller increases depth after consecutive rounds of full acceptance and decreases it when misses reach a depth-dependent threshold. For example, to start at two tokens and allow up to eight, run
 
 ```bash
 llama-server -m Qwen3-4B.gguf --spec-type draft-mtp-adaptive \
@@ -385,7 +383,7 @@ Use exactly one of these options:
                                         physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
 --spec-draft-n-min-adaptive             N
-                                        minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: 3)
+                                        minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: 1)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE)
 --spec-draft-p-split, --draft-p-split   P
                                         speculative decoding split probability (default: 0.10)

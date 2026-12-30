@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-kv-policy.h"
+#include "llama-kv-stream-config.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
@@ -413,6 +414,7 @@ private:
         size_t current_compute_offset = 0;
         size_t current_compute_bytes = 0;
         uint32_t current_ring_slots = 0;
+        llama_kv_stream_decode_ring decode_ring;
         bool decode = false;
         bool configured = false;
         layout prefill;
@@ -427,7 +429,7 @@ private:
         }
     };
 
-    bool kv_stream_switch_phase(bool decode, uint32_t active_tokens);
+    bool kv_stream_switch_phase(bool decode, uint32_t active_tokens, uint32_t query_tokens);
 
     // Declared before memory and scheduler so their arena leases are released first.
     kv_stream_phase_arena_owner kv_stream_phase_arena;

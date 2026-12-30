@@ -4,9 +4,15 @@
 #include <string>
 
 constexpr uint32_t LLAMA_KV_STREAM_PAGE_TOKENS = 256;
+constexpr uint32_t LLAMA_KV_STREAM_MAX_DECODE_QUERY = 32;
 
 constexpr uint32_t llama_kv_stream_page_count(uint32_t tokens) {
     return tokens / LLAMA_KV_STREAM_PAGE_TOKENS + (tokens % LLAMA_KV_STREAM_PAGE_TOKENS != 0);
+}
+
+// A zero target keeps the uniform layout for long prompts and resident caches.
+constexpr uint32_t llama_kv_stream_layout_tokens(uint32_t active, uint32_t query, uint32_t resident_pages) {
+    return query <= LLAMA_KV_STREAM_MAX_DECODE_QUERY && llama_kv_stream_page_count(active) > resident_pages ? active : 0;
 }
 
 // Borrow whole rounds of ring slots only if all active layers fit and a full layer can still be staged.
@@ -17,6 +23,18 @@ constexpr uint32_t llama_kv_stream_decode_slots(uint32_t ring, uint32_t resident
     const uint64_t extra = uint64_t(active - resident)*layers;
     return extra + active <= ring ? ring - uint32_t(extra) : ring;
 }
+
+// A speculative rollback must not resize the same pool again on the next verification.
+struct llama_kv_stream_decode_ring {
+    uint32_t peak_pages = 0;
+
+    uint32_t slots(uint32_t ring, uint32_t resident, uint32_t layers, uint32_t active) {
+        if (active > peak_pages) {
+            peak_pages = active;
+        }
+        return llama_kv_stream_decode_slots(ring, resident, layers, peak_pages);
+    }
+};
 
 struct llama_kv_stream_config {
     uint64_t arena_bytes         = 0;

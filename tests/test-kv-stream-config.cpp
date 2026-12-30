@@ -14,6 +14,14 @@ int main() {
         t.assert_equal(1u << 24, llama_kv_stream_page_count(UINT32_MAX));
     });
 
+    t.test("phase entry and feedback select the same layout on a continued prompt", [](testing & t) {
+        t.assert_equal(0u,    llama_kv_stream_layout_tokens(1024, 1, 4));
+        t.assert_equal(1025u, llama_kv_stream_layout_tokens(1025, 1, 4));
+        t.assert_equal(1280u, llama_kv_stream_layout_tokens(1280, 32, 4));
+        t.assert_equal(0u,    llama_kv_stream_layout_tokens(1280, 33, 4));
+        t.assert_equal(0u,    llama_kv_stream_layout_tokens(2048, 512, 4));
+    });
+
     t.test("decode borrows ring slots only for a complete resident cache", [](testing & t) {
         t.assert_equal(15u, llama_kv_stream_decode_slots(15, 3, 8, 3));
         t.assert_equal(7u,  llama_kv_stream_decode_slots(15, 3, 8, 4));
@@ -22,6 +30,22 @@ int main() {
         t.assert_equal(11u, llama_kv_stream_decode_slots(11, 3, 8, 4));
         t.assert_equal(8u,  llama_kv_stream_decode_slots(8, 1, 0, 4));
         t.assert_equal(8u,  llama_kv_stream_decode_slots(8, 1, UINT32_MAX, UINT32_MAX));
+    });
+
+    t.test("decode borrows on growth without oscillating on speculative rollback", [](testing & t) {
+        llama_kv_stream_decode_ring ring;
+        const auto slots = [&](uint32_t tokens) {
+            return ring.slots(15, 4, 8, llama_kv_stream_page_count(tokens));
+        };
+        t.assert_equal(15u, slots(1024));
+        t.assert_equal(7u,  slots(1025));
+        t.assert_equal(7u,  slots(1280));
+        t.assert_equal(7u,  slots(1024));
+        t.assert_equal(15u, slots(1281));
+        t.assert_equal(15u, slots(1280));
+        t.assert_equal(15u, slots(1536));
+        ring = {};
+        t.assert_equal(7u,  slots(1280));
     });
 
     t.test("streaming is opt-in", [](testing & t) {

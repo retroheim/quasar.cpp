@@ -2565,7 +2565,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     struct deferred_rows {
         std::vector<llama_token> tokens;
         std::vector<llama_pos>   pos;
-        std::vector<float>       h;          // n_rows * n_embd, shifted target rows as process() builds them
+        std::vector<float>       h0;         // row before the batch; later rows come from verify_h or the lean buffer
         int32_t n_valid = 0;
         bool    pending = false;
         bool    catchup_failed = false;      // flush_deferred decode failed; do not draft this seq
@@ -2573,7 +2573,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // buffer of decode `lean_gen` (row k-1 pairs with token k); h0 pairs with token 0.
         bool    lean     = false;
         int64_t lean_gen = -1;
-        std::vector<float> h0;
     };
 
     // LLAMA_MTP_PREFILL_LEAN=1 (default off): the head's prompt catch-up for a prompt batch without outputs runs one
@@ -2595,6 +2594,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool adaptive = false;
     std::vector<int> n_last;  // [n_seq] drafts attempted in the most recent draft() call
     std::vector<common_spec_controller> adaptive_ctrl; // [n_seq] per-seq adaptive depth controller (HYSTERESIS)
+    bool timed_adaptive = false;
+    int64_t draft_start_us = 0;
 
     // effective draft cap for seq: adaptive depth, or min(n_max, LAB_SPEC_DRAFT_N_MAX)
     int draft_cap(llama_seq_id seq_id, int32_t request_max) const {
@@ -2605,6 +2606,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     bool can_defer() const {
         return !is_mem_shared && !chain_heads && !std::getenv("LLAMA_MTP_EAGER_CATCHUP");
+    }
+
+    const float * catchup_row(llama_seq_id seq_id, int32_t k) const {
+        // process() consumes or drops a pending batch before replacing this sequence's verification rows.
+        return k == 0 ? deferred[seq_id].h0.data() : verify_h[seq_id].data() + (size_t) (k - 1) * n_embd;
     }
 
     // decode the deferred rows on their own (fallback for prompts split into tiny ubatches, or a
@@ -2641,7 +2647,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // LLAMA_MTP_PREFILL_LEAN_SABOTAGE=1 pairs each token with its own row instead of the previous one: a wrong
             // draft state on purpose, to prove the acceptance gate can fail (output must stay identical)
             static const bool sabotage = getenv("LLAMA_MTP_PREFILL_LEAN_SABOTAGE") != nullptr;
-            const float * h_row = !d.lean ? d.h.data() + (size_t) k * n_embd
+            const float * h_row = !d.lean ? catchup_row(seq_id, k)
                                 : sabotage ? lean_rows + (size_t) k * n_embd
                                 : k == 0  ? d.h0.data()
                                           : lean_rows + (size_t) (k - 1) * n_embd;
@@ -2669,6 +2675,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->adaptive = adaptive;
         n_last.assign(n_seq, 0);
         if (adaptive) {
+            const char * cost = std::getenv("LLAMA_MTP_ADAPTIVE_COST");
+            timed_adaptive = n_seq == 1 && cost && std::strcmp(cost, "1") == 0;
+            if (timed_adaptive) {
+                SPC_TRC("%s", "adaptive draft timing enabled\n");
+            }
             if (this->params.n_min_adaptive < 1 || this->params.n_min_adaptive > this->params.n_max) {
                 GGML_ABORT("%s: invalid adaptive draft range: n_min_adaptive=%d, n_max=%d (n_min_adaptive must be in [1, n_max])",
                         __func__, this->params.n_min_adaptive, this->params.n_max);
@@ -2807,7 +2818,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // (its cell receives that step's K/V; token and embd are not read)
         for (int32_t k = 0; k < n_catch; ++k) {
             const int idx = batch.add(d.tokens[k], d.pos[k], seq_id, false);
-            batch.set_embd_state(idx, { d.h.data() + (size_t) k * n_embd, 1, (size_t) n_embd });
+            batch.set_embd_state(idx, { catchup_row(seq_id, k), 1, (size_t) n_embd });
         }
         const int anchor = batch.add(dp.id_last, dp.pos0, seq_id, true);
         batch.set_embd_state(anchor, { pending_h[seq_id].data(), 1, (size_t) n_embd });
@@ -2881,6 +2892,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        if (adaptive) {
+            adaptive_ctrl[seq_id].reset_hysteresis(params.n_max, params.n_min_adaptive);
+            n_last[seq_id] = 0;
+            draft_start_us = 0;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2983,6 +2999,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             GGML_ASSERT(seq_id >= 0 && seq_id < (llama_seq_id) n_seq);
             if (i_batch_beg[seq_id] < 0) {
                 i_batch_beg[seq_id] = k;
+                // Position zero has no preceding hidden state, even on a reused slot.
+                if (token.pos[0] == 0) {
+                    std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                }
                 ++n_seq_in_batch;
             }
             i_batch_end[seq_id] = k;
@@ -2994,6 +3014,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+
+        auto defer_rows = [&](llama_seq_id seq_id, bool lean) {
+            auto & d = deferred[seq_id];
+            d.tokens.resize(n_tokens);
+            d.pos.resize(n_tokens);
+            for (int k = 0; k < n_tokens; ++k) {
+                d.tokens[k] = batch_in.tokens[k].id;
+                d.pos[k]    = batch_in.tokens[k].pos[0];
+            }
+            d.h0       = pending_h[seq_id];
+            d.lean     = lean;
+            d.lean_gen = lean ? llama_get_embeddings_nextn_gen(ctx_tgt) : -1;
+            d.n_valid  = n_tokens;
+            d.pending  = true;
+        };
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared && prefill_lean() && !chain_heads) {
@@ -3019,26 +3054,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
                 if (!d.catchup_failed) {
-                    d.tokens.resize(n_tokens);
-                    d.pos.resize(n_tokens);
-                    for (int k = 0; k < n_tokens; ++k) {
-                        d.tokens[k] = batch_in.tokens[k].id;
-                        d.pos[k]    = batch_in.tokens[k].pos[0];
-                    }
-                    d.h0       = pending_h[seq_id];
-                    d.lean     = true;
-                    d.lean_gen = llama_get_embeddings_nextn_gen(ctx_tgt);
-                    d.n_valid  = n_tokens;
-                    d.pending  = true;
+                    defer_rows(seq_id, true);
                 }
                 verify_h_rows[seq_id] = 0;
                 return true;
             }
         }
 
+        const float * h_tgt = nullptr;
         if (!is_mem_shared) {
-            const float * h_tgt_rows = llama_get_embeddings_nextn(ctx_tgt);
-
             // verify-sized batch of one sequence: hold the rows for draft() instead of decoding now.
             // A stash that is still pending here belongs to an earlier batch: decode it first if this
             // batch continues it (prompt fed in small ubatches), drop it if the positions overlap
@@ -3061,21 +3085,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             if (defer) {
-                const llama_seq_id seq_id = batch_in.tokens[0].seq_id;
-                auto & d = deferred[seq_id];
-                d.tokens.resize(n_tokens);
-                d.pos.resize(n_tokens);
-                d.h.resize((size_t) n_tokens * n_embd);
-                for (int k = 0; k < n_tokens; ++k) {
-                    const float * h_row = k == i_batch_beg[seq_id]
-                        ? pending_h[seq_id].data()
-                        : h_tgt_rows + (size_t) (k - 1) * n_embd;
-                    d.tokens[k] = batch_in.tokens[k].id;
-                    d.pos[k]    = batch_in.tokens[k].pos[0];
-                    std::memcpy(d.h.data() + (size_t) k * n_embd, h_row, row_bytes);
-                }
-                d.n_valid = n_tokens;
-                d.pending = true;
+                defer_rows(batch_in.tokens[0].seq_id, false);
             } else {
             batch.clear();
 
@@ -3085,7 +3095,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
-            const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+            h_tgt = llama_get_embeddings_nextn(ctx_tgt);
 
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
@@ -3137,6 +3147,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             } // eager catch-up
         }
 
+        // Target nextn rows are unmasked and contiguous. Wait once, after preparing any deferred work.
+        if (!h_tgt) {
+            h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+        }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
                 continue;
@@ -3146,10 +3160,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             verify_h_rows[seq_id] = n_rows;
             verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
-            for (int32_t i = 0; i < n_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
-            }
+            std::memcpy(verify_h[seq_id].data(), h_tgt + (size_t) i_batch_beg[seq_id] * n_embd, n_rows * row_bytes);
 
             std::memcpy(pending_h[seq_id].data(),
                     verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
@@ -3163,6 +3174,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (deferred[seq_id].pending && deferred[seq_id].lean) {
                 flush_deferred(seq_id); // normally flushed by the prompt's last batch; failure sets catchup_failed
             }
+        }
+        if (timed_adaptive) {
+            draft_start_us = ggml_time_us();
         }
         g_mtp_dt.begin();
         draft_impl(dparams);
@@ -3283,7 +3297,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (d.pending) {
                 for (int32_t k = 0; k < d.n_valid; ++k) {
                     const int32_t idx_c = batch.add(d.tokens[k], d.pos[k], seq_id, false);
-                    batch.set_embd_state(idx_c, { d.h.data() + (size_t) k * n_embd, 1, (size_t) n_embd });
+                    batch.set_embd_state(idx_c, { catchup_row(seq_id, k), 1, (size_t) n_embd });
                 }
                 // leave pending set until this decode succeeds: a failed decode must not drop the rows
                 catchup_in_batch[seq_id] = 1;
@@ -3482,7 +3496,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // accepted draft; on is_other the stats belong to a different speculator
         if (adaptive && !is_other) {
             const int depth_before = adaptive_ctrl[seq_id].limit();
-            adaptive_ctrl[seq_id].update(n_last[seq_id], n_accepted);
+            if (timed_adaptive && draft_start_us) {
+                adaptive_ctrl[seq_id].update_timed(n_last[seq_id], n_accepted, ggml_time_us() - draft_start_us);
+                draft_start_us = 0;
+            } else {
+                adaptive_ctrl[seq_id].update(n_last[seq_id], n_accepted);
+            }
             if (adaptive_ctrl[seq_id].limit() != depth_before) {
                 SPC_DBG("adaptive draft depth seq %d: %d -> %d (n_draft=%d, n_accepted=%d)\n",
                         (int) seq_id, depth_before, adaptive_ctrl[seq_id].limit(), n_last[seq_id], n_accepted);
@@ -4513,12 +4532,7 @@ common_speculative_init_result::common_speculative_init_result(
     llama_context * ctx_tgt) :
     pimpl(new impl{}) {
     const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp = std::find(params.speculative.types.begin(),
-                                    params.speculative.types.end(),
-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
-                          std::find(params.speculative.types.begin(),
-                                    params.speculative.types.end(),
-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
+    const bool spec_mtp = params.speculative.has_mtp();
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);

@@ -358,22 +358,29 @@ def test_draft_token_probs():
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
 
 
-def test_mtp_draft_matches_target():
+@pytest.mark.parametrize("spec_type", ["draft-mtp", "draft-mtp-adaptive"])
+def test_mtp_draft_matches_target(spec_type: str):
     # greedy tokens are identical with and without the MTP head of small-test, and the draft is actually used
     global server
     server = ServerPreset.small_test()
     server.start()
-    req = {"prompt": "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n", "n_predict": 48, "temperature": 0.0, "top_k": 1, "return_tokens": True}
+    req = {"prompt": "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n", "n_predict": 48,
+           "temperature": 0.0, "top_k": 1, "return_tokens": True, "cache_prompt": False, "id_slot": 0}
     res = server.make_request("POST", "/completion", data=req)
     assert res.status_code == 200
     tokens_no_draft = res.body["tokens"]
     server.stop()
-    server.spec_type = "draft-mtp"
+    server.spec_type = spec_type
     server.start()
     res = server.make_request("POST", "/completion", data=req)
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+    if spec_type == "draft-mtp-adaptive":
+        repeat = server.make_request("POST", "/completion", data=req)
+        assert repeat.status_code == 200
+        assert repeat.body["tokens"] == tokens_no_draft
+        assert repeat.body["timings"]["draft_n"] == res.body["timings"]["draft_n"]
 
 
 @pytest.mark.parametrize("n_max,p_stop,max_batch", [(3, "0", "0"), (7, "0.45", "0"), (7, "0", "8")])
@@ -433,7 +440,11 @@ def test_mtp_chain_one_active_slot(monkeypatch, tmp_path):
     request = {"prompt": "List three colors.", "id_slot": 1, "n_predict": 12, "ignore_eos": True,
                "temperature": 0.0, "top_k": 1, "return_tokens": True, "cache_prompt": False}
     results = []
-    for chain in ("0", "1"):
+    for chain, eager in (("0", True), ("0", False), ("1", False)):
+        if eager:
+            monkeypatch.setenv("LLAMA_MTP_EAGER_CATCHUP", "1")
+        else:
+            monkeypatch.delenv("LLAMA_MTP_EAGER_CATCHUP", raising=False)
         monkeypatch.setenv("LLAMA_MTP_CHAIN", chain)
         monkeypatch.setenv("LLAMA_MTP_DRAFT_LOG", str(log))
         server = ServerPreset.small_test()
@@ -450,16 +461,25 @@ def test_mtp_chain_one_active_slot(monkeypatch, tmp_path):
         marker = "MTP chain: no device copy of token_embd"
         assert startup.read_text().count(marker) == int(chain)
         res = server.make_request("POST", "/completion", data=request)
+        if eager:
+            repeat = server.make_request("POST", "/completion", data=request)
         server.stop()
         assert startup.read_text().count(marker) == int(chain)
         assert res.status_code == 200 and res.body["id_slot"] == 1
         rows = [json.loads(line) for line in log.read_text().splitlines() if line]
         log.unlink()
+        if eager:
+            # A fresh prompt on a reused slot must start with the same draft state.
+            assert repeat.status_code == 200 and repeat.body["tokens"] == res.body["tokens"]
+            starts = [i for i, row in enumerate(rows) if "begin" in row]
+            assert len(starts) == 2
+            assert rows[:starts[1]] == rows[starts[1]:]
+            rows = rows[:starts[1]]
         drafts = [r for r in rows if "c" in r]
         assert any(r.get("chain") for r in drafts) == (chain == "1")
         assert drafts and max(r["d"] for r in drafts) == 1
         results.append((res.body["tokens"], [(r["pos"], r["c"][0][0]) for r in drafts]))
-    assert results[0] == results[1]
+    assert results[0] == results[1] == results[2]
 
 
 def test_mtp_with_ngram_copies_matches_plain(monkeypatch):

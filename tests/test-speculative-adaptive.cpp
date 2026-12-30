@@ -318,6 +318,40 @@ static void test_differential(void) {
     }
 }
 
+static void test_timed_depth() {
+    common_spec_controller ctrl;
+    ctrl.reset_hysteresis(3, 1);
+    for (int i = 0; i < 4; ++i) {
+        ctrl.update_timed(1, 1, 200);
+    }
+    assert(ctrl.limit() == 2);
+    ctrl.update_timed(1, 1, 10000);
+    ctrl.update_timed(2, 2, 0);
+    assert(ctrl.cost.rounds == 0);
+    // More accepted drafts can still cost more per emitted token.
+    for (int i = 0; i < 4; ++i) {
+        ctrl.update_timed(2, 2, 360);
+    }
+    assert(ctrl.limit() == 1);
+    for (int i = 0; i < 8; ++i) {
+        ctrl.update_timed(1, 1, 200);
+        assert(ctrl.limit() == 1);
+    }
+    ctrl.reset_hysteresis(3, 1);
+    assert(ctrl.cost.rounds == 0 && ctrl.cost.previous_us_per_token == 0);
+    for (int i = 0; i < 4; ++i) {
+        ctrl.update_timed(1, 1, 200);
+    }
+    for (int i = 0; i < 4; ++i) {
+        ctrl.update_timed(2, 2, 270);
+    }
+    assert(ctrl.limit() == 3);
+    for (int i = 0; i < 4; ++i) {
+        ctrl.update_timed(3, 0, 200);
+    }
+    assert(ctrl.limit() == 2);
+}
+
 int main(void) {
     test_reset();
     test_climb();
@@ -325,6 +359,7 @@ int main(void) {
     test_full_accept_resets_pressure();
     test_floor();
     test_differential();
+    test_timed_depth();
 
     printf("test-speculative-adaptive: all tests OK\n\n");
 

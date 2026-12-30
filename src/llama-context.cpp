@@ -12,7 +12,6 @@
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache.h"
-#include "llama-kv-stream-config.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
@@ -1298,7 +1297,7 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
-bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) {
+bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens, uint32_t query_tokens) {
     auto & arena = kv_stream_phase_arena;
     if (!arena.configured) {
         return true;
@@ -1306,8 +1305,16 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     const auto & target = decode ? arena.token_generation : arena.prefill;
     const uint32_t pages = llama_kv_stream_page_count(active_tokens);
     const bool same_phase = sched && arena.decode == decode;
-    if (same_phase && (!decode || arena.current_ring_slots >= target.ring_slots || pages <= target.resident_pages_per_layer ||
-            uint64_t(pages - target.resident_pages_per_layer)*arena.layer_count <= target.ring_slots - arena.current_ring_slots)) {
+    if (same_phase && (!decode || pages <= arena.decode_ring.peak_pages)) {
+        return true;
+    }
+    auto ring = same_phase ? arena.decode_ring : llama_kv_stream_decode_ring{};
+    uint32_t ring_slots = target.ring_slots;
+    if (decode && arena.conversion_bytes == 0 && !getenv("GGML_CUDA_KV_STREAM_FIXED_RING_SLOTS")) {
+        ring_slots = ring.slots(target.ring_slots, target.resident_pages_per_layer, arena.layer_count, pages);
+    }
+    if (same_phase && arena.current_ring_slots == ring_slots) {
+        arena.decode_ring = ring;
         return true;
     }
 
@@ -1339,21 +1346,17 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
         return false;
     }
     synchronize();
+    const uint32_t layout_tokens = ring_slots < target.ring_slots ? 0 :
+        llama_kv_stream_layout_tokens(active_tokens, query_tokens, target.resident_pages_per_layer);
     if (same_phase) {
-        // The active cache outgrew the borrowed pages. The compute slice is unchanged.
-        if (!kv->kv_stream_resize_pool(target.kv_bytes, active_tokens, target.ring_slots)) {
+        // Repartition only the KV pool when decode grows across a residency boundary.
+        if (!kv->kv_stream_resize_pool(target.kv_bytes, layout_tokens, ring_slots)) {
             return false;
         }
-        arena.current_ring_slots = target.ring_slots;
+        arena.decode_ring = ring;
+        arena.current_ring_slots = ring_slots;
         return true;
     }
-
-    uint32_t ring_slots = target.ring_slots;
-    if (decode && arena.conversion_bytes == 0 && !getenv("GGML_CUDA_KV_STREAM_FIXED_RING_SLOTS")) {
-        ring_slots = llama_kv_stream_decode_slots(ring_slots, target.resident_pages_per_layer, arena.layer_count, pages);
-    }
-    const bool resident = pages <= target.resident_pages_per_layer || ring_slots < target.ring_slots;
-    const uint32_t layout_tokens = resident ? 0 : active_tokens;
 
     if (sched && !arena.graph_reset_fn(backend_ptrs[arena.backend_index])) {
         LLAMA_LOG_ERROR("%s: failed to invalidate CUDA graphs before arena repartition\n", __func__);
@@ -1417,6 +1420,7 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     arena.current_kv_bytes       = target.kv_bytes;
     arena.current_compute_offset = target.compute_offset;
     arena.current_compute_bytes  = target.compute_bytes;
+    arena.decode_ring            = ring;
     arena.current_ring_slots     = ring_slots;
 
     sched_new({
@@ -1671,7 +1675,7 @@ void llama_context::sched_reserve() {
 
         sched.reset();
         backend_buft[backend_index] = kv_stream_phase_arena.buffer_type;
-        if (!kv_stream_switch_phase(false, 0)) {
+        if (!kv_stream_switch_phase(false, 0, 0)) {
             throw std::runtime_error("failed to activate shared CUDA arena prefill phase");
         }
 
@@ -3227,7 +3231,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
                 ret = GGML_STATUS_FAILED;
                 return nullptr;
             }
-            if (!kv_stream_switch_phase(generation, active_target.n_kv)) {
+            if (!kv_stream_switch_phase(generation, active_target.n_kv, ubatch.n_tokens)) {
                 LLAMA_LOG_ERROR("%s: failed to switch shared CUDA arena phase\n", __func__);
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return nullptr;

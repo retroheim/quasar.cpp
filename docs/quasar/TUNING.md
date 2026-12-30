@@ -6,6 +6,7 @@ that to a different box. Numbers marked *measured* come from the AMD host and ar
 [BENCH-MOE-AMD-HOST.md](BENCH-MOE-AMD-HOST.md), [CPU-THREADING.md](CPU-THREADING.md) and
 [LOCAL-SERVING.md](LOCAL-SERVING.md). Planner numbers are estimates from a bandwidth model.
 See [CUDA prefill calibration](../KV-cache-quantization.md#cuda-prefill-and-uniform-cache-tuning) for on-device CUDA comparisons.
+See the [optimization worklist](OPTIMIZATION-PLAN.md) for remaining checks and paired request measurements.
 
 ## The knobs
 

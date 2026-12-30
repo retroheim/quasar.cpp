@@ -351,6 +351,16 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        common_params p;
+        assert(!p.speculative.has_mtp());
+        argv = {"binary_name", "--spec-type", "draft-mtp-adaptive"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.speculative.has_mtp());
+        assert(p.speculative.draft.n_min_adaptive == 1);
+        assert(p.speculative.draft.n_min_adaptive < p.speculative.draft.n_max);
+    }
+
+    {
         // rollback window: short n-gram drafts fit completely, long ones keep the small window, both limits by --spec-ngram-max-batch
         common_params p;
         argv = {"binary_name", "--spec-type", "draft-mtp,ngram-mod", "--spec-draft-n-max", "7", "--spec-ngram-mod-n-min", "3", "--spec-ngram-mod-n-max", "15"};

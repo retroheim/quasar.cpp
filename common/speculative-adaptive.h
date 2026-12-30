@@ -43,6 +43,15 @@ struct common_spec_controller {
     int n_climb = 0; // consecutive verifies that accepted every drafted token
     int n_drop  = 0; // accumulated drop pressure: sum of (n_draft - n_accepted)
 
+    // Optional single-slot MTP timing, from draft start through verification.
+    struct {
+        double elapsed_us = 0;
+        double previous_us_per_token = 0;
+        int tokens = 0;
+        int rounds = 0;
+        int cooldown = 0;
+    } cost;
+
     // GEOMETRIC: false = fixed length n_cap
     bool enabled = true;
 
@@ -80,6 +89,7 @@ struct common_spec_controller {
         n_cur   = std::min(n_floor, n_cap);
         n_climb = 0;
         n_drop  = 0;
+        cost = {};
     }
 
     // GEOMETRIC: start at min(n_start, n_max); n_start <= 0 keeps the length fixed at n_max
@@ -157,6 +167,46 @@ struct common_spec_controller {
                     }
                 }
             } break;
+        }
+    }
+
+    void update_timed(int n_draft, int n_accepted, double elapsed_us) {
+        // A truncated final round does not measure the configured depth.
+        if (n_draft != n_cur || elapsed_us <= 0) {
+            return;
+        }
+        cost.elapsed_us += elapsed_us;
+        cost.tokens += 1 + n_accepted;
+        ++cost.rounds;
+        const int before = n_cur;
+        update(n_draft, n_accepted);
+        if (n_cur < before) {
+            cost = {};
+            return;
+        }
+        if (cost.cooldown > 0) {
+            --cost.cooldown;
+            n_climb = 0;
+            n_cur = before;
+        }
+        if (cost.rounds < 4) {
+            n_cur = before;
+            return;
+        }
+
+        const double us_per_token = cost.elapsed_us / cost.tokens;
+        // Compare the first window after a promotion with the cheaper depth.
+        if (cost.previous_us_per_token > 0 && us_per_token > 1.10 * cost.previous_us_per_token) {
+            n_cur = before - 1;
+            n_climb = n_drop = 0;
+            cost = {};
+            cost.cooldown = 8;
+            return;
+        }
+        cost.previous_us_per_token = 0;
+        if (n_cur > before) {
+            cost = {};
+            cost.previous_us_per_token = us_per_token;
         }
     }
 

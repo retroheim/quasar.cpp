@@ -112,9 +112,21 @@ python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity -m mo
 - Use disjoint, representative text files with enough tokens for the requested chunks. Keep a third sample for final evaluation. The script rejects identical token chunks across the two inputs.
 - The default is full offload on CUDA0. Use `--gpu-layers 12` for partial offload or `--device none` for CPU. F16 KV must fit. Budget for one model load per trial and two temporary logit files (about 592 MiB total for Qwen3 0.6B with these settings).
 - The script measures Turbo5/Turbo5 once on calibration text. It also ranks single-layer Q8_0 key upgrades by mean KL divergence against F16 and searches for the longest prefix that fits the KV budget (default 35% of the F16 KV allocation, adjustable with `--kv-budget-pct`). This budget counts KV and rotation buffers across devices. It excludes weights, compute buffers and recurrent state.
-- The lowest calibration KL divergence within budget wins. The preset wins ties. The report includes `calibration_balanced` and `calibration_hybrid`. The latter is null if no individual upgrade improves KL divergence or no prefix fits.
+- The lowest calibration KL divergence within budget wins. The search keeps every measured single layer and every measured prefix that fits. More upgraded layers can increase the error, so the longest prefix can lose to a shorter one. The preset wins ties. The report includes `calibration_balanced` and `calibration_hybrid`. The latter is null if no individual upgrade improves KL divergence or no improving upgrade fits.
 - Only the winning alternative is compared with the preset on held-out text. It must lower KL divergence, raise top-token agreement, avoid increasing perplexity and stay within the KV budget (at least 65% savings by default). Otherwise `recommended_flags` keeps plain `--turbo-kv`. If the preset itself exceeds the budget the script exits with an error.
 - Copy `recommended_flags` to the CLI or server for this model. Recalibrate when changing the weights, backend, offload, context length or workload. Layer indices are zero-based model indices. Recurrent and shared-only layers cannot be selected. Positive adaptive modes, streamed KV, tiered KV and MLA are incompatible. C API clients must rebuild with the extended `llama_context_params` and initialize it with `llama_context_default_params()`.
+
+### Optional WinoGrande answer check
+
+Add `--winogrande questions.csv` to the calibration command above or the CUDA command below. Use a separate, labeled file in the format accepted by `llama-perplexity --winogrande`. Each line contains an index, a sentence with a blank marked by `_`, two choices and the correct choice number (1 or 2). Omit the header.
+
+For four-choice tasks such as math, code completion or logic, use `--hellaswag choices.txt` alone or alongside WinoGrande. Use six nonempty lines per example in the format accepted by `llama-perplexity --hellaswag`. Put the context first, the correct ending index (0-3) second, then the four endings in order. The tool scores continuations without executing code. It uses a fixed shuffle seed.
+
+If a profile passes validation, the script runs the preset and that profile on the same questions. It uses four parallel sequences and divides the context among them. Use a context large enough to fit all alternatives of every question. A skipped question, invalid score, layout mismatch or KV budget overrun stops calibration.
+
+Each requested check reports its own JSON field (`winogrande` or `hellaswag`) with total questions, correct counts, gains and losses. A gain fixes a wrong answer. A loss breaks a correct one. If losses exceed gains on either task, `accepted` becomes false and the recommendation reverts to the preset with no tuning overrides. Ties pass. This check never promotes a failed candidate or the separate scale128 experiment.
+
+The rule rejects even a one-answer decline. A small change can be sampling noise. Keep another independent task set for estimating final performance.
 
 ### CUDA prefill and uniform cache tuning
 
@@ -131,6 +143,20 @@ python3 scripts/quasar-calibrate-kv.py --binary build/bin/llama-perplexity --ben
 - Each configuration gets four timings in each of two opposite orders. In both rounds median prefill at the requested context must improve at least 3% over the default Turbo6/Turbo4 run and median 32-token decode must retain at least 97% of baseline throughput.
 - KL divergence and perplexity must stay at or below baseline and top-token agreement must stay at or above it. The script checks the lowest-KL qualifying configuration in each group once on held-out text. A null candidate means none qualified on calibration. The normal recommendation falls back to the preset if validation fails.
 - Read `recommended_flags` and `recommended_env` together. Check `scale128_candidate` separately. Retest at deployment context length, on task prompts, and after changing model, GPU or build. Short-context KV bytes exclude temporary attention buffers and are not peak VRAM.
+
+#### Decode tuning
+
+Add `--tune-decode` to `--bench` and omit `--test-scale128`. Leave `GGML_CUDA_Q8CACHE` and `GGML_CUDA_FUSE_CHAIN` unset. This sweep compares the defaults with disabling shared activation quantization or elementwise chain fusion separately. Without the energy objective, both runs must gain at least 3% in 32-token decode and retain at least 97% of prefill throughput. Rank by mean decode speed, then KL divergence. Check the result again at production context depth.
+
+#### Optional GPU energy objective
+
+Add `--energy-gpu GPU-<full UUID>` to the command above. Copy the UUID from `nvidia-smi -L`. Leave `CUDA_VISIBLE_DEVICES` unset or set it to that UUID. The script pins both binaries to that board as logical `CUDA0`. Use an idle board with an NVML total energy counter. Other GPU work contributes to the readings.
+
+Each run reports board joules per token for prefill and decode. The score `workload_joules` adds the energy for one `--ctx` prefill and one separate 32-token decode starting at depth zero. Measure full requests separately to include startup, actual context depth and CPU costs.
+
+In both run orders the score must drop at least 3% and **each** phase must retain at least 97% of baseline throughput. This replaces the speed target for either sweep. The script ranks qualifying profiles by mean energy, breaking ties by KL divergence. The KV budget, quality checks, held-out validation and separate rounding experiment still apply. An unavailable or stalled energy counter stops calibration.
+
+When `--energy-gpu` accompanies an answer check, each dataset also reports baseline and candidate board joules and correct answers per joule. This interval covers one whole perplexity process per profile, including model load and teardown. The candidate must retain at least the preset's correct answers per joule on each dataset. A stalled counter fails the run. Retest on an idle board before adopting a recommendation.
 
 ### Example of layer calibration
 

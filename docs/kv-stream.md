@@ -92,7 +92,9 @@ Streamed Q8_0/Q8_0 rounds the active length to 256-token pages. For example, 1,2
 
 F16/F16 keeps the original padded length to preserve the reduction order. For masked attention on a single stream, the host reports the end of the highest occupied cell after applying the batch. CUDA copies rows below that bound and zeroes the padded tail on the device. It keeps holes below the bound and falls back to a full copy if the bound is unavailable or excludes a modified row. This reduces transfers without shrinking the allocated cache.
 
-On entering generation, the phase arena can use spare transfer slots to make the whole active cache resident. This applies to direct attention when there is still room to stage a complete layer. If the active cache grows beyond that capacity, the arena restores its planned ring size without moving the compute slice. A fixed ring setting disables this adjustment.
+On entering generation and when the active cache grows to a new page count, the phase arena can use spare transfer slots to make the whole active cache resident. This applies to direct attention when there is still room to stage a complete layer. If the active cache grows beyond that capacity, the arena restores its planned ring size without moving the compute slice. The arena remembers the largest page count in the current generation phase so a speculative rollback does not repeatedly invalidate resident copies. A fixed ring setting disables this adjustment.
+
+When switching phases, batches with more than 32 query tokens use the uniform layout from the start. The feedback path uses the same cutoff to avoid a second layout change on a continued prompt.
 
 Direct attention loads adjacent cold resident pages with one K transfer and one V transfer per run. Dirty-row refreshes stay separate.
 
